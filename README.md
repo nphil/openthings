@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="custom_components/openthings/brand/dark_logo.svg" />
-    <img src="custom_components/openthings/brand/logo.svg" alt="OpenThings" width="520" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark_logo.svg" />
+    <img src="docs/images/logo.svg" alt="OpenThings" width="520" />
   </picture>
 </p>
 

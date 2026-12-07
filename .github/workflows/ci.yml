@@ -128,7 +128,7 @@ jobs:
 
   hacs:
     name: HACS validation
-    if: ${{ github.event_name != 'workflow_call' || inputs.run_hacs }}
+    if: ${{ inputs.run_hacs != false }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

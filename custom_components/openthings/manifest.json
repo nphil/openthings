@@ -4,11 +4,11 @@
   "after_dependencies": ["recorder"],
   "codeowners": ["@nphil"],
   "config_flow": true,
-  "dependencies": ["bluetooth", "http", "lovelace"],
+  "dependencies": ["bluetooth", "http", "lovelace", "network"],
   "documentation": "https://github.com/nphil/openthings",
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/nphil/openthings/issues",
-  "requirements": ["cryptography>=41.0.0"],
+  "requirements": [],
   "version": "0.2.0"
 }
