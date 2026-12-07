@@ -16,6 +16,7 @@ send_command:
           options:
             - reboot
             - ble
+            - live
 
 stage_wifi_ota:
   name: Stage Wi-Fi OTA Firmware
@@ -28,7 +29,7 @@ stage_wifi_ota:
         text:
     firmware_path:
       name: Firmware File Path (Optional)
-      description: Optional path inside openthings_firmware/ or component firmware/. Defaults to latest local wsm02_yow_103.bin.
+      description: Optional path inside openthings_firmware/ or component firmware/. Defaults to latest local wsm02_yow_104.bin.
       selector:
         text:
     sha256:

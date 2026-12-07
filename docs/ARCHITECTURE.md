@@ -7,16 +7,18 @@ OpenThings follows Home Assistant Quality Scale **Platinum** design practices: z
 ```text
 WSM02 / WBS05 / SCT01 (Wi-Fi)
         │  TLS 8445 / HTTP 8085 (/once, /v2/session, /v2/event, /v2/maint, /v2/activity, /v2/measure)
+        │  UDP 8446 (WSM02 v104 SipHash-2-4 OTL1 control <-> OTT1 live calibration telemetry)
         ▼
   OpenThingsHub (hub.py)
    ├── Nonce/HMAC session validation (constant-time hmac.compare_digest)
    ├── Per-device SleepEngine (sleep_engine.py) with mutation _rev snapshot cache
+   ├── Isolated UDP Calibration Buffer (zero SleepEngine / HA state / Recorder writes)
    ├── Shared-bed grouping (list_beds -> left/right/single)
    └── Chunked Wi-Fi OTA endpoint (/fw/<token>)
         │
-        ├──► Entities (binary_sensor.py, sensor.py, switch.py, button.py)
-        ├──► WebSocket API (websocket_api.py) & Upload View (/api/openthings/import_withings)
-        └──► Sleep Card & Onboarding Wizard (www/*.js)
+        ├──► Entities (binary_sensor.py, sensor.py, switch.py, button.py)  [HTTPS events/syncs only]
+        ├──► WebSocket API (websocket_api.py) & Calibration Stream (subscribe_calibration)
+        └──► Sleep Card, Placement Studio & Onboarding Wizard (www/*.js)
 ```
 
 ## Non-Blocking Startup & CPU Efficiency

@@ -501,7 +501,7 @@ def test_person_linking_persistence_and_serialization(tmp_path: Path) -> None:
         (Path(__file__).resolve().parents[1] / "custom_components/openthings/services.yaml").read_text()
     )
     opts = set(svc_doc["send_command"]["fields"]["command"]["selector"]["select"]["options"])
-    assert opts == {"reboot", "ble"}
+    assert opts == {"reboot", "ble", "live"}
 
 
 
@@ -812,5 +812,5 @@ def test_person_linking_persistence_and_serialization(tmp_path: Path) -> None:
         (Path(__file__).resolve().parents[1] / "custom_components/openthings/services.yaml").read_text()
     )
     opts = set(svc_doc["send_command"]["fields"]["command"]["selector"]["select"]["options"])
-    assert opts == {"reboot", "ble"}
+    assert opts == {"reboot", "ble", "live"}
 

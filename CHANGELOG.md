@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+### Highlights
+- **Low-Latency Live Placement & Calibration Studio (`UDP 8446` + WebSocket)**:
+  - Upgraded custom `WSM02` firmware to `wsm02_v104` (`fw 104`) with SipHash-2-4 authenticated control (`OTL1`) and 64-byte raw telemetry frames (`OTT1`) at `5 Hz` / `10 Hz` over LAN UDP (`8446`), zero BLE round-trips, `10s` dead-man timeout, automatic `/session` wakeup (`X-Yow-Cmd: live`), and non-volatile calibration storage in NVRAM slot `0x1F2`.
+  - Isolated all live calibration frames in `OpenThingsHub` memory so real-time calibration streams **never write Home Assistant state changes or pollute the Recorder database**.
+- **Material & Z-Height-Agnostic Calibration**:
+  - Evaluates transfer physics directly (`P_empty`, occupied load contrast `delta_mmHg`, compression headroom `< 110 mmHg`, BCG coupling `bcg_amp`, and ML lock `p_forest`), tuning entry pressure threshold (`1.5 - 7.0 mmHg`), ML threshold, exit hold (`Fast 12s`, `Balanced 18s`, `Anti-Roll 25s`), and an empty baseline anchor without altering factory pressure calibration (`0x83C0`).
+  - Interactive Studio UI adds a live 20-second waveform canvas, cross-section coupling diagram, 3-step guided calibration flow (`1 Empty -> 2 Lie Down -> 3 Tune & Save`), in-session multi-spot comparison table (`Spot 1`, `Spot 2`, ...), and instant threshold tuning + reset.
+  - Onboarding wizard and HTTP upload (`wsm02_yow_104.bin`) updated for `fw 104`, with graceful snapshot fallback in the Studio for `fw 103` mats until upgraded.
+
 ## 0.2.3
 
 ### Fixes & Improvements

@@ -14,6 +14,7 @@ from .hub import OpenThingsHub
 TO_REDACT = {
     "secret",
     "kl_secret",
+    "live_key",
     "password",
     "sessionid",
     "token",

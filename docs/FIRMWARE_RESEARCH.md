@@ -99,11 +99,17 @@ No proprietary Withings firmware binary is distributed in this repository. To bu
 ```bash
 # Requires Python 3.12+, zig, capstone, pyelftools, and unicorn
 export WSM02_STOCK_PATH=/path/to/wsm02_6201_stock.bin
+
+# Build latest v104 (with authenticated UDP 8446 live calibration & NVRAM 0x1F2):
+python3 firmware/wsm02_v104/build.py --stock "$WSM02_STOCK_PATH" --out wsm02_yow_104.bin
+# Expected output SHA-256: c19a5491be32b097e7937ed3981d8e4d01bc1474cd3f16e83a8a4c1a7f4ac9b9
+
+# Run full ARM Unicorn Bootloader/ABI emulation + host simulation suite for v104
+python3 firmware/wsm02_v104/test_v104.py
+
+# Legacy v103 build remains reproducible from firmware/wsm02_v103/
 python3 firmware/wsm02_v103/build.py --stock "$WSM02_STOCK_PATH" --out wsm02_yow_103.bin
 # Expected output SHA-256: 0f44f2d89b77b9e94de4a402f324d81461382091d5367965ec907beb83fbc5a1
-
-# Run full ARM Unicorn Bootloader/ABI emulation + host simulation suite
-python3 firmware/wsm02_v103/test_v101.py
 ```
 
-Upload the resulting `wsm02_yow_103.bin` directly inside Step 1 of the OpenThings Sleep Card Setup Wizard (or place it in `<ha_config>/openthings_firmware/wsm02_yow_103.bin`).
+Upload the resulting `wsm02_yow_104.bin` directly inside Step 1 of the OpenThings Sleep Card Setup Wizard (or place it in `<ha_config>/openthings_firmware/wsm02_yow_104.bin`).

@@ -1,6 +1,6 @@
 # Sleep Dashboard & Fallback Guide
 
-OpenThings bundles and automatically registers `custom:openthings-sleep-card` inside Home Assistant (`<ha>/openthings/openthings-sleep-card.js`), so the main King/Single bed hero, sleep score breakdown, hypnogram, recent trends, onboarding wizard, Withings importer, and placement calibration tool work **with zero third-party custom cards installed**.
+OpenThings bundles and automatically registers `custom:openthings-sleep-card` inside Home Assistant (`<ha>/openthings/openthings-sleep-card.js`), so the main King/Single bed hero, sleep score breakdown, hypnogram, recent trends, onboarding wizard, Withings importer, and Live Placement & Calibration Studio (`UDP 8446` on `fw 104`, with `fw 103` snapshot fallback) work **with zero third-party custom cards installed**.
 
 Even without creating any custom dashboard view, every mat creates standard Home Assistant `binary_sensor`, `sensor`, `switch`, and `button` entities (plus shared-bed `anyone_in_bed` / `both_in_bed` occupancy sensors), which render natively on the Device page, Area cards, and standard built-in cards.
 
