@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3
+
+### Fixes & Improvements
+- **Authentic King & Single Bed Proportions + Clean mmHg Pressure**: Expanded the King/Single bed illustrations (`360x332` / `248x332` viewBoxes) with taller upholstered proportions, larger pillow portraits (`r=18`), richer folded duvet drape lines, and replaced raw `Press` integer text in side selector pills with a crisp pressure gauge glyph, load bar, and scaled `mmHg` units (`bladder_pressure_mmhg = press_mmhg100 / 100`).
+- **Two-Way Dashboard Selector Sync (`sync_select_entity`)**: Linked the Bed Hero card with an HA `input_select` or `select` helper in both directions so selecting a sleeper anywhere switches the bed visual and all conditional companion cards/graphs together, backed by the new [Dashboard & Fallback Guide](docs/DASHBOARD.md) covering both stock built-in HA cards (zero third-party dependencies) and Mushroom templates.
+- **Placement & Calibration Tool + Firmware Command Fix**: Added a dedicated `Placement` calibration tab inside Sleep Card Settings featuring a color-zoned `0-110 mmHg` needle gauge (`Loose`, `Ideal`, `Over-compressed`), baseline delta readout, cardiac/respiratory gain & HRV quality tiles, and interactive placement checklist (`v103` sync cadence); replaced the non-functional `maint` button with `ble` (`Enable BLE Mode (65s)`) in `services.yaml` and Settings.
+- **Inline Onboarding Withings Migration & Clean Removal**: Enhanced Step 5 of the Setup Wizard to detect existing Home Assistant `withings` entries, preview/import sleep history right inside onboarding, and optionally remove the native `withings` integration with automatic orphaned Recorder statistics cleanup (`openthings/remove_withings_entry`).
+
 ## 0.2.2
 
 ### Fixes & Improvements

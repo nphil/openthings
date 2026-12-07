@@ -55,6 +55,7 @@ from custom_components.openthings.onboarding import (
 )
 from custom_components.openthings.websocket_api import (
     ONBOARDING_MANAGER_KEY,
+    ws_remove_withings_entry,
     ws_set_hardware_setting,
 )
 
@@ -467,3 +468,85 @@ def test_ws_set_hardware_setting_and_ota_security(tmp_path: Path) -> None:
             await hub.async_stop()
 
     asyncio.run(_check_ota())
+
+
+def test_ws_remove_withings_entry_guards_and_clears_stats(monkeypatch: Any) -> None:
+    import custom_components.openthings.websocket_api as ws_mod
+    import homeassistant.components.recorder as rec_mod
+
+    removed: list[str] = []
+    cleared_calls: list[list[str]] = []
+
+    w_entry = SimpleNamespace(entry_id="w1", domain="withings", title="Alex Withings")
+    other_entry = SimpleNamespace(entry_id="e1", domain=DOMAIN, title="OpenThings")
+    entry_map = {"w1": w_entry, "e1": other_entry}
+
+    async def _async_remove(eid: str) -> None:
+        removed.append(eid)
+
+    fake_ent_reg = SimpleNamespace(
+        entities={
+            "s1": SimpleNamespace(
+                entity_id="sensor.withings_sleep_score",
+                config_entry_id="w1",
+                platform="withings",
+                domain="sensor",
+            ),
+            "b1": SimpleNamespace(
+                entity_id="binary_sensor.withings_in_bed",
+                config_entry_id="w1",
+                platform="withings",
+                domain="binary_sensor",
+            ),
+            "other": SimpleNamespace(
+                entity_id="sensor.other_temp",
+                config_entry_id="e1",
+                platform=DOMAIN,
+                domain="sensor",
+            ),
+        }
+    )
+
+    class _FakeRec:
+        async def async_clear_statistics(self, stat_ids: list[str]) -> None:
+            cleared_calls.append(list(stat_ids))
+
+    monkeypatch.setattr(ws_mod.er, "async_get", lambda _h: fake_ent_reg)
+    monkeypatch.setattr(rec_mod, "get_instance", lambda _h: _FakeRec())
+
+    hass_ws: Any = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_get_entry=lambda eid: entry_map.get(eid),
+            async_remove=_async_remove,
+        )
+    )
+    sent: list[tuple[str, Any]] = []
+    conn: Any = SimpleNamespace(
+        user=SimpleNamespace(is_admin=True),
+        send_result=lambda _id, res: sent.append(("result", res)),
+        send_error=lambda _id, code, _m: sent.append(("error", code)),
+    )
+    ws_fn: Any = ws_remove_withings_entry
+    while hasattr(ws_fn, "__wrapped__"):
+        ws_fn = ws_fn.__wrapped__
+
+    # Missing entry -> not_found
+    asyncio.run(ws_fn(hass_ws, conn, {"id": 1, "type": f"{DOMAIN}/remove_withings_entry", "entry_id": "missing", "clear_orphaned_statistics": True}))
+    assert sent[-1] == ("error", "not_found")
+
+    # Non-withings entry -> invalid_domain
+    asyncio.run(ws_fn(hass_ws, conn, {"id": 2, "type": f"{DOMAIN}/remove_withings_entry", "entry_id": "e1", "clear_orphaned_statistics": True}))
+    assert sent[-1] == ("error", "invalid_domain")
+    assert removed == []
+
+    # Valid withings entry -> removed & statistics cleared
+    asyncio.run(ws_fn(hass_ws, conn, {"id": 3, "type": f"{DOMAIN}/remove_withings_entry", "entry_id": "w1", "clear_orphaned_statistics": True}))
+    assert sent[-1][0] == "result"
+    assert sent[-1][1] == {
+        "ok": True,
+        "removed_entry_id": "w1",
+        "removed_title": "Alex Withings",
+        "cleared_statistics": 1,
+    }
+    assert removed == ["w1"]
+    assert cleared_calls == [["sensor.withings_sleep_score"]]

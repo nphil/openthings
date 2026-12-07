@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,11 @@ import voluptuous as vol
 
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import area_registry as ar, device_registry as dr
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+)
 
 from .ble_ota import (
     async_configure_target,
@@ -989,6 +994,70 @@ async def ws_import_from_ha_withings(
         connection.send_error(msg["id"], "import_failed", str(exc))
 
 
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/remove_withings_entry",
+        vol.Required("entry_id"): str,
+        vol.Optional("clear_orphaned_statistics", default=True): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_remove_withings_entry(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    entry_id = str(msg["entry_id"]).strip()
+    get_entry = getattr(hass.config_entries, "async_get_entry", None)
+    entry = get_entry(entry_id) if callable(get_entry) else None
+    if entry is None:
+        connection.send_error(msg["id"], "not_found", f"Config entry not found: {entry_id}")
+        return
+    if getattr(entry, "domain", None) != "withings":
+        connection.send_error(
+            msg["id"],
+            "invalid_domain",
+            "Only native Home Assistant Withings config entries may be removed here.",
+        )
+        return
+
+    ent_reg = er.async_get(hass)
+    sensor_ids = [
+        e.entity_id
+        for e in ent_reg.entities.values()
+        if e.config_entry_id == entry_id
+        and e.platform == "withings"
+        and e.domain == "sensor"
+    ]
+    removed_title = getattr(entry, "title", None) or "Withings"
+    await hass.config_entries.async_remove(entry_id)
+
+    cleared_count = 0
+    if msg.get("clear_orphaned_statistics", True) and sensor_ids:
+        try:
+            from homeassistant.components.recorder import get_instance
+
+            recorder = get_instance(hass)
+            if recorder is not None and hasattr(recorder, "async_clear_statistics"):
+                clear_res = recorder.async_clear_statistics(sensor_ids)
+                if inspect.isawaitable(clear_res):
+                    await clear_res
+                cleared_count = len(sensor_ids)
+        except ImportError:
+            pass
+
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "removed_entry_id": entry_id,
+            "removed_title": removed_title,
+            "cleared_statistics": cleared_count,
+        },
+    )
+
+
 def async_register_websocket_api(hass: HomeAssistant) -> None:
     """Register all OpenThings WebSocket commands once per Home Assistant instance."""
     if hass.data.get(WS_REGISTERED_KEY):
@@ -1018,5 +1087,6 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_set_hardware_setting,
         ws_import_sources,
         ws_import_from_ha_withings,
+        ws_remove_withings_entry,
     ):
         websocket_api.async_register_command(hass, cmd)
