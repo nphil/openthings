@@ -1,0 +1,1771 @@
+"""Production BLE WPP configurator, onboarding discoverer, and pipelined OTA updater for OpenThings."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import secrets
+import struct
+import time
+from collections.abc import Callable
+from typing import Any
+
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from .const import (
+    EVENT_OTA_PROGRESS,
+    WPP_CHAR_UUID,
+    normalize_mac,
+)
+
+try:
+    from homeassistant.components import bluetooth
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers import device_registry as dr
+except ImportError:  # pragma: no cover
+    bluetooth = None  # type: ignore[assignment]
+    HomeAssistant = Any  # type: ignore[assignment,misc]
+    dr = None  # type: ignore[assignment]
+
+_LOGGER = logging.getLogger(__name__)
+_BLE_LOCKS: dict[str, asyncio.Lock] = {}
+
+NON_SLEEP_WITHINGS_HINTS = (
+    "thermo",
+    "body",
+    "wbs",
+    "scale",
+    "scanwatch",
+    "bpm",
+    "move",
+    "steel",
+)
+
+
+class BleAuthRequiredError(RuntimeError):
+    """Raised when a mat sends WPP 0x0128 auth challenge and no kl_secret is available."""
+
+    def __init__(
+        self,
+        address: str,
+        wifi_mac: str = "",
+        source: str = "",
+        rssi: int | None = None,
+    ) -> None:
+        self.address = address
+        self.wifi_mac = wifi_mac
+        self.source = source
+        self.rssi = rssi
+        super().__init__(f"Device {address} requires BLE pairing secret (kl_secret)")
+
+
+def _get_ble_lock(address: str) -> asyncio.Lock:
+    """Return a per-BLE-MAC asyncio lock serializing connections cleanly."""
+    key = normalize_mac(address)
+    lock = _BLE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BLE_LOCKS[key] = lock
+    return lock
+
+
+def derive_wifi_mac_from_ble(ble_mac: str) -> str:
+    """Derive WSM02 Wi-Fi MAC (typically BLE MAC minus 1 on final octet)."""
+    norm = normalize_mac(ble_mac)
+    parts = norm.split(":")
+    if len(parts) != 6:
+        return ""
+    try:
+        last = int(parts[5], 16)
+    except ValueError:
+        return ""
+    parts[5] = f"{(last - 1) & 0xFF:02x}"
+    return ":".join(parts)
+
+
+def _adv_seen_time(sdev: Any, addr: str) -> float:
+    """Return scanner monotonic timestamp for addr, or 0.0 if unknown."""
+    scanner = getattr(sdev, "scanner", None)
+    ts_map = getattr(scanner, "discovered_device_timestamps", None)
+    if not isinstance(ts_map, dict):
+        return 0.0
+    for key in (addr, addr.upper(), addr.lower()):
+        ts = ts_map.get(key)
+        if ts is not None:
+            return float(ts)
+    return 0.0
+
+
+def has_fresh_ble_adv(
+    hass: HomeAssistant | None, address: str, max_age_s: float = 25.0
+) -> bool:
+    """Return True when HA's Bluetooth stack saw a connectable adv within max_age_s."""
+    if hass is None or bluetooth is None or not address:
+        return False
+    norm = address.strip().upper()
+    cutoff = max(0.0, time.monotonic() - max_age_s)
+    try:
+        scanners = list(
+            bluetooth.async_scanner_devices_by_address(hass, norm, connectable=True)
+        )
+        if any(_adv_seen_time(sdev, norm) >= cutoff for sdev in scanners):
+            return True
+        service_info = bluetooth.async_last_service_info(hass, norm, connectable=True)
+        if service_info is None:
+            return False
+        seen = float(getattr(service_info, "time", 0.0) or 0.0)
+        return seen >= cutoff
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _collect_proxy_health(hass: HomeAssistant) -> dict[str, dict[str, Any]]:
+    """Collect friendly names for standard Home Assistant Bluetooth adapters and proxies."""
+    proxies: dict[str, dict[str, Any]] = {}
+    if hass is None or bluetooth is None:
+        return proxies
+
+    dev_reg = None
+    if dr is not None:
+        try:
+            dev_reg = dr.async_get(hass)
+        except Exception:  # noqa: BLE001
+            dev_reg = None
+
+    try:
+        scanners = list(bluetooth.async_current_scanners(hass))
+    except Exception:  # noqa: BLE001
+        scanners = []
+
+    for scanner in scanners:
+        src = str(getattr(scanner, "source", "") or "").strip().upper()
+        if not src:
+            continue
+        friendly = str(getattr(scanner, "name", "") or src)
+        if dev_reg is not None:
+            try:
+                dev = dev_reg.async_get_device(
+                    identifiers={("bluetooth", src)},
+                    connections={(dr.CONNECTION_BLUETOOTH, src)},
+                )
+                if dev is not None:
+                    friendly = dev.name_by_user or dev.name or friendly
+            except Exception:  # noqa: BLE001
+                pass
+        proxies[src] = {
+            "source": src,
+            "name": friendly,
+            "healthy": True,
+        }
+    return proxies
+
+
+def _looks_like_sleep_mat(sinfo: Any, *, include_all: bool = False) -> bool:
+    addr = str(getattr(sinfo, "address", "") or "").strip().upper()
+    name = str(getattr(sinfo, "name", "") or "").strip()
+    lname = name.lower()
+    if (
+        not include_all
+        and any(tok in lname for tok in NON_SLEEP_WITHINGS_HINTS)
+        and "sleep" not in lname
+        and "wsm02" not in lname
+    ):
+        return False
+    if addr.startswith("00:24:E4:"):
+        return True
+    mfg = getattr(sinfo, "manufacturer_data", None) or {}
+    if 1023 in mfg:
+        return True
+    uuids = getattr(sinfo, "service_uuids", None) or []
+    if any("5749-5448-494e4753" in str(u).lower() for u in uuids):
+        return True
+    if lname.startswith(("sleep", "wsm02")):
+        return True
+    return False
+
+
+def discover_ble_mats(
+    hass: HomeAssistant,
+    configured_devices: dict[str, Any] | None = None,
+    *,
+    include_all: bool = False,
+) -> dict[str, Any]:
+    """Discover advertising Withings Sleep candidates and inspect HA Bluetooth proxy health."""
+    if hass is None or bluetooth is None:
+        return {
+            "devices": [],
+            "proxies": [],
+            "healthy_proxy_count": 0,
+            "recommended_source": "",
+        }
+
+    cfg_map = configured_devices or {}
+    configured_by_ble: dict[str, str] = {}
+    configured_by_wifi: dict[str, dict[str, Any]] = {}
+    for wmac, d in cfg_map.items():
+        nw = normalize_mac(wmac)
+        name = getattr(d, "name", None) or (d.get("name") if isinstance(d, dict) else nw)
+        ble_m = (getattr(d, "ble_mac", None) or (d.get("ble_mac") if isinstance(d, dict) else "") or "").strip().upper()
+        configured_by_wifi[nw] = {"mac": nw, "name": str(name)}
+        if ble_m:
+            configured_by_ble[ble_m] = nw
+
+    proxy_map = _collect_proxy_health(hass)
+    seen_sources_from_scanners: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+    now_mono = time.monotonic()
+
+    try:
+        discovered = list(bluetooth.async_discovered_service_info(hass, connectable=True))
+    except Exception:  # noqa: BLE001
+        discovered = []
+
+    best_overall_source = ""
+    best_overall_rssi = -999
+
+    for sinfo in discovered:
+        if not _looks_like_sleep_mat(sinfo, include_all=include_all):
+            continue
+        addr = str(sinfo.address).strip().upper()
+        scanners = []
+        try:
+            scanners = list(
+                bluetooth.async_scanner_devices_by_address(hass, addr, connectable=True)
+            )
+        except Exception:  # noqa: BLE001
+            scanners = []
+
+        best_src = str(getattr(sinfo, "source", "") or "").strip().upper()
+        best_rssi = getattr(sinfo, "rssi", None)
+        last_seen_ts = float(getattr(sinfo, "time", 0.0) or 0.0)
+        scanner_views: list[dict[str, Any]] = []
+        for sdev in scanners:
+            src = str(getattr(sdev.scanner, "source", "") or "").strip().upper()
+            rssi = getattr(sdev.advertisement, "rssi", None)
+            seen = _adv_seen_time(sdev, addr)
+            if src:
+                seen_sources_from_scanners.add(src)
+            if src and src not in proxy_map:
+                sname = str(getattr(sdev.scanner, "name", "") or src)
+                proxy_map[src] = {
+                    "source": src,
+                    "name": sname,
+                    "healthy": True,
+                }
+            pinfo = proxy_map.get(src, {})
+            healthy = bool(pinfo.get("healthy", True))
+            scanner_views.append(
+                {
+                    "source": src,
+                    "proxy_name": pinfo.get("name", src),
+                    "rssi": rssi,
+                    "healthy": healthy,
+                    "age_s": round(max(0.0, now_mono - seen), 1) if seen > 0 else None,
+                }
+            )
+        if scanner_views:
+            scanner_views.sort(
+                key=lambda item: (
+                    item["healthy"],
+                    item["rssi"] if item["rssi"] is not None else -127,
+                ),
+                reverse=True,
+            )
+            best_src = scanner_views[0]["source"]
+            best_rssi = scanner_views[0]["rssi"]
+            if best_rssi is not None and best_rssi > best_overall_rssi and scanner_views[0]["healthy"]:
+                best_overall_rssi = best_rssi
+                best_overall_source = best_src
+
+        derived_wifi = derive_wifi_mac_from_ble(addr)
+        matched_cfg = None
+        if addr in configured_by_ble:
+            matched_cfg = configured_by_wifi.get(configured_by_ble[addr])
+        elif derived_wifi and derived_wifi in configured_by_wifi:
+            matched_cfg = configured_by_wifi[derived_wifi]
+
+        proxy_meta = proxy_map.get(best_src, {})
+        age_s = round(max(0.0, now_mono - last_seen_ts), 1) if last_seen_ts > 0 else None
+        candidates.append(
+            {
+                "address": addr,
+                "name": str(getattr(sinfo, "name", "") or addr),
+                "derived_wifi_mac": derived_wifi,
+                "rssi": best_rssi,
+                "source": best_src,
+                "proxy_name": proxy_meta.get("name", best_src or "Local Bluetooth"),
+                "proxy_healthy": bool(proxy_meta.get("healthy", True)),
+                "age_s": age_s,
+                "already_configured": matched_cfg is not None,
+                "configured_name": matched_cfg["name"] if matched_cfg else "",
+                "configured_mac": matched_cfg["mac"] if matched_cfg else "",
+                "scanners": scanner_views,
+            }
+        )
+
+    candidates.sort(
+        key=lambda item: (
+            not item["already_configured"],
+            item["rssi"] if item["rssi"] is not None else -127,
+            item["address"],
+        ),
+        reverse=True,
+    )
+    proxies_list = sorted(proxy_map.values(), key=lambda p: (not p["healthy"], p["name"].lower()))
+    if not best_overall_source and proxies_list:
+        healthy_first = next((p["source"] for p in proxies_list if p["healthy"]), "")
+        best_overall_source = healthy_first
+
+    return {
+        "devices": candidates,
+        "proxies": proxies_list,
+        "healthy_proxy_count": sum(1 for p in proxies_list if p["healthy"]),
+        "recommended_source": best_overall_source,
+    }
+
+
+def tlv_encode(tag: int, value: bytes) -> bytes:
+    """Encode one big-endian WPP TLV element."""
+    return tag.to_bytes(2, "big") + len(value).to_bytes(2, "big") + value
+
+
+def wpp_encode(cmd: int, payload: bytes = b"") -> bytes:
+    """Encode a WPP v1 frame."""
+    return b"\x01" + cmd.to_bytes(2, "big") + len(payload).to_bytes(2, "big") + payload
+
+
+def encode_account_secret_set(user_id: int, kl_secret: str) -> bytes:
+    """Encode WPP 0x0134 (WPP_CMD_ACCOUNT_SECRET_SET) TLV 0x0135 + 0x0136 payload."""
+    uid = int(user_id)
+    if uid < 1:
+        raise ValueError("user_id must be >= 1")
+    kl_bytes = str(kl_secret or "").strip().encode("ascii")
+    if not 1 <= len(kl_bytes) <= 32:
+        raise ValueError("kl_secret must be 1 to 32 ASCII bytes")
+    tlv_0135 = tlv_encode(0x0135, struct.pack(">IB", uid, len(kl_bytes)) + kl_bytes)
+    tlv_0136 = tlv_encode(0x0136, bytes([len(kl_bytes)]) + kl_bytes)
+    return tlv_0135 + tlv_0136
+
+
+def frames_complete(data: bytes) -> bool:
+    """Return True iff buffer contains >= 1 complete WPP frames and zero remainder."""
+    if len(data) < 5:
+        return False
+    pos = 0
+    while pos + 5 <= len(data):
+        plen = int.from_bytes(data[pos + 3 : pos + 5], "big")
+        if pos + 5 + plen > len(data):
+            return False
+        pos += 5 + plen
+    return pos == len(data)
+
+
+def parse_wpp_frames(buf: bytes) -> tuple[list[dict[str, Any]], str]:
+    """Decode zero or more WPP v1 frames and any trailing incomplete bytes."""
+    offset = 0
+    frames: list[dict[str, Any]] = []
+    while offset + 5 <= len(buf):
+        ver = buf[offset]
+        cmd = int.from_bytes(buf[offset + 1 : offset + 3], "big")
+        plen = int.from_bytes(buf[offset + 3 : offset + 5], "big")
+        if offset + 5 + plen > len(buf):
+            break
+        payload = buf[offset + 5 : offset + 5 + plen]
+        tlvs: list[dict[str, Any]] = []
+        toff = 0
+        tlv_error: str | None = None
+        while toff + 4 <= len(payload):
+            tid = int.from_bytes(payload[toff : toff + 2], "big")
+            tlen = int.from_bytes(payload[toff + 2 : toff + 4], "big")
+            toff += 4
+            if toff + tlen > len(payload):
+                tlv_error = f"truncated_tlv_at_{toff - 4}"
+                break
+            val = payload[toff : toff + tlen]
+            tlvs.append(
+                {
+                    "type": tid,
+                    "type_hex": f"0x{tid:04x}",
+                    "length": tlen,
+                    "hex": val.hex(),
+                }
+            )
+            toff += tlen
+        frames.append(
+            {
+                "version": ver,
+                "command": cmd,
+                "command_hex": f"0x{cmd:04x}",
+                "payload": payload,
+                "payload_length": plen,
+                "tlvs": tlvs,
+                "tlv_trailing_hex": payload[toff:].hex() if toff < len(payload) else "",
+                "tlv_error": tlv_error,
+            }
+        )
+        offset += 5 + plen
+    return frames, buf[offset:].hex()
+
+
+def decode_probe_reply(raw: bytes) -> dict[str, Any]:
+    """Decode Withings TLV 0x0101 PROBE_REPLY."""
+    try:
+        if len(raw) < 4:
+            return {"error": f"too_short_{len(raw)}"}
+        vid = int.from_bytes(raw[0:2], "big")
+        pid = int.from_bytes(raw[2:4], "big")
+        off = 4
+
+        def _text() -> str:
+            nonlocal off
+            if off >= len(raw):
+                raise ValueError(f"truncated_str_len_at_{off}")
+            slen = raw[off]
+            off += 1
+            if off + slen > len(raw):
+                raise ValueError(f"truncated_str_at_{off}")
+            out = raw[off : off + slen].decode("utf-8", errors="replace")
+            off += slen
+            return out
+
+        def _u32() -> int:
+            nonlocal off
+            if off + 4 > len(raw):
+                raise ValueError(f"truncated_u32_at_{off}")
+            out = int.from_bytes(raw[off : off + 4], "big")
+            off += 4
+            return out
+
+        name = _text()
+        mac = _text()
+        secret = _text()
+        hardware_version = _u32()
+        mfg_id = _text()
+        bootloader_version = _u32()
+        firmware_version = _u32()
+        rescue_version = _u32()
+        return {
+            "vid": vid,
+            "pid": pid,
+            "name": name,
+            "mac": mac,
+            "secret": secret,
+            "hardware_version": hardware_version,
+            "mfg_id": mfg_id,
+            "bootloader_version": bootloader_version,
+            "firmware_version": firmware_version,
+            "rescue_version": rescue_version,
+            "trailing_hex": raw[off:].hex(),
+        }
+    except ValueError as err:
+        return {"error": str(err)}
+
+
+def compute_wpp_auth_hash(challenge: bytes, mac_bytes: bytes, kl_secret: str) -> bytes:
+    """Compute 20-byte SHA-1 WPP challenge response."""
+    return hashlib.sha1(challenge + mac_bytes + kl_secret.encode("ascii")).digest()  # noqa: S324
+
+
+class WppStream:
+    """Buffered WPP GATT notification consumer and request helper."""
+
+    def __init__(self, client: Any, char_uuid: str, use_response: bool) -> None:
+        self.client = client
+        self.char_uuid = char_uuid
+        self.use_response = use_response
+        self._buf = bytearray()
+        self._frames: list[dict[str, Any]] = []
+        self._event = asyncio.Event()
+
+    def on_notify(self, _sender: Any, data: bytearray) -> None:
+        self._buf.extend(data)
+        while len(self._buf) >= 5:
+            plen = int.from_bytes(self._buf[3:5], "big")
+            if len(self._buf) < 5 + plen:
+                break
+            chunk = bytes(self._buf[: 5 + plen])
+            del self._buf[: 5 + plen]
+            decoded, _ = parse_wpp_frames(chunk)
+            if decoded:
+                self._frames.extend(decoded)
+                self._event.set()
+
+    async def wait_frame(
+        self,
+        expected: set[int],
+        *,
+        timeout: float = 8.0,
+        ignore: set[int] | None = None,
+    ) -> dict[str, Any]:
+        ignore = ignore or set()
+        deadline = time.monotonic() + timeout
+        while True:
+            for i, fr in enumerate(self._frames):
+                cmd = fr["command"]
+                if cmd in expected:
+                    return self._frames.pop(i)
+                if cmd == 0x0100:
+                    err_fr = self._frames.pop(i)
+                    raise RuntimeError(f"WPP error 0x0100: {err_fr['payload'].hex()}")
+            if ignore:
+                self._frames = [f for f in self._frames if f["command"] not in ignore]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for {[hex(c) for c in expected]}"
+                )
+            self._event.clear()
+            for f in self._frames:
+                if f["command"] in expected or f["command"] == 0x0100:
+                    self._event.set()
+                    break
+            try:
+                await asyncio.wait_for(self._event.wait(), timeout=min(remaining, 0.25))
+            except TimeoutError:
+                pass
+
+    async def send(self, cmd: int, payload: bytes = b"") -> None:
+        pkt = wpp_encode(cmd, payload)
+        mtu = getattr(self.client, "mtu_size", None) or 23
+        chunk = max(20, mtu - 3)
+        for i in range(0, len(pkt), chunk):
+            await asyncio.wait_for(
+                self.client.write_gatt_char(
+                    self.char_uuid,
+                    pkt[i : i + chunk],
+                    response=self.use_response,
+                ),
+                timeout=10.0,
+            )
+
+    async def request(
+        self,
+        cmd: int,
+        payload: bytes = b"",
+        *,
+        expected: set[int] | None = None,
+        timeout: float = 8.0,
+        ignore: set[int] | None = None,
+    ) -> dict[str, Any]:
+        await self.send(cmd, payload)
+        return await self.wait_frame(expected or {cmd}, timeout=timeout, ignore=ignore)
+
+
+def _select_ble_device(
+    hass: HomeAssistant,
+    addr: str,
+    preferred_source: str = "",
+    *,
+    min_seen_time: float = 0.0,
+    exclude_sources: set[str] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    excluded = {s.upper() for s in exclude_sources} if exclude_sources else set()
+    try:
+        scanners = list(
+            bluetooth.async_scanner_devices_by_address(hass, addr, connectable=True)
+        )
+    except Exception:  # noqa: BLE001
+        scanners = []
+
+    if scanners and excluded:
+        scanners = [
+            sdev
+            for sdev in scanners
+            if (getattr(sdev.scanner, "source", "") or "").upper() not in excluded
+        ]
+
+    if scanners and min_seen_time > 0.0:
+        fresh = [
+            sdev for sdev in scanners if _adv_seen_time(sdev, addr) >= min_seen_time
+        ]
+        if fresh:
+            scanners = fresh
+        else:
+            scanners = []
+
+    if scanners:
+        if preferred_source:
+            pref = preferred_source.upper()
+            for sdev in scanners:
+                if (getattr(sdev.scanner, "source", "") or "").upper() == pref:
+                    return sdev.ble_device, {
+                        "source": sdev.scanner.source,
+                        "rssi": sdev.advertisement.rssi,
+                        "name": sdev.ble_device.name,
+                    }
+            return None, {}
+        scanners.sort(
+            key=lambda s: (
+                s.advertisement.rssi if s.advertisement.rssi is not None else -127
+            ),
+            reverse=True,
+        )
+        strongest = scanners[0]
+        return strongest.ble_device, {
+            "source": strongest.scanner.source,
+            "rssi": strongest.advertisement.rssi,
+            "name": strongest.ble_device.name,
+        }
+
+    service_info = bluetooth.async_last_service_info(hass, addr, connectable=True)
+    if service_info is None:
+        return None, {}
+    seen = float(getattr(service_info, "time", 0.0) or 0.0)
+    if min_seen_time > 0.0 and seen < min_seen_time:
+        return None, {}
+    src = getattr(service_info, "source", None)
+    if excluded and (src or "").upper() in excluded:
+        return None, {}
+    if preferred_source and (src or "").upper() != preferred_source.upper():
+        return None, {}
+    return service_info.device, {
+        "source": src,
+        "rssi": service_info.rssi,
+        "name": service_info.name,
+    }
+
+
+async def _wait_for_ble_device(
+    hass: HomeAssistant,
+    addr: str,
+    wait_seconds: int,
+    preferred_source: str = "",
+    *,
+    min_seen_time: float = 0.0,
+    exclude_sources: set[str] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    if bluetooth is None:
+        raise RuntimeError("Home Assistant bluetooth component unavailable")
+    eff_min = min_seen_time if min_seen_time > 0.0 else max(0.0, time.monotonic() - 25.0)
+    deadline = time.monotonic() + max(0, wait_seconds)
+    fallback_deadline: float | None = None
+
+    while True:
+        if preferred_source:
+            dev, meta = _select_ble_device(
+                hass,
+                addr,
+                preferred_source,
+                min_seen_time=eff_min,
+                exclude_sources=exclude_sources,
+            )
+            if dev is not None:
+                return dev, meta
+            any_dev, any_meta = _select_ble_device(
+                hass,
+                addr,
+                "",
+                min_seen_time=eff_min,
+                exclude_sources=exclude_sources,
+            )
+            if any_dev is not None:
+                now = time.monotonic()
+                if fallback_deadline is None:
+                    fallback_deadline = min(deadline, now + 8.0)
+                if now >= fallback_deadline:
+                    return any_dev, any_meta
+        else:
+            dev, meta = _select_ble_device(
+                hass,
+                addr,
+                "",
+                min_seen_time=eff_min,
+                exclude_sources=exclude_sources,
+            )
+            if dev is not None:
+                rssi = meta.get("rssi")
+                if rssi is not None and rssi >= -68:
+                    return dev, meta
+                settle = min(0.3, max(0.0, deadline - time.monotonic()))
+                if settle > 0.0:
+                    await asyncio.sleep(settle)
+                    best_dev, best_meta = _select_ble_device(
+                        hass,
+                        addr,
+                        "",
+                        min_seen_time=eff_min,
+                        exclude_sources=exclude_sources,
+                    )
+                    if best_dev is not None:
+                        return best_dev, best_meta
+                return dev, meta
+
+        now = time.monotonic()
+        if now >= deadline:
+            if preferred_source:
+                any_dev, any_meta = _select_ble_device(
+                    hass,
+                    addr,
+                    "",
+                    min_seen_time=eff_min,
+                    exclude_sources=exclude_sources,
+                )
+                if any_dev is not None:
+                    return any_dev, any_meta
+            raise TimeoutError(f"No connectable BLE advertisement seen for {addr}")
+        step = min(0.1, deadline - now)
+        if fallback_deadline is not None:
+            step = min(step, max(0.05, fallback_deadline - now))
+        await asyncio.sleep(step)
+
+
+async def _connect_and_auth(
+    hass: HomeAssistant,
+    addr: str,
+    kl_secret: str = "",
+    wait_seconds: int = 45,
+    preferred_source: str = "",
+    char_uuid: str = WPP_CHAR_UUID,
+    *,
+    allow_noauth: bool = False,
+    min_seen_time: float = 0.0,
+    exclude_sources: set[str] | None = None,
+) -> tuple[Any, WppStream, dict[str, Any], dict[str, Any]]:
+    """Connect, run WPP 0x0101 + optional 0x0128 mutual SHA-1 auth, and return live stream."""
+    last_err: Exception | None = None
+    failed_sources: set[str] = set(s.upper() for s in exclude_sources) if exclude_sources else set()
+    min_seen = min_seen_time
+    clean_secret = kl_secret.strip()
+
+    for attempt in range(1, 3):
+        use_pref = preferred_source if attempt == 1 else ""
+        if attempt == 1:
+            ble_dev, adv_dict = await _wait_for_ble_device(
+                hass,
+                addr,
+                wait_seconds,
+                use_pref,
+                min_seen_time=min_seen,
+                exclude_sources=failed_sources or None,
+            )
+        else:
+            try:
+                ble_dev, adv_dict = await _wait_for_ble_device(
+                    hass,
+                    addr,
+                    12 if failed_sources else 25,
+                    "",
+                    min_seen_time=min_seen,
+                    exclude_sources=failed_sources or None,
+                )
+            except TimeoutError:
+                if not failed_sources:
+                    raise
+                ble_dev, adv_dict = await _wait_for_ble_device(
+                    hass,
+                    addr,
+                    13,
+                    "",
+                    min_seen_time=min_seen,
+                    exclude_sources=None,
+                )
+        _LOGGER.info(
+            "BLE connecting %s via source=%s rssi=%s (attempt %d)",
+            addr,
+            adv_dict.get("source"),
+            adv_dict.get("rssi"),
+            attempt,
+        )
+        client = None
+        subscribed = False
+        try:
+            client = await establish_connection(
+                BleakClientWithServiceCache,
+                ble_dev,
+                ble_dev.name or addr,
+                max_attempts=1 if attempt == 1 else 2,
+            )
+            _LOGGER.info(
+                "BLE connected %s via source=%s mtu=%s",
+                addr,
+                adv_dict.get("source"),
+                getattr(client, "mtu_size", None),
+            )
+
+            probe_payload = bytes.fromhex("010101000a012a0006010100000001")
+            stream = WppStream(client, char_uuid, use_response=True)
+
+            async def _start_and_probe() -> dict[str, Any]:
+                nonlocal subscribed
+                t_p0 = time.monotonic()
+                await client.start_notify(char_uuid, stream.on_notify)
+                subscribed = True
+                _LOGGER.info(
+                    "BLE start_notify OK %s (%.1fs)", addr, time.monotonic() - t_p0
+                )
+                try:
+                    stream.use_response = True
+                    await asyncio.wait_for(
+                        client.write_gatt_char(char_uuid, probe_payload, response=True),
+                        timeout=15.0,
+                    )
+                except Exception as write_err:
+                    msg_w = str(write_err).lower()
+                    if any(tok in msg_w for tok in ("auth", "encrypt", "insufficient", "pair")):
+                        raise
+                    stream.use_response = False
+                    await asyncio.wait_for(
+                        client.write_gatt_char(char_uuid, probe_payload, response=False),
+                        timeout=15.0,
+                    )
+                _LOGGER.info(
+                    "BLE probe write OK %s response=%s (%.1fs)",
+                    addr,
+                    stream.use_response,
+                    time.monotonic() - t_p0,
+                )
+                return await stream.wait_frame({0x0101, 0x0128}, timeout=15.0)
+
+            try:
+                fr1 = await _start_and_probe()
+            except Exception as err:
+                msg = str(err).lower()
+                if not any(tok in msg for tok in ("auth", "encrypt", "insufficient", "pair")):
+                    raise
+                if subscribed:
+                    try:
+                        await asyncio.wait_for(client.stop_notify(char_uuid), timeout=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    subscribed = False
+                await client.pair()
+                fr1 = await _start_and_probe()
+
+            if fr1["command"] == 0x0128:
+                while True:
+                    newer_idx = next(
+                        (i for i, f in enumerate(stream._frames) if f["command"] == 0x0128),
+                        None,
+                    )
+                    if newer_idx is None:
+                        break
+                    fr1 = stream._frames.pop(newer_idx)
+            _LOGGER.info("BLE WPP probe reply %s cmd=0x%04x", addr, fr1["command"])
+
+            probe_reply: dict[str, Any] = {}
+            auth_mode = "noauth"
+            if fr1["command"] == 0x0128:
+                tlv_0122 = next(
+                    (t for t in fr1["tlvs"] if t["type"] == 0x0122), None
+                )
+                if tlv_0122 is None:
+                    raise RuntimeError("Missing 0x0122 challenge TLV")
+                raw_0122 = bytes.fromhex(tlv_0122["hex"])
+                mac_len = raw_0122[0]
+                mac_bytes = raw_0122[1 : 1 + mac_len]
+                chal_len = raw_0122[1 + mac_len]
+                dev_chal = raw_0122[2 + mac_len : 2 + mac_len + chal_len]
+                wifi_mac = normalize_mac(mac_bytes.decode("ascii", errors="replace"))
+                if not clean_secret:
+                    raise BleAuthRequiredError(
+                        addr,
+                        wifi_mac=wifi_mac,
+                        source=str(adv_dict.get("source") or ""),
+                        rssi=adv_dict.get("rssi"),
+                    )
+                auth_mode = "kl_secret"
+                _LOGGER.info(
+                    "BLE WPP challenge %s mac=%s chal=%s",
+                    addr,
+                    mac_bytes.decode("ascii", errors="replace"),
+                    dev_chal[:4].hex(),
+                )
+                host_ans = compute_wpp_auth_hash(dev_chal, mac_bytes, clean_secret)
+                host_chal = os.urandom(16)
+                exp_dev_ans = compute_wpp_auth_hash(host_chal, mac_bytes, clean_secret)
+
+                out = tlv_encode(
+                    0x0123, bytes([len(host_ans)]) + host_ans
+                ) + tlv_encode(
+                    0x0122,
+                    bytes([len(mac_bytes)])
+                    + mac_bytes
+                    + bytes([len(host_chal)])
+                    + host_chal,
+                )
+                fr2 = await stream.request(
+                    0x0128, out, expected={0x0101, 0x0128}, timeout=8.0
+                )
+                while True:
+                    for t in fr2["tlvs"]:
+                        if t["type"] == 0x0123:
+                            ans = bytes.fromhex(t["hex"])
+                            if ans[1:] != exp_dev_ans:
+                                raise RuntimeError("Device SHA-1 mutual auth mismatch")
+                        elif t["type"] == 0x0101:
+                            probe_reply = decode_probe_reply(bytes.fromhex(t["hex"]))
+                    if probe_reply:
+                        break
+                    fr2 = await stream.wait_frame({0x0101}, timeout=6.0)
+            else:
+                if not allow_noauth and not clean_secret:
+                    _LOGGER.debug("Connected in NOAUTH mode without kl_secret (%s)", addr)
+                tlv_0101 = next(
+                    (t for t in fr1["tlvs"] if t["type"] == 0x0101), None
+                )
+                if tlv_0101 is not None:
+                    probe_reply = decode_probe_reply(bytes.fromhex(tlv_0101["hex"]))
+
+            if not probe_reply or "error" in probe_reply:
+                raise RuntimeError(f"Invalid probe reply: {probe_reply}")
+
+            probe_reply["_auth_mode"] = auth_mode
+            await stream.request(
+                0x0155, tlv_encode(0x0990, (512).to_bytes(2, "big")), timeout=6.0
+            )
+            _LOGGER.info(
+                "BLE WPP auth OK %s fw=%s mode=%s",
+                addr,
+                probe_reply.get("firmware_version"),
+                auth_mode,
+            )
+            return client, stream, adv_dict, probe_reply
+        except Exception as err:  # noqa: BLE001
+            last_err = err
+            src = adv_dict.get("source")
+            _LOGGER.warning(
+                "BLE connect/auth attempt %d via source=%s failed for %s: %s",
+                attempt,
+                src,
+                addr,
+                err,
+            )
+            if src:
+                failed_sources.add(str(src).upper())
+            min_seen = max(min_seen, time.monotonic() - 1.0)
+            if client is not None:
+                if subscribed:
+                    try:
+                        await asyncio.wait_for(client.stop_notify(char_uuid), timeout=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if client.is_connected:
+                    try:
+                        await asyncio.wait_for(client.disconnect(), timeout=4.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if isinstance(err, BleAuthRequiredError) or "mutual auth" in str(err).lower():
+                raise
+            if attempt == 1:
+                await asyncio.sleep(1.0)
+    raise RuntimeError(f"BLE connect/auth failed for {addr}: {last_err}") from last_err
+
+
+async def async_wait_device_disconnect(
+    client: Any,
+    timeout_s: float = 10.0,
+) -> tuple[bool, float]:
+    """Wait after 0x0403 / 0x0151 so device finishes its internal delay and reboots itself."""
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    while getattr(client, "is_connected", False) and time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+    return not getattr(client, "is_connected", False), round(time.monotonic() - t0, 2)
+
+
+async def async_safe_teardown(client: Any, char_uuid: str = WPP_CHAR_UUID) -> None:
+    """Close notifications/connection only if still connected."""
+    if client is None or not getattr(client, "is_connected", False):
+        return
+    try:
+        await asyncio.wait_for(client.stop_notify(char_uuid), timeout=3.0)
+    except Exception:  # noqa: BLE001
+        pass
+    if getattr(client, "is_connected", False):
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def async_probe_device(
+    hass: HomeAssistant,
+    address: str,
+    kl_secret: str,
+    *,
+    wait_seconds: int = 45,
+    preferred_source: str = "",
+) -> dict[str, Any]:
+    """Connect and return sanitized device metadata (never leaks raw factory secret)."""
+    client = None
+    try:
+        client, _stream, adv, probe = await _connect_and_auth(
+            hass, address.strip().upper(), kl_secret.strip(), wait_seconds, preferred_source
+        )
+        return {
+            "ok": True,
+            "address": address.strip().upper(),
+            "name": probe.get("name"),
+            "mac": probe.get("mac"),
+            "vid": probe.get("vid"),
+            "pid": probe.get("pid"),
+            "hardware_version": probe.get("hardware_version"),
+            "firmware_version": probe.get("firmware_version"),
+            "bootloader_version": probe.get("bootloader_version"),
+            "rescue_version": probe.get("rescue_version"),
+            "mfg_id": probe.get("mfg_id"),
+            "has_factory_secret": bool(probe.get("secret")),
+            "source": adv.get("source"),
+            "rssi": adv.get("rssi"),
+        }
+    finally:
+        await async_safe_teardown(client)
+
+
+async def async_probe_for_onboarding(
+    hass: HomeAssistant,
+    address: str,
+    *,
+    kl_secret: str = "",
+    allow_noauth: bool = True,
+    min_seen_time: float = 0.0,
+    wait_seconds: int = 45,
+    preferred_source: str = "",
+    scan_wifi: bool = True,
+) -> dict[str, Any]:
+    """Server-side probe capturing factory secret + optional Wi-Fi scan for onboarding."""
+    addr = address.strip().upper()
+    async with _get_ble_lock(addr):
+        client = None
+        try:
+            client, stream, adv, probe = await _connect_and_auth(
+                hass,
+                addr,
+                kl_secret.strip(),
+                wait_seconds,
+                preferred_source,
+                allow_noauth=allow_noauth,
+                min_seen_time=min_seen_time,
+            )
+            wifi_scan: dict[str, Any] = {"current_ssid": "", "networks": []}
+            if scan_wifi:
+                wifi_scan = await scan_wifi_on_stream(stream)
+            return {
+                "ok": True,
+                "address": addr,
+                "mac": normalize_mac(probe.get("mac") or ""),
+                "firmware_version": probe.get("firmware_version"),
+                "bootloader_version": probe.get("bootloader_version"),
+                "secret": probe.get("secret"),
+                "source": adv.get("source"),
+                "rssi": adv.get("rssi"),
+                "saved_ssid": wifi_scan.get("current_ssid", ""),
+                "aps": wifi_scan.get("networks", []),
+                "probe": probe,
+                "auth_mode": str(probe.get("_auth_mode") or "noauth"),
+                "adv": adv,
+                "wifi_scan": wifi_scan,
+            }
+        finally:
+            await async_safe_teardown(client)
+
+
+async def _owner_cmd(stream: WppStream, val: bytes) -> bytes:
+    fr = await stream.request(0x0170, tlv_encode(0x0170, val), timeout=8.0)
+    for t in fr["tlvs"]:
+        if t["type"] == 0x0170:
+            return bytes.fromhex(t["hex"])
+    raise RuntimeError("Missing 0x0170 TLV in reply")
+
+
+async def _read_owner_target(stream: WppStream) -> dict[str, Any]:
+    out = bytearray()
+    exp_hdr: tuple[int, int] | None = None
+    while True:
+        d = await _owner_cmd(stream, bytes([1, 5, len(out)]))
+        if len(d) < 5 or d[:2] != b"\x01\x05":
+            raise RuntimeError(f"Bad op=5 reply: {d.hex()}")
+        if d[2] == 2 and not out:
+            return {"unset": True, "status": 2}
+        if (
+            d[2] != 0
+            or d[3] not in (0, 1)
+            or not 1 <= d[4] <= 63
+            or not 1 <= len(d) - 5 <= 6
+        ):
+            raise RuntimeError(f"Invalid owner slice: {d.hex()}")
+        hdr = (d[3], d[4])
+        if exp_hdr is not None and hdr != exp_hdr:
+            raise RuntimeError("Owner target changed mid-read")
+        exp_hdr = hdr
+        out.extend(d[5:])
+        if len(out) > d[4]:
+            raise RuntimeError("Owner target overflow")
+        if len(out) == d[4]:
+            return {
+                "unset": False,
+                "status": 0,
+                "transport": "https" if d[3] else "http",
+                "host": out.decode("ascii"),
+            }
+
+
+async def _write_owner_target(
+    stream: WppStream, host: str, transport: str
+) -> dict[str, Any]:
+    raw_host = host.encode("ascii")
+    if not 1 <= len(raw_host) <= 48:
+        raise RuntimeError("Host length must be 1..48 bytes")
+    ident = secrets.randbelow(255) + 1
+    mode = 1 if transport == "https" else 0
+    cmds = [bytes([1, 2, ident, mode, len(raw_host)])]
+    for off in range(0, len(raw_host), 6):
+        chunk = raw_host[off : off + 6]
+        cmds.append(bytes([1, 3, ident, off, len(chunk)]) + chunk)
+    cmds.append(bytes([1, 4, ident]))
+    for cmd in cmds:
+        rep = await _owner_cmd(stream, cmd)
+        if rep != bytes([1, cmd[1], 0, mode, 0]):
+            raise RuntimeError(f"Owner write op={cmd[1]} rejected: {rep.hex()}")
+    rb = await _read_owner_target(stream)
+    if rb.get("host") != host or rb.get("transport") != transport:
+        raise RuntimeError(f"Owner target readback mismatch: {rb}")
+    return rb
+
+
+async def set_account_secret_on_stream(
+    stream: WppStream, user_id: int, kl_secret: str
+) -> None:
+    """Provision WSM02 account user_id and local BLE pairing secret via WPP 0x0134."""
+    payload = encode_account_secret_set(user_id, kl_secret)
+    await stream.request(0x0134, payload, timeout=8.0)
+
+
+async def send_setup_ok_on_stream(stream: WppStream) -> None:
+    """Mark WSM02 factory setup complete via WPP 0x0113 (clears NVRAM 0xA2)."""
+    await stream.request(0x0113, b"", timeout=8.0)
+
+
+async def reboot_on_stream(
+    stream: WppStream, client: Any, delay_ms: int = 0
+) -> bool:
+    """Send WPP 0x0151 reboot request and wait for BLE link drop."""
+    try:
+        await stream.request(
+            0x0151,
+            tlv_encode(0x098A, int(delay_ms).to_bytes(4, "big")),
+            timeout=4.0,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    if client is None:
+        return False
+    disconnected, _ = await async_wait_device_disconnect(client, timeout_s=6.0)
+    return disconnected
+
+
+async def async_configure_target(
+    hass: HomeAssistant,
+    address: str,
+    kl_secret: str,
+    *,
+    action: str = "set_and_reboot",
+    host: str = "",
+    transport: str = "https",
+    reboot_delay: int = 0,
+    wait_seconds: int = 45,
+    preferred_source: str = "",
+) -> dict[str, Any]:
+    """Configure WPP 0x0170 owner server target and/or trigger reboot in one session."""
+    client = None
+    try:
+        client, stream, adv, probe = await _connect_and_auth(
+            hass, address.strip().upper(), kl_secret.strip(), wait_seconds, preferred_source
+        )
+        base = {
+            "ok": True,
+            "action": action,
+            "source": adv.get("source"),
+            "firmware_version": probe.get("firmware_version"),
+            "bootloader_version": probe.get("bootloader_version"),
+            "mac": normalize_mac(probe.get("mac") or ""),
+        }
+        if action == "read":
+            try:
+                return {**base, **(await _read_owner_target(stream))}
+            except Exception as err:  # noqa: BLE001
+                return {**base, "ok": False, "error": str(err)}
+
+        if action == "set":
+            rb = await _write_owner_target(stream, host.strip(), transport)
+            return {**base, **rb, "readback_matches": True}
+
+        if action == "set_and_reboot":
+            try:
+                initial_owner: dict[str, Any] = await _read_owner_target(stream)
+            except Exception as err:  # noqa: BLE001
+                initial_owner = {"error": str(err)}
+            try:
+                rb = await _write_owner_target(stream, host.strip(), transport)
+            except Exception as err:  # noqa: BLE001
+                return {**base, "ok": False, "initial_owner": initial_owner, "error": str(err)}
+            disconnected = await reboot_on_stream(stream, client, reboot_delay)
+            return {
+                **base,
+                **rb,
+                "initial_owner": initial_owner,
+                "readback_matches": True,
+                "reboot_sent": True,
+                "device_disconnected": disconnected,
+            }
+
+        disconnected = await reboot_on_stream(stream, client, reboot_delay)
+        return {**base, "reboot_sent": True, "device_disconnected": disconnected}
+    finally:
+        await async_safe_teardown(client)
+
+
+async def stream_ota_image(
+    client: Any,
+    stream: WppStream,
+    image: bytes,
+    *,
+    char_uuid: str = WPP_CHAR_UUID,
+    pipelined: bool = True,
+    packet_delay_ms: int = 35,
+    progress_cb: Callable[[int, int, int, int], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Transfer image via WPP 0x0401/0x0402/0x0403 and wait for device self-disconnect."""
+    t_start = time.monotonic()
+    fr_start = await stream.request(
+        0x0401,
+        tlv_encode(0x0401, b"\x00" + len(image).to_bytes(4, "big")),
+        timeout=90.0,
+    )
+    pl = fr_start["payload"]
+    if len(pl) != 4 or pl[0] != 0:
+        raise RuntimeError(f"0x0401 start rejected: {pl.hex()}")
+    offered, batch = struct.unpack_from(">HB", pl, 1)
+    mtu = getattr(client, "mtu_size", None) or 23
+    chunk_size = min(offered, max(20, mtu - 3))
+    if not (20 <= chunk_size <= 512) or not (1 <= batch <= 32):
+        raise RuntimeError(f"Invalid OTA params offered={offered} batch={batch} mtu={mtu}")
+
+    sent = 0
+    packets = 0
+    delay_s = max(0, packet_delay_ms) / 1000.0
+    total_packets = (len(image) + chunk_size - 1) // chunk_size
+
+    while sent < len(image):
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("BLE firmware upload cancelled")
+        chunk = image[sent : sent + chunk_size]
+        is_batch_end = ((packets + 1) % batch == 0) or (sent + len(chunk) >= len(image))
+        write_with_resp = True if (not pipelined or is_batch_end) else False
+
+        await asyncio.wait_for(
+            client.write_gatt_char(char_uuid, chunk, response=write_with_resp),
+            timeout=30.0,
+        )
+        sent += len(chunk)
+        packets += 1
+
+        if packets % batch == 0 and sent < len(image):
+            fr_ack = await stream.wait_frame({0x0402}, timeout=60.0)
+            if fr_ack["payload"]:
+                raise RuntimeError(f"Unexpected 0x0402 payload: {fr_ack['payload'].hex()}")
+            if progress_cb is not None:
+                progress_cb(sent, len(image), packets, total_packets)
+            await asyncio.sleep(0.03)
+        elif not write_with_resp and delay_s > 0:
+            await asyncio.sleep(delay_s)
+
+    if progress_cb is not None:
+        progress_cb(sent, len(image), packets, total_packets)
+
+    fr_done = await stream.wait_frame({0x0403}, timeout=90.0, ignore={0x0402})
+    if fr_done["payload"]:
+        raise RuntimeError(f"Unexpected 0x0403 payload: {fr_done['payload'].hex()}")
+
+    # Wait until device completes its 501ms delay and drops BLE itself into BL6.
+    disconnected, wait_s = await async_wait_device_disconnect(client, timeout_s=10.0)
+    return {
+        "ok": True,
+        "stage": "completed_0403",
+        "sent": sent,
+        "packets": packets,
+        "mtu": mtu,
+        "chunk_size": chunk_size,
+        "batch": batch,
+        "pipelined": pipelined,
+        "device_disconnected": disconnected,
+        "disconnect_wait_s": wait_s,
+        "elapsed_s": round(time.monotonic() - t_start, 2),
+    }
+
+
+async def async_flash_firmware(
+    hass: HomeAssistant,
+    address: str,
+    kl_secret: str,
+    image: bytes,
+    *,
+    expected_sha256: str = "",
+    pipelined: bool = True,
+    packet_delay_ms: int = 35,
+    wait_seconds: int = 120,
+    preferred_source: str = "",
+    allow_noauth: bool = False,
+    min_seen_time: float = 0.0,
+    progress_cb: Callable[[int, int, int, int], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Connect over BLE and flash a verified firmware image to WSM02/BL6 device."""
+    actual_sha = hashlib.sha256(image).hexdigest().lower()
+    if expected_sha256 and actual_sha != expected_sha256.strip().lower():
+        raise ValueError(f"Firmware SHA-256 mismatch: {actual_sha}")
+    if not (0 < len(image) <= 0xFA000):
+        raise ValueError(f"Invalid firmware size: {len(image)}")
+
+    addr = address.strip().upper()
+    async with _get_ble_lock(addr):
+        client = None
+        last_log_batch = -5
+        try:
+            client, stream, adv, probe = await _connect_and_auth(
+                hass,
+                addr,
+                kl_secret.strip(),
+                wait_seconds,
+                preferred_source,
+                allow_noauth=allow_noauth,
+                min_seen_time=min_seen_time,
+            )
+            if probe.get("bootloader_version") != 6:
+                raise RuntimeError(f"Unsupported bootloader: {probe.get('bootloader_version')}")
+
+            def _emit_progress(sent: int, total: int, pkts: int, total_pkts: int) -> None:
+                nonlocal last_log_batch
+                pct = round((sent / total) * 100.0, 1)
+                batch_idx = pkts // 15
+                if batch_idx - last_log_batch >= 5 or sent >= total:
+                    last_log_batch = batch_idx
+                    _LOGGER.info(
+                        "OTA progress %s: %d/%d bytes (%.1f%%)",
+                        addr,
+                        sent,
+                        total,
+                        pct,
+                    )
+                    if hass is not None:
+                        hass.bus.async_fire(
+                            EVENT_OTA_PROGRESS,
+                            {
+                                "address": addr,
+                                "sent": sent,
+                                "total": total,
+                                "packets": pkts,
+                                "total_packets": total_pkts,
+                                "pct": pct,
+                            },
+                        )
+                if progress_cb is not None:
+                    progress_cb(sent, total, pkts, total_pkts)
+
+            res = await stream_ota_image(
+                client,
+                stream,
+                image,
+                pipelined=pipelined,
+                packet_delay_ms=packet_delay_ms,
+                progress_cb=_emit_progress,
+                cancel_event=cancel_event,
+            )
+            res["source"] = adv.get("source")
+            res["from_fw"] = probe.get("firmware_version")
+            res["auth_mode"] = probe.get("_auth_mode")
+            res["sha256"] = actual_sha
+            return res
+        finally:
+            await async_safe_teardown(client)
+
+
+def decode_wifi_security(auth_flags: int) -> tuple[str, bool]:
+    """Map WSM02 WPP auth_flags bitmask (table 0x735b8) to label and requires_password."""
+    if auth_flags == 0x01 or auth_flags == 0:
+        return "Open", False
+    if auth_flags & 0xF0:
+        return "WPA2-Enterprise", True
+    if auth_flags == 0x0C:
+        return "WPA/WPA2", True
+    if auth_flags & 0x08:
+        return "WPA2", True
+    if auth_flags & 0x04:
+        return "WPA", True
+    if auth_flags & 0x02:
+        return "WEP", True
+    return f"Secured (0x{auth_flags:02x})", True
+
+
+def decode_saved_wifi_tlv(raw: bytes) -> str:
+    """Decode TLV 0x0104 reply from WPP 0x0104 GET_WIFI_CONFIG (never exposes password)."""
+    if not raw:
+        return ""
+    slen = raw[0]
+    if 1 + slen > len(raw):
+        raise ValueError(f"Truncated saved SSID TLV: len={slen} total={len(raw)}")
+    return raw[1 : 1 + slen].decode("utf-8", errors="replace")
+
+
+def decode_wifi_scan_tlv(raw: bytes) -> dict[str, Any]:
+    """Decode TLV 0x0103 from WPP 0x0102 WIFI_SCAN_RESULT."""
+    if len(raw) < 4:
+        raise ValueError(f"Short Wi-Fi scan TLV: {len(raw)}")
+    slen = raw[0]
+    if 1 + slen + 3 > len(raw):
+        raise ValueError(f"Truncated Wi-Fi scan TLV: slen={slen} total={len(raw)}")
+    ssid = raw[1 : 1 + slen].decode("utf-8", errors="replace")
+    rssi = struct.unpack_from("b", raw, 1 + slen)[0]
+    auth_flags = int.from_bytes(raw[2 + slen : 4 + slen], "big")
+    security, requires_password = decode_wifi_security(auth_flags)
+    return {
+        "ssid": ssid,
+        "rssi": rssi,
+        "auth_flags": auth_flags,
+        "security": security,
+        "requires_password": requires_password,
+    }
+
+
+def encode_wifi_connect_payload(ssid: str, password: str = "") -> bytes:
+    """Build WPP 0x0103 payload containing TLV 0x0104 (ssid pstr + password pstr)."""
+    ssid_bytes = ssid.encode("utf-8")
+    pass_bytes = password.encode("utf-8")
+    if not 1 <= len(ssid_bytes) <= 32:
+        raise ValueError("SSID must be 1 to 32 UTF-8 bytes")
+    if len(pass_bytes) > 64:
+        raise ValueError("Wi-Fi password must be at most 64 UTF-8 bytes")
+    val = bytes([len(ssid_bytes)]) + ssid_bytes + bytes([len(pass_bytes)]) + pass_bytes
+    return tlv_encode(0x0104, val)
+
+
+def decode_wifi_connect_reply(tlvs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Decode TLV 0x0106 (connect status) and optional TLV 0x010a (AP BSSID)."""
+    tlv_0106 = next((t for t in tlvs if t["type"] == 0x0106), None)
+    if tlv_0106 is None:
+        return {
+            "ok": False,
+            "saved": False,
+            "error_code": "wifi_connect_failed",
+            "message": "Device reply missing TLV 0x0106 status",
+        }
+    raw = bytes.fromhex(tlv_0106["hex"])
+    if len(raw) < 10:
+        return {
+            "ok": False,
+            "saved": False,
+            "error_code": "wifi_connect_failed",
+            "message": f"Malformed TLV 0x0106 length {len(raw)}",
+        }
+    wifi_rc = raw[0]
+    dhcp_rc = raw[1]
+    dns_rc = raw[2]
+    ip_len = raw[3]
+    if 4 + ip_len + 6 > len(raw):
+        return {
+            "ok": False,
+            "saved": False,
+            "error_code": "wifi_connect_failed",
+            "message": f"Truncated TLV 0x0106 ip_len={ip_len} total={len(raw)}",
+        }
+    ip_str = raw[4 : 4 + ip_len].decode("ascii", errors="replace")
+    probe_rc = raw[4 + ip_len]
+    ws_rc = raw[5 + ip_len]
+    http_status = int.from_bytes(raw[6 + ip_len : 10 + ip_len], "big", signed=True)
+
+    bssid = ""
+    tlv_010a = next((t for t in tlvs if t["type"] == 0x010A), None)
+    if tlv_010a is not None:
+        braw = bytes.fromhex(tlv_010a["hex"])
+        if len(braw) >= 7:
+            blen = min(braw[0], len(braw) - 1)
+            bssid = ":".join(f"{b:02x}" for b in braw[1 : 1 + blen])
+
+    if wifi_rc != 0:
+        err_map = {
+            2: ("wifi_no_ssid", "Wi-Fi network not found (only 2.4 GHz networks are supported)"),
+            3: ("wifi_bad_key", "Incorrect Wi-Fi password or authentication failure"),
+            4: ("wifi_bad_key", "Wi-Fi authentication rejected (code 4)"),
+            5: ("wifi_connect_failed", "Wi-Fi association failed (code 5)"),
+            6: ("wifi_connect_failed", "Wi-Fi handshake timed out (code 6)"),
+        }
+        error_code, message = err_map.get(
+            wifi_rc, ("wifi_connect_failed", f"Wi-Fi join failed (code {wifi_rc})")
+        )
+        saved = False
+        ok = False
+    elif dhcp_rc != 0:
+        error_code = "wifi_dhcp_failed"
+        message = f"Joined Wi-Fi AP, but DHCP failed (code {dhcp_rc})"
+        saved = False
+        ok = False
+    elif dns_rc != 0 or probe_rc != 0 or ws_rc != 0:
+        error_code = "wifi_hub_unreachable"
+        message = (
+            f"Connected to Wi-Fi ({ip_str or 'no IP'}), but Home Assistant hub probe failed "
+            f"(dns={dns_rc}, probe={probe_rc}, ws={ws_rc}); credentials not saved"
+        )
+        saved = False
+        ok = False
+    else:
+        error_code = ""
+        message = f"Connected and saved Wi-Fi ({ip_str})" if ip_str else "Connected and saved Wi-Fi"
+        saved = True
+        ok = True
+
+    return {
+        "ok": ok,
+        "saved": saved,
+        "error_code": error_code,
+        "message": message,
+        "wifi_rc": wifi_rc,
+        "dhcp_rc": dhcp_rc,
+        "dns_rc": dns_rc,
+        "probe_rc": probe_rc,
+        "ws_rc": ws_rc,
+        "http_status": http_status,
+        "ip": ip_str,
+        "bssid": bssid,
+    }
+
+
+async def scan_wifi_on_stream(stream: WppStream, *, timeout: float = 25.0) -> dict[str, Any]:
+    """Read saved SSID (0x0104) and scan visible 2.4 GHz networks (0x0102)."""
+    current_ssid = ""
+    try:
+        fr_cfg = await stream.request(0x0104, timeout=5.0)
+        tlv_cfg = next((t for t in fr_cfg["tlvs"] if t["type"] == 0x0104), None)
+        if tlv_cfg is not None:
+            current_ssid = decode_saved_wifi_tlv(bytes.fromhex(tlv_cfg["hex"]))
+    except Exception:  # noqa: BLE001
+        pass
+
+    await stream.send(0x0102, tlv_encode(0x0102, b"\x00"))
+    deadline = time.monotonic() + timeout
+    best_by_ssid: dict[str, dict[str, Any]] = {}
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for end of Wi-Fi scan")
+        fr = await stream.wait_frame({0x0102}, timeout=remaining)
+        done = not fr["payload"]
+        for t in fr["tlvs"]:
+            if t["type"] == 0x0100:
+                done = True
+            elif t["type"] == 0x0103:
+                item = decode_wifi_scan_tlv(bytes.fromhex(t["hex"]))
+                ssid = item["ssid"]
+                if not ssid:
+                    continue
+                prev = best_by_ssid.get(ssid)
+                if prev is None or item["rssi"] > prev["rssi"]:
+                    best_by_ssid[ssid] = item
+        if done:
+            break
+
+    networks = sorted(
+        best_by_ssid.values(),
+        key=lambda net: (net["rssi"], net["ssid"]),
+        reverse=True,
+    )
+    return {
+        "ok": True,
+        "current_ssid": current_ssid,
+        "networks": networks,
+    }
+
+
+async def configure_wifi_on_stream(
+    stream: WppStream,
+    ssid: str,
+    password: str = "",
+    *,
+    owner_host: str = "",
+    owner_transport: str = "https",
+    reboot_after: bool = False,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Optionally update owner hub target, join + save Wi-Fi via WPP 0x0103, and reboot."""
+    owner_updated = False
+    owner_target_error = ""
+    target_host = owner_host.strip()
+    if target_host:
+        try:
+            await _write_owner_target(stream, target_host, owner_transport)
+            owner_updated = True
+        except Exception as err:  # noqa: BLE001
+            owner_target_error = str(err)
+
+    payload = encode_wifi_connect_payload(ssid, password)
+    fr = await stream.request(0x0103, payload, timeout=45.0)
+    res = decode_wifi_connect_reply(fr["tlvs"])
+    res["ssid"] = ssid
+    res["owner_updated"] = owner_updated
+    if owner_target_error:
+        res["owner_target_error"] = owner_target_error
+    res["reboot_sent"] = False
+    res["device_disconnected"] = False
+
+    if res["saved"] and reboot_after:
+        res["reboot_sent"] = True
+        res["device_disconnected"] = await reboot_on_stream(stream, client, delay_ms=0)
+    return res
+
+
+async def async_provision_v103_on_ble(
+    hass: HomeAssistant,
+    address: str,
+    *,
+    kl_secret: str = "",
+    allow_noauth: bool = False,
+    owner_host: str,
+    owner_transport: str = "https",
+    ssid: str,
+    password: str = "",
+    set_account_secret: bool = False,
+    user_id: int = 1,
+    new_kl_secret: str = "",
+    send_setup_ok: bool = False,
+    reboot_after: bool = True,
+    wait_seconds: int = 120,
+    min_seen_time: float = 0.0,
+    preferred_source: str = "",
+) -> dict[str, Any]:
+    """Safely configure owner target, Wi-Fi, optional kl_secret + setup_ok, and reboot."""
+    addr = address.strip().upper()
+    async with _get_ble_lock(addr):
+        client = None
+        try:
+            client, stream, adv, probe = await _connect_and_auth(
+                hass,
+                addr,
+                kl_secret.strip(),
+                wait_seconds,
+                preferred_source,
+                allow_noauth=allow_noauth,
+                min_seen_time=min_seen_time,
+            )
+            fw_ver = probe.get("firmware_version")
+            await _write_owner_target(stream, owner_host.strip(), owner_transport)
+
+            wifi_res = await configure_wifi_on_stream(
+                stream,
+                ssid,
+                password,
+                owner_host="",
+                reboot_after=False,
+                client=client,
+            )
+            if not wifi_res.get("saved"):
+                return {
+                    **wifi_res,
+                    "ok": False,
+                    "saved": False,
+                    "address": addr,
+                    "source": adv.get("source"),
+                    "firmware_version": fw_ver,
+                    "owner_updated": True,
+                    "account_secret_set": False,
+                    "setup_ok_sent": False,
+                    "reboot_sent": False,
+                    "device_disconnected": False,
+                }
+
+            account_secret_set = False
+            if set_account_secret and new_kl_secret:
+                await set_account_secret_on_stream(stream, user_id, new_kl_secret)
+                account_secret_set = True
+
+            setup_ok_sent = False
+            if send_setup_ok:
+                await send_setup_ok_on_stream(stream)
+                setup_ok_sent = True
+
+            reboot_sent = False
+            disconnected = False
+            if reboot_after:
+                reboot_sent = True
+                disconnected = await reboot_on_stream(stream, client, delay_ms=0)
+
+            return {
+                **wifi_res,
+                "ok": True,
+                "saved": True,
+                "address": addr,
+                "source": adv.get("source"),
+                "firmware_version": fw_ver,
+                "owner_updated": True,
+                "account_secret_set": account_secret_set,
+                "setup_ok_sent": setup_ok_sent,
+                "reboot_sent": reboot_sent,
+                "device_disconnected": disconnected,
+            }
+        finally:
+            await async_safe_teardown(client)
+
+
+async def async_scan_wifi(
+    hass: HomeAssistant,
+    address: str,
+    kl_secret: str,
+    *,
+    wait_seconds: int = 120,
+    preferred_source: str = "",
+) -> dict[str, Any]:
+    """Connect over BLE WPP and return saved SSID plus scanned 2.4 GHz APs."""
+    addr = address.strip().upper()
+    async with _get_ble_lock(addr):
+        client = None
+        try:
+            client, stream, adv, probe = await _connect_and_auth(
+                hass, addr, kl_secret.strip(), wait_seconds, preferred_source
+            )
+            res = await scan_wifi_on_stream(stream)
+            res["address"] = addr
+            res["source"] = adv.get("source")
+            res["rssi"] = adv.get("rssi")
+            res["mac"] = normalize_mac(probe.get("mac") or "")
+            return res
+        finally:
+            await async_safe_teardown(client)
+
+
+async def async_configure_wifi(
+    hass: HomeAssistant,
+    address: str,
+    kl_secret: str,
+    ssid: str,
+    password: str = "",
+    *,
+    owner_host: str = "",
+    owner_transport: str = "https",
+    reboot_after: bool = False,
+    wait_seconds: int = 120,
+    preferred_source: str = "",
+) -> dict[str, Any]:
+    """Connect over BLE WPP, configure Wi-Fi credentials, and optionally reboot."""
+    addr = address.strip().upper()
+    async with _get_ble_lock(addr):
+        client = None
+        try:
+            client, stream, adv, probe = await _connect_and_auth(
+                hass, addr, kl_secret.strip(), wait_seconds, preferred_source
+            )
+            res = await configure_wifi_on_stream(
+                stream,
+                ssid,
+                password,
+                owner_host=owner_host,
+                owner_transport=owner_transport,
+                reboot_after=reboot_after,
+                client=client,
+            )
+            res["address"] = addr
+            res["source"] = adv.get("source")
+            res["mac"] = normalize_mac(probe.get("mac") or "")
+            return res
+        finally:
+            await async_safe_teardown(client)

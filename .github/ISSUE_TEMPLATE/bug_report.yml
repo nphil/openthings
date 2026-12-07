@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report a bug or compatibility issue in OpenThings
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the issue and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: ha_version
+    attributes:
+      label: Home Assistant version
+      placeholder: "e.g. 2026.11.0"
+    validations:
+      required: true
+  - type: input
+    id: device_model
+    attributes:
+      label: Withings device model & firmware
+      placeholder: "e.g. WSM02 fw 103"
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs / Diagnostics
+      description: Paste relevant Home Assistant logs or redacted diagnostics output (never share secret or kl_secret).
+      render: text

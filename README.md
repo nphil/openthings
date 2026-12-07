@@ -1,0 +1,99 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="custom_components/openthings/brand/dark_logo.svg" />
+    <img src="custom_components/openthings/brand/logo.svg" alt="OpenThings" width="520" />
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/nphil/openthings/actions/workflows/ci.yml">
+    <img src="https://github.com/nphil/openthings/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+  <a href="https://github.com/nphil/openthings/releases">
+    <img src="https://img.shields.io/github/v/release/nphil/openthings?include_prereleases" alt="Latest Release" />
+  </a>
+  <a href="https://hacs.xyz/">
+    <img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/nphil/openthings" alt="MIT License" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://my.home-assistant.io/redirect/hacs_repository/?owner=nphil&repository=openthings&category=integration">
+    <img src="https://my.home-assistant.io/badges/hacs_repository.svg" alt="Open your Home Assistant instance and open a repository inside the Home Assistant Community Store." />
+  </a>
+</p>
+
+# OpenThings for Home Assistant
+
+**OpenThings** is a fully local Home Assistant integration and Lovelace card for custom-firmware Withings smart home and health devices. It replaces proprietary cloud polling with a local TLS/HTTP endpoint running inside Home Assistant, paired with guided Bluetooth onboarding via Home Assistant Bluetooth and a built-in historical statistics importer.
+
+> No proprietary firmware binaries, keys, or user telemetry are shipped in this repository. Only open-source binary patch sources, patch recipes, and verification tools are included.
+
+## Preview
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/sleep-card-dark.png" />
+    <img src="docs/images/sleep-card-light.png" alt="OpenThings Sleep Dashboard Card" width="900" />
+  </picture>
+</p>
+
+| Guided Sleep Mat Onboarding | Hardware & Bed Controls |
+| :---: | :---: |
+| <img src="docs/images/onboarding-wizard.png" alt="OpenThings Onboarding Wizard" width="440" /> | <img src="docs/images/hardware-settings.png" alt="OpenThings Hardware Controls" width="440" /> |
+
+## Highlights
+
+- **100% Local Operation**: Local self-signed HTTPS (`8445`) and HTTP (`8085`) ingestion server with session HMAC verification, zero cloud round-trips, and non-blocking event-loop architecture.
+- **Guided Sleep Mat Onboarding Wizard**:
+  - **Factory-New or Reset Mats (`NOAUTH`)**: Hold the side pinhole for 5 seconds and OpenThings discovers the mat, extracts its hardware secret over BLE, flashes `v103` custom firmware, configures Wi-Fi and local sync, provisions a fresh `kl_secret`, clears factory mode, and reboots with **zero USB replugging**.
+  - **Already-Paired Mats**: Keep an existing pairing by authenticating with `kl_secret` and following the guided replug checkpoint.
+  - **Resumable Checkpoints**: Firmware flashing completion (`flash_completed`) is latched so fixing a Wi-Fi typo never re-flashes the mat.
+- **Shared King Bed & Separate Bed Topologies**:
+  - Pair two mats under a shared bed (`left` and `right` sides) with unified Left/Right visualization, automatic HA area inheritance, and aggregated **`Anyone in bed`** / **`Both in bed`** binary sensors.
+  - Standalone mats keep individual separate-bed placement (`single`).
+- **Built-in Withings Sleep Statistics Importer**:
+  - Pull long-term sleep history from **Home Assistant's native Cloud `withings` integration** (`Cloud API + Recorder`), from **HA Recorder history**, or from an uploaded **Withings GDPR `.zip` / `sleep.csv` / `.json` export**.
+  - Writes Home Assistant Long-Term Statistics strictly for live enabled OpenThings entities (zero orphaned statistics) and backfills the interactive 30-night Sleep Card.
+- **Multi-Device Support**:
+  - Withings Sleep / Sleep Analyzer (`WSM02`, model `63`) - full minute hypnogram, HR, RR, HRV RMSSD/SDNN, snoring, AHI, mat pressure/temperature, Sleep Score, Recovery Score, hardware controls.
+  - Withings Body+ Scale (`WBS05`, model `5`) - local weight, body fat, muscle mass, bone mass, hydration, temperature, pulse wave velocity.
+  - Withings Thermo (`SCT01`, model `70`) - local body and ambient temperature measurements.
+- **Trivial Rebranding**: Core constants live in [const.py](custom_components/openthings/const.py) and [openthings-brand.js](custom_components/openthings/www/openthings-brand.js).
+
+## Installation
+
+### Option 1: HACS / Home Assistant Marketplace (Recommended)
+1. Ensure Home Assistant's built-in **Bluetooth** integration is active (via a local adapter, USB dongle, or any optional active ESPHome Bluetooth Proxy) and that ports `8445` (HTTPS) and `8085` (HTTP) on your Home Assistant host are reachable from your Wi-Fi LAN.
+2. Click the **Open in HACS** badge above, or manually add `https://github.com/nphil/openthings` as a custom **Integration** repository in HACS (or Home Assistant 2026.11+ Marketplace).
+3. Download **OpenThings** and restart Home Assistant.
+4. Add the **OpenThings** integration via **Settings > Devices & Services > Add Integration**, entering your Home Assistant LAN IP or hostname.
+
+### Option 2: Manual Installation
+1. Download `openthings.zip` from the [latest release](https://github.com/nphil/openthings/releases/latest) (or copy `custom_components/openthings` from this repository) into `<config>/custom_components/openthings`.
+2. Restart Home Assistant.
+3. Add the **OpenThings** integration via **Settings > Devices & Services > Add Integration** and add a `custom:openthings-sleep-card` card to any dashboard.
+
+## Documentation
+
+- [Onboarding & Shared Bed Guide](docs/ONBOARDING.md)
+- [System Architecture & Local API](docs/ARCHITECTURE.md)
+- [WSM02 Firmware & WPP Protocol Research](docs/FIRMWARE_RESEARCH.md)
+- [Credits & Attribution](docs/CREDITS.md)
+- [Troubleshooting Guide](docs/TROUBLESHOOTING.md)
+
+## Credits & Attribution
+
+OpenThings stands on the shoulders of community Withings reverse-engineering efforts:
+
+- **Tom Anthony / [YourOwnWeigh](https://github.com/TomAnthony/YourOwnWeigh)** (MIT) for pioneering Bootloader 6 Withings firmware patches, the `YOW1` owner-server protocol (`WPP 0x0170`), and Unicorn BL6 validation.
+- **[rworne/withings-ble-protocol-study](https://github.com/rworne/withings-ble-protocol-study)** for open documentation of Withings' BLE WPP framing and authentication flows.
+
+See [CREDITS.md](docs/CREDITS.md) for the complete list of upstream libraries and tools.
+
+## Disclaimer
+
+Withings and Sleep Analyzer are trademarks of their respective owners. This project is an independent open-source interoperability effort for hardware you own and is not affiliated with or endorsed by Withings. Always verify local laws regarding firmware modification before flashing.

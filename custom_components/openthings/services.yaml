@@ -1,0 +1,233 @@
+send_command:
+  name: Send Device Command
+  description: Queue an X-Yow-Cmd command delivered on the device's next /once or /v2/session check-in.
+  fields:
+    mac:
+      name: Device MAC
+      description: Wi-Fi MAC address (aa:bb:cc:dd:ee:ff) of the registered device.
+      required: true
+      selector:
+        text:
+    command:
+      name: Command
+      required: true
+      selector:
+        select:
+          options:
+            - reboot
+            - maint
+            - ota
+            - ping
+
+stage_wifi_ota:
+  name: Stage Wi-Fi OTA Firmware
+  description: Stage a verified local WSM02 firmware binary for chunked delivery on the mat's next check-in.
+  fields:
+    mac:
+      name: Device MAC
+      required: true
+      selector:
+        text:
+    firmware_path:
+      name: Firmware File Path (Optional)
+      description: Optional path inside openthings_firmware/ or component firmware/. Defaults to latest local wsm02_yow_103.bin.
+      selector:
+        text:
+    sha256:
+      name: Expected SHA-256 (Optional)
+      selector:
+        text:
+    transport:
+      name: Transport
+      default: https
+      selector:
+        select:
+          options:
+            - https
+            - http
+
+flash_ble_firmware:
+  name: Flash Firmware via Bluetooth
+  description: Stream a validated WSM02 firmware image over BLE via Home Assistant Bluetooth adapter or proxy.
+  fields:
+    address:
+      name: Bluetooth MAC Address
+      required: true
+      selector:
+        text:
+    kl_secret:
+      name: Local BLE Key (Optional if configured or in factory NOAUTH)
+      selector:
+        text:
+    firmware_path:
+      name: Firmware File Path (Optional)
+      selector:
+        text:
+    sha256:
+      name: Expected SHA-256 (Optional)
+      selector:
+        text:
+    allow_noauth:
+      name: Allow Factory NOAUTH Session
+      default: false
+      selector:
+        boolean:
+    preferred_source:
+      name: Preferred Proxy / Adapter (Optional)
+      selector:
+        text:
+
+scan_wifi:
+  name: Scan Nearby 2.4 GHz Wi-Fi (BLE)
+  description: Ask a connected Sleep Mat over Bluetooth to report its saved SSID and visible 2.4 GHz APs.
+  fields:
+    address:
+      name: Bluetooth MAC Address
+      required: true
+      selector:
+        text:
+    kl_secret:
+      name: Local BLE Key (Optional if configured)
+      selector:
+        text:
+    preferred_source:
+      name: Preferred Proxy / Adapter (Optional)
+      selector:
+        text:
+
+configure_wifi:
+  name: Configure Mat Wi-Fi (BLE)
+  description: Write Wi-Fi credentials (and optional local server target) to a Sleep Mat over Bluetooth.
+  fields:
+    address:
+      name: Bluetooth MAC Address
+      required: true
+      selector:
+        text:
+    kl_secret:
+      name: Local BLE Key (Optional if configured)
+      selector:
+        text:
+    ssid:
+      name: 2.4 GHz Wi-Fi SSID
+      required: true
+      selector:
+        text:
+    password:
+      name: Wi-Fi Password
+      default: ""
+      selector:
+        text:
+          type: password
+    owner_host:
+      name: Owner Server Target (host or host:port, Optional)
+      selector:
+        text:
+    owner_transport:
+      name: Owner Transport
+      default: https
+      selector:
+        select:
+          options:
+            - https
+            - http
+    reboot:
+      name: Reboot After Saving
+      default: true
+      selector:
+        boolean:
+    preferred_source:
+      name: Preferred Proxy / Adapter (Optional)
+      selector:
+        text:
+
+configure_owner_target:
+  name: Configure Owner Server Target (BLE)
+  description: Read or update the mat's local sync server target (WPP 0x0170) or reboot it over Bluetooth.
+  fields:
+    address:
+      name: Bluetooth MAC Address
+      required: true
+      selector:
+        text:
+    kl_secret:
+      name: Local BLE Key (Optional if configured)
+      selector:
+        text:
+    action:
+      name: Action
+      default: set_and_reboot
+      selector:
+        select:
+          options:
+            - read
+            - set
+            - reboot
+            - set_and_reboot
+    host:
+      name: Local Hub Host or Host:Port
+      selector:
+        text:
+    transport:
+      name: Transport
+      default: https
+      selector:
+        select:
+          options:
+            - https
+            - http
+    reboot_delay:
+      name: Reboot Delay (ms)
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 60000
+    preferred_source:
+      name: Preferred Proxy / Adapter (Optional)
+      selector:
+        text:
+
+import_withings_sleep:
+  name: Import Withings Sleep Statistics
+  description: Import historical Withings sleep metrics from Home Assistant's native cloud Withings integration, existing Recorder statistics, or an uploaded GDPR export into OpenThings Recorder history and Sleep Card nights.
+  fields:
+    mac:
+      name: Target OpenThings Sleep Mat MAC
+      required: true
+      selector:
+        text:
+    withings_entry_id:
+      name: Native Withings Entry ID (Optional)
+      selector:
+        text:
+    mode:
+      name: Import Mode
+      default: cloud_and_recorder
+      selector:
+        select:
+          options:
+            - cloud_and_recorder
+            - cloud
+            - recorder
+    lookback_days:
+      name: Lookback Window (Days)
+      default: 365
+      selector:
+        number:
+          min: 1
+          max: 3650
+    file_path:
+      name: Export File Path (Optional .zip / sleep.csv / .json inside config dir)
+      selector:
+        text:
+    dry_run:
+      name: Dry Run Preview Only
+      default: false
+      selector:
+        boolean:
+    overwrite_existing:
+      name: Overwrite Overlapping Local Card Nights
+      default: false
+      selector:
+        boolean:

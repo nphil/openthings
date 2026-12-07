@@ -1,0 +1,927 @@
+"""WebSocket API commands for OpenThings Sleep Card, Onboarding Wizard, and Importers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.components import websocket_api
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar, device_registry as dr
+
+from .ble_ota import (
+    async_configure_target,
+    async_configure_wifi,
+    async_flash_firmware,
+    async_probe_device,
+    async_scan_wifi,
+    discover_ble_mats,
+)
+from .const import (
+    BED_SIDE_LEFT,
+    BED_SIDE_RIGHT,
+    BED_SIDE_SINGLE,
+    CONF_BED_ID,
+    CONF_BED_NAME,
+    CONF_BED_SIDE,
+    CONF_DEVICES,
+    CONF_KL_SECRET,
+    CONF_MAC,
+    CONF_NAME,
+    DOMAIN,
+    FIRMWARE_DIR_NAME,
+    MODEL_LABELS,
+    MODEL_WSM02,
+    normalize_mac,
+    slugify_bed_id,
+)
+from .importers import (
+    async_discover_sleep_sources,
+    async_import_from_ha_withings,
+)
+from .onboarding import (
+    OpenThingsOnboardingManager,
+    async_find_local_firmware,
+)
+
+WS_REGISTERED_KEY = f"{DOMAIN}_ws_registered"
+ONBOARDING_MANAGER_KEY = f"{DOMAIN}_onboarding_manager"
+
+
+def _get_hub_and_entry(hass: HomeAssistant):
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        hub = getattr(entry, "runtime_data", None)
+        if hub is not None:
+            return hub, entry
+    return None, None
+
+
+def _get_onboarding_manager(hass: HomeAssistant) -> OpenThingsOnboardingManager:
+    mgr = hass.data.get(ONBOARDING_MANAGER_KEY)
+    if mgr is None:
+        mgr = OpenThingsOnboardingManager(hass)
+        hass.data[ONBOARDING_MANAGER_KEY] = mgr
+    return mgr
+
+
+def _resolve_device(hub: Any, mac: str | None = None, model: int | None = None):
+    if not hub.devices:
+        return None
+    if mac:
+        dev = hub.devices.get(normalize_mac(mac))
+        if dev is not None:
+            return dev
+    if model is not None:
+        for dev in hub.devices.values():
+            if dev.model == model:
+                return dev
+    return next(iter(hub.devices.values()))
+
+
+def _resolve_kl_secret(hub: Any, address: str, provided: str = "") -> str:
+    if provided.strip():
+        return provided.strip()
+    if hub is None:
+        return ""
+    addr_norm = normalize_mac(address)
+    for dev in hub.devices.values():
+        if normalize_mac(dev.ble_mac) == addr_norm or normalize_mac(dev.mac) == addr_norm:
+            if dev.kl_secret:
+                return dev.kl_secret
+    return ""
+
+
+def _serialize_device_summary(dev: Any) -> dict[str, Any]:
+    snap = dev.engine.current_snapshot() if dev.model == MODEL_WSM02 else {}
+    return {
+        "mac": dev.mac,
+        "ble_mac": dev.ble_mac,
+        "name": dev.name,
+        "model": dev.model,
+        "model_label": MODEL_LABELS.get(dev.model, f"Model {dev.model}"),
+        "user_id": dev.user_id,
+        "user_name": dev.user_name,
+        "bed_id": dev.bed_id,
+        "bed_name": dev.bed_name,
+        "bed_side": dev.bed_side,
+        "firmware_version": dev.firmware_version,
+        "last_seen": dev.last_seen,
+        "last_ip": dev.last_ip,
+        "last_sync_latency_ms": dev.last_sync_latency_ms,
+        "session_count": dev.session_count,
+        "in_bed": snap.get("in_bed") if dev.model == MODEL_WSM02 else None,
+        "sleep_score": snap.get("sleep_score") if dev.model == MODEL_WSM02 else None,
+        "hardware_settings": dict(dev.hardware_settings),
+    }
+
+
+def _safe_resolve_firmware_path(hass: HomeAssistant, req_path: str) -> Path | None:
+    """Restrict explicit firmware_path to allowed firmware directories."""
+    candidate = Path(req_path).resolve()
+    allowed_roots = [
+        Path(hass.config.path(FIRMWARE_DIR_NAME)).resolve(),
+        (Path(__file__).resolve().parent / "firmware").resolve(),
+        Path(hass.config.path("openwithings_firmware")).resolve(),
+    ]
+    for root in allowed_roots:
+        try:
+            candidate.relative_to(root)
+            if candidate.is_file():
+                return candidate
+        except ValueError:
+            continue
+    return None
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/get_sleep_data",
+        vol.Optional("mac"): str,
+        vol.Optional("bed_id"): str,
+        vol.Optional("night_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_get_sleep_data(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _entry = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+
+    beds = hub.list_beds()
+    req_mac = msg.get("mac")
+    req_bed_id = str(msg.get("bed_id") or "").strip().lower()
+    if not req_mac and req_bed_id:
+        for bed in beds:
+            if bed["bed_id"] == req_bed_id and bed["members"]:
+                req_mac = bed["members"][0]["mac"]
+                break
+
+    dev = _resolve_device(hub, req_mac, MODEL_WSM02)
+    if dev is None or dev.model != MODEL_WSM02:
+        connection.send_result(
+            msg["id"],
+            {
+                "configured": False,
+                "devices": [_serialize_device_summary(d) for d in hub.devices.values()],
+                "beds": beds,
+            },
+        )
+        return
+
+    night_id = msg.get("night_id")
+    current = dev.engine.current_snapshot()
+    detail = dev.engine.get_night_detail(night_id)
+    overview = dev.engine.get_overview(nights=14)
+
+    # Find matching bed record (so UI renders shared King Left/Right or "+ Add mat")
+    active_bed = None
+    for bed in beds:
+        if any(m["mac"] == dev.mac for m in bed["members"]):
+            active_bed = bed
+            break
+
+    partner = None
+    if active_bed is not None:
+        for m in active_bed["members"]:
+            if m["mac"] != dev.mac:
+                pdev = hub.devices.get(m["mac"])
+                if pdev is not None:
+                    partner = {
+                        **_serialize_device_summary(pdev),
+                        "current": pdev.engine.current_snapshot(),
+                    }
+                    break
+
+    connection.send_result(
+        msg["id"],
+        {
+            "configured": True,
+            "device": _serialize_device_summary(dev),
+            "partner": partner,
+            "bed": active_bed,
+            "beds": beds,
+            "current": current,
+            "night_detail": detail,
+            "overview": overview,
+            "devices": [_serialize_device_summary(d) for d in hub.devices.values()],
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/get_sleep_history",
+        vol.Optional("mac"): str,
+        vol.Optional("nights", default=14): vol.All(vol.Coerce(int), vol.Range(min=1, max=60)),
+    }
+)
+@websocket_api.async_response
+async def ws_get_sleep_history(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    dev = _resolve_device(hub, msg.get("mac"), MODEL_WSM02)
+    if dev is None or dev.model != MODEL_WSM02:
+        connection.send_result(msg["id"], {"nights": []})
+        return
+    connection.send_result(msg["id"], dev.engine.get_overview(nights=msg["nights"]))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/get_night_detail",
+        vol.Optional("mac"): str,
+        vol.Optional("night_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_get_night_detail(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    dev = _resolve_device(hub, msg.get("mac"), MODEL_WSM02)
+    if dev is None or dev.model != MODEL_WSM02:
+        connection.send_result(msg["id"], {"night": None})
+        return
+    connection.send_result(msg["id"], {"night": dev.engine.get_night_detail(msg.get("night_id"))})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/list_devices"})
+@websocket_api.async_response
+async def ws_list_devices(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    area_reg = ar.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    devices_out = []
+    for dev in hub.devices.values():
+        item = _serialize_device_summary(dev)
+        reg_dev = dev_reg.async_get_device(identifiers={(DOMAIN, dev.mac)})
+        item["area_id"] = reg_dev.area_id if reg_dev else None
+        area_obj = area_reg.async_get_area(reg_dev.area_id) if reg_dev and reg_dev.area_id else None
+        item["area_name"] = area_obj.name if area_obj else None
+        devices_out.append(item)
+
+    connection.send_result(
+        msg["id"],
+        {
+            "devices": devices_out,
+            "beds": hub.list_beds(),
+            "areas": [{"id": a.id, "name": a.name} for a in area_reg.async_list_areas()],
+            "hub": {
+                "lan_host": hub.lan_host,
+                "tls_port": hub.bound_tls_port,
+                "http_port": hub.bound_http_port,
+                "enable_http": hub.enable_http,
+            },
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/ping_device",
+        vol.Optional("mac"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_ping_device(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    dev = _resolve_device(hub, msg.get("mac"))
+    if dev is None:
+        connection.send_error(msg["id"], "not_found", "No configured device")
+        return
+    connection.send_result(
+        msg["id"],
+        {
+            "mac": dev.mac,
+            "last_seen": dev.last_seen,
+            "last_sync_latency_ms": dev.last_sync_latency_ms,
+            "firmware_version": dev.firmware_version,
+            "last_ip": dev.last_ip,
+        },
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/ble_discover",
+        vol.Optional("all_devices", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_ble_discover(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    res = discover_ble_mats(
+        hass,
+        hub.devices if hub is not None else None,
+        include_all=msg["all_devices"],
+    )
+    connection.send_result(msg["id"], res)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/ble_probe",
+        vol.Required("address"): str,
+        vol.Optional("kl_secret", default=""): str,
+        vol.Optional("preferred_source", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_ble_probe(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    kl = _resolve_kl_secret(hub, msg["address"], msg["kl_secret"])
+    try:
+        res = await async_probe_device(
+            hass,
+            msg["address"],
+            kl,
+            preferred_source=msg["preferred_source"],
+        )
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "ble_failed", str(exc))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/ble_scan_wifi",
+        vol.Required("address"): str,
+        vol.Optional("kl_secret", default=""): str,
+        vol.Optional("preferred_source", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_ble_scan_wifi(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    kl = _resolve_kl_secret(hub, msg["address"], msg["kl_secret"])
+    if not kl:
+        connection.send_error(msg["id"], "missing_kl_secret", "kl_secret is required for Wi-Fi scan")
+        return
+    try:
+        res = await async_scan_wifi(
+            hass,
+            msg["address"],
+            kl,
+            preferred_source=msg["preferred_source"],
+        )
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "ble_failed", str(exc))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/ble_configure_wifi",
+        vol.Required("address"): str,
+        vol.Optional("kl_secret", default=""): str,
+        vol.Required("ssid"): str,
+        vol.Optional("password", default=""): str,
+        vol.Optional("owner_host", default=""): str,
+        vol.Optional("reboot", default=True): bool,
+        vol.Optional("preferred_source", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_ble_configure_wifi(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    kl = _resolve_kl_secret(hub, msg["address"], msg["kl_secret"])
+    if not kl:
+        connection.send_error(msg["id"], "missing_kl_secret", "kl_secret is required")
+        return
+    try:
+        res = await async_configure_wifi(
+            hass,
+            msg["address"],
+            kl,
+            msg["ssid"],
+            msg["password"],
+            owner_host=msg["owner_host"],
+            reboot_after=msg["reboot"],
+            preferred_source=msg["preferred_source"],
+        )
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "ble_failed", str(exc))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/ble_configure_target",
+        vol.Required("address"): str,
+        vol.Optional("kl_secret", default=""): str,
+        vol.Optional("action", default="set_and_reboot"): vol.In(
+            ["read", "set", "reboot", "set_and_reboot"]
+        ),
+        vol.Optional("host", default=""): str,
+        vol.Optional("transport", default="https"): vol.In(["http", "https"]),
+        vol.Optional("reboot_delay", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=60000)),
+        vol.Optional("preferred_source", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_ble_configure_target(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    kl = _resolve_kl_secret(hub, msg["address"], msg["kl_secret"])
+    if not kl:
+        connection.send_error(msg["id"], "missing_kl_secret", "kl_secret is required")
+        return
+    try:
+        res = await async_configure_target(
+            hass,
+            msg["address"],
+            kl,
+            action=msg["action"],
+            host=msg["host"],
+            transport=msg["transport"],
+            reboot_delay=msg["reboot_delay"],
+            preferred_source=msg["preferred_source"],
+        )
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "ble_failed", str(exc))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/ble_flash_firmware",
+        vol.Required("address"): str,
+        vol.Optional("kl_secret", default=""): str,
+        vol.Optional("firmware_path", default=""): str,
+        vol.Optional("sha256", default=""): str,
+        vol.Optional("allow_noauth", default=False): bool,
+        vol.Optional("preferred_source", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_ble_flash_firmware(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    kl = _resolve_kl_secret(hub, msg["address"], msg["kl_secret"])
+    fw_path = str(msg["firmware_path"] or "").strip()
+    if fw_path:
+        safe_path = await hass.async_add_executor_job(_safe_resolve_firmware_path, hass, fw_path)
+        if safe_path is None:
+            connection.send_error(
+                msg["id"],
+                "invalid_firmware_path",
+                "Firmware path must exist inside openthings_firmware/ or component firmware/",
+            )
+            return
+        image = await hass.async_add_executor_job(safe_path.read_bytes)
+    else:
+        art, image = await async_find_local_firmware(hass, load_bytes=True)
+        if art is None or image is None:
+            connection.send_error(msg["id"], "firmware_missing", "No local YOW firmware image found")
+            return
+
+    try:
+        res = await async_flash_firmware(
+            hass,
+            msg["address"],
+            kl,
+            image,
+            expected_sha256=msg["sha256"],
+            allow_noauth=msg["allow_noauth"],
+            preferred_source=msg["preferred_source"],
+        )
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "ble_failed", str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Guided Sleep Mat Onboarding Commands
+# ---------------------------------------------------------------------------
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/onboarding_discover",
+        vol.Optional("include_all", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_onboarding_discover(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    mgr = _get_onboarding_manager(hass)
+    res = await mgr.async_discover_candidates(include_all=msg["include_all"])
+    res["areas"] = [
+        {"id": a.id, "name": a.name} for a in ar.async_get(hass).async_list_areas()
+    ]
+    connection.send_result(msg["id"], res)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/onboarding_probe",
+        vol.Required("ble_address"): str,
+        vol.Optional("kl_secret", default=""): str,
+        vol.Optional("preferred_source", default=""): str,
+        vol.Optional("scan_wifi", default=True): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_onboarding_probe(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    mgr = _get_onboarding_manager(hass)
+    hub, _ = _get_hub_and_entry(hass)
+    kl = _resolve_kl_secret(hub, msg["ble_address"], msg["kl_secret"])
+    res = await mgr.async_probe_candidate(
+        msg["ble_address"],
+        kl_secret=kl,
+        preferred_source=msg["preferred_source"],
+        scan_wifi=msg["scan_wifi"],
+    )
+    connection.send_result(msg["id"], res)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/onboarding_start",
+        vol.Required("ble_address"): str,
+        vol.Optional("wifi_mac", default=""): str,
+        vol.Optional("name", default=""): str,
+        vol.Optional("user_id", default=1): vol.Coerce(int),
+        vol.Optional("user_name", default="User"): str,
+        vol.Optional("bed_mode", default="separate"): vol.In(["shared", "separate"]),
+        vol.Optional("bed_id", default=""): str,
+        vol.Optional("bed_name", default=""): str,
+        vol.Optional("bed_side", default="single"): vol.In(
+            [BED_SIDE_SINGLE, BED_SIDE_LEFT, BED_SIDE_RIGHT]
+        ),
+        vol.Optional("partner_mac", default=""): str,
+        vol.Optional("area_id", default=""): str,
+        vol.Required("ssid"): str,
+        vol.Optional("password", default=""): str,
+        vol.Optional("kl_secret", default=""): str,
+        vol.Optional("secret", default=""): str,
+        vol.Optional("preferred_source", default=""): str,
+        vol.Optional("owner_transport", default="https"): vol.In(["https", "http"]),
+        vol.Optional("force_reflash", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_onboarding_start(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    mgr = _get_onboarding_manager(hass)
+    hub, _ = _get_hub_and_entry(hass)
+    params = dict(msg)
+    params.pop("id", None)
+    params.pop("type", None)
+    if not params.get("kl_secret"):
+        params["kl_secret"] = _resolve_kl_secret(hub, params["ble_address"])
+    try:
+        res = await mgr.async_start_job(params)
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "onboarding_error", str(exc))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/onboarding_resume",
+        vol.Required("ble_address"): str,
+        vol.Optional("ssid"): str,
+        vol.Optional("password"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_onboarding_resume(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    mgr = _get_onboarding_manager(hass)
+    updates = {k: v for k, v in msg.items() if k in {"ssid", "password"}}
+    try:
+        res = await mgr.async_resume_job(msg["ble_address"], updates)
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "onboarding_error", str(exc))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/onboarding_status",
+        vol.Optional("ble_address"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_onboarding_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    mgr = _get_onboarding_manager(hass)
+    addr = msg.get("ble_address")
+    if addr:
+        session = mgr.get_session(addr)
+        connection.send_result(
+            msg["id"],
+            {"session": session.to_public_dict() if session else None},
+        )
+        return
+    connection.send_result(msg["id"], {"sessions": mgr.list_sessions()})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/onboarding_cancel",
+        vol.Required("ble_address"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_onboarding_cancel(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    mgr = _get_onboarding_manager(hass)
+    try:
+        res = await mgr.async_cancel_job(msg["ble_address"])
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "onboarding_error", str(exc))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/update_bed_assignment",
+        vol.Required("mac"): str,
+        vol.Optional("name"): str,
+        vol.Optional("bed_mode"): vol.In(["shared", "separate"]),
+        vol.Optional("bed_name"): str,
+        vol.Optional("bed_id"): str,
+        vol.Optional("bed_side"): vol.In([BED_SIDE_SINGLE, BED_SIDE_LEFT, BED_SIDE_RIGHT]),
+        vol.Optional("area_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_update_bed_assignment(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, config_entry = _get_hub_and_entry(hass)
+    if hub is None or config_entry is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+
+    norm_mac = normalize_mac(msg["mac"])
+    dev = hub.devices.get(norm_mac)
+    if dev is None:
+        connection.send_error(msg["id"], "not_found", f"Unknown device: {norm_mac}")
+        return
+
+    devices = [dict(d) for d in config_entry.options.get(CONF_DEVICES, [])]
+    target_cfg = next((d for d in devices if normalize_mac(d.get(CONF_MAC, "")) == norm_mac), None)
+    if target_cfg is None:
+        connection.send_error(msg["id"], "not_found", f"Device config missing for {norm_mac}")
+        return
+
+    if msg.get("name"):
+        target_cfg[CONF_NAME] = msg["name"].strip()
+    if msg.get("bed_name"):
+        target_cfg[CONF_BED_NAME] = msg["bed_name"].strip()
+        target_cfg[CONF_BED_ID] = slugify_bed_id(msg.get("bed_id") or target_cfg[CONF_BED_NAME])
+    elif msg.get("bed_id"):
+        target_cfg[CONF_BED_ID] = slugify_bed_id(msg["bed_id"])
+
+    bed_mode = msg.get("bed_mode")
+    if bed_mode == "separate":
+        target_cfg[CONF_BED_SIDE] = BED_SIDE_SINGLE
+        if not msg.get("bed_name"):
+            target_cfg[CONF_BED_NAME] = target_cfg.get(CONF_NAME, dev.name)
+            target_cfg[CONF_BED_ID] = slugify_bed_id(target_cfg[CONF_BED_NAME])
+    elif msg.get("bed_side"):
+        target_cfg[CONF_BED_SIDE] = msg["bed_side"]
+
+    if msg.get("area_id") is not None:
+        dev_reg = dr.async_get(hass)
+        reg_dev = dev_reg.async_get_device(identifiers={(DOMAIN, norm_mac)})
+        if reg_dev is not None:
+            dev_reg.async_update_device(reg_dev.id, area_id=msg["area_id"] or None)
+
+    hass.config_entries.async_update_entry(
+        config_entry,
+        options={**config_entry.options, CONF_DEVICES: devices},
+    )
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "mac": norm_mac,
+            "name": target_cfg.get(CONF_NAME),
+            "bed_id": target_cfg.get(CONF_BED_ID),
+            "bed_name": target_cfg.get(CONF_BED_NAME),
+            "bed_side": target_cfg.get(CONF_BED_SIDE),
+        },
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/set_hardware_setting",
+        vol.Required("mac"): str,
+        vol.Required("setting"): vol.In(
+            [
+                "microphone_snoring",
+                "sensitive_presence",
+                "apnea_detection",
+                "high_frequency_sync",
+            ]
+        ),
+        vol.Required("value"): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_set_hardware_setting(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _entry = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    norm_mac = normalize_mac(msg["mac"])
+    dev = hub.devices.get(norm_mac)
+    if dev is None:
+        connection.send_error(msg["id"], "not_found", f"Unknown device: {norm_mac}")
+        return
+    hub.set_hardware_setting(norm_mac, msg["setting"], bool(msg["value"]))
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "mac": norm_mac,
+            "hardware_settings": dict(dev.hardware_settings),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Built-in Withings Sleep Importer Commands
+# ---------------------------------------------------------------------------
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/import_sources"})
+@websocket_api.async_response
+async def ws_import_sources(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    res = await async_discover_sleep_sources(hass)
+    connection.send_result(msg["id"], res)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/import_from_ha_withings",
+        vol.Required("mac"): str,
+        vol.Optional("withings_entry_id"): str,
+        vol.Optional("mode", default="cloud_and_recorder"): vol.In(
+            ["cloud_and_recorder", "cloud", "recorder"]
+        ),
+        vol.Optional("lookback_days", default=365): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=3650)
+        ),
+        vol.Optional("dry_run", default=False): bool,
+        vol.Optional("overwrite_existing", default=False): bool,
+        vol.Optional("statistic_ids"): [str],
+    }
+)
+@websocket_api.async_response
+async def ws_import_from_ha_withings(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    try:
+        res = await async_import_from_ha_withings(
+            hass,
+            mac=msg["mac"],
+            withings_entry_id=msg.get("withings_entry_id"),
+            mode=msg["mode"],
+            lookback_days=msg["lookback_days"],
+            dry_run=msg["dry_run"],
+            overwrite_existing=msg["overwrite_existing"],
+            statistic_ids=msg.get("statistic_ids"),
+        )
+        connection.send_result(msg["id"], res)
+    except Exception as exc:  # noqa: BLE001
+        connection.send_error(msg["id"], "import_failed", str(exc))
+
+
+def async_register_websocket_api(hass: HomeAssistant) -> None:
+    """Register all OpenThings WebSocket commands once per Home Assistant instance."""
+    if hass.data.get(WS_REGISTERED_KEY):
+        return
+    hass.data[WS_REGISTERED_KEY] = True
+
+    _get_onboarding_manager(hass)
+    for cmd in (
+        ws_get_sleep_data,
+        ws_get_sleep_history,
+        ws_get_night_detail,
+        ws_list_devices,
+        ws_ping_device,
+        ws_ble_discover,
+        ws_ble_probe,
+        ws_ble_scan_wifi,
+        ws_ble_configure_wifi,
+        ws_ble_configure_target,
+        ws_ble_flash_firmware,
+        ws_onboarding_discover,
+        ws_onboarding_probe,
+        ws_onboarding_start,
+        ws_onboarding_resume,
+        ws_onboarding_status,
+        ws_onboarding_cancel,
+        ws_update_bed_assignment,
+        ws_set_hardware_setting,
+        ws_import_sources,
+        ws_import_from_ha_withings,
+    ):
+        websocket_api.async_register_command(hass, cmd)

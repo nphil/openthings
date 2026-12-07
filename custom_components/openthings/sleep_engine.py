@@ -1,0 +1,1355 @@
+"""Error-corrected sleep and biometric analytics engine for OpenThings WSM02."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import statistics
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from .const import (
+    EVENT_IN_BED,
+    EVENT_OUT_OF_BED,
+    MAX_STORED_NIGHTS,
+    SLEEP_STAGE_MAP,
+)
+
+NEW_NIGHT_GAP_S = 45 * 60
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, val))
+
+
+def _valid_hr(hr: float | None, gain: int | None, stage: int) -> bool:
+    if stage == 15 or hr is None:
+        return False
+    if gain is not None and gain <= 0:
+        return False
+    return 35.0 <= hr <= 150.0
+
+
+def _valid_rr(rr: float | None, gain: int | None, stage: int) -> bool:
+    if stage == 15 or rr is None:
+        return False
+    if gain is not None and gain <= 0:
+        return False
+    return 6.0 <= rr <= 40.0
+
+
+def _valid_hrv(val: float | None, quality: int | None, stage: int) -> bool:
+    if stage == 15 or val is None:
+        return False
+    if quality is not None and quality <= 0:
+        return False
+    return 5.0 <= val <= 250.0
+
+
+@dataclass
+class MinuteSample:
+    """Single 60-second biometric epoch from WSM02."""
+
+    t: int
+    stage: int = 15
+    stage_raw: int | None = None
+    still_awake: int | None = None
+    hr: float | None = None
+    hr_filtered: float | None = None
+    rr: float | None = None
+    rr_filtered: float | None = None
+    snoring: int | None = None
+    hrrr_gain: int | None = None
+    press_mean: int | None = None
+    mcu_temp: float | None = None
+    mic_rms: int | None = None
+    breathing_prob: int | None = None
+    ahi: int | None = None
+    hrv_sdnn: int | None = None
+    hrv_rmssd: int | None = None
+    afib_proba: int | None = None
+    mvt_score: int | None = None
+    hrv_quality: int | None = None
+
+    def to_compact_dict(self) -> dict[str, Any]:
+        """Serialize non-None sample fields compactly."""
+        out: dict[str, Any] = {"t": self.t, "s": self.stage}
+        fields = (
+            ("sr", self.stage_raw),
+            ("sa", self.still_awake),
+            ("hr", self.hr),
+            ("hrf", self.hr_filtered),
+            ("rr", self.rr),
+            ("rrf", self.rr_filtered),
+            ("sn", self.snoring),
+            ("g", self.hrrr_gain),
+            ("pm", self.press_mean),
+            ("mt", self.mcu_temp),
+            ("mic", self.mic_rms),
+            ("bp", self.breathing_prob),
+            ("ahi", self.ahi),
+            ("sd", self.hrv_sdnn),
+            ("rm", self.hrv_rmssd),
+            ("af", self.afib_proba),
+            ("mv", self.mvt_score),
+            ("hq", self.hrv_quality),
+        )
+        for key, val in fields:
+            if val is not None:
+                out[key] = val
+        return out
+
+    @classmethod
+    def from_compact_dict(cls, raw: dict[str, Any]) -> MinuteSample:
+        return cls(
+            t=int(raw["t"]),
+            stage=int(raw.get("s", 15)),
+            stage_raw=_opt_int(raw.get("sr")),
+            still_awake=_opt_int(raw.get("sa")),
+            hr=_opt_float(raw.get("hr")),
+            hr_filtered=_opt_float(raw.get("hrf")),
+            rr=_opt_float(raw.get("rr")),
+            rr_filtered=_opt_float(raw.get("rrf")),
+            snoring=_opt_int(raw.get("sn")),
+            hrrr_gain=_opt_int(raw.get("g")),
+            press_mean=_opt_int(raw.get("pm")),
+            mcu_temp=_opt_float(raw.get("mt")),
+            mic_rms=_opt_int(raw.get("mic")),
+            breathing_prob=_opt_int(raw.get("bp")),
+            ahi=_opt_int(raw.get("ahi")),
+            hrv_sdnn=_opt_int(raw.get("sd")),
+            hrv_rmssd=_opt_int(raw.get("rm")),
+            afib_proba=_opt_int(raw.get("af")),
+            mvt_score=_opt_int(raw.get("mv")),
+            hrv_quality=_opt_int(raw.get("hq")),
+        )
+
+
+@dataclass
+class NightSession:
+    """One sleep session containing minute epochs and activity summaries."""
+
+    night_id: str
+    start_ts: int
+    end_ts: int
+    in_progress: bool = True
+    completed: bool = False
+    activity_id: int | None = None
+    samples: dict[int, MinuteSample] = field(default_factory=dict)
+    activity_summary: dict[str, Any] = field(default_factory=dict)
+    night_events: dict[str, Any] = field(default_factory=dict)
+    withings_score: dict[str, Any] = field(default_factory=dict)
+    recovery_score: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "night_id": self.night_id,
+            "start_ts": self.start_ts,
+            "end_ts": self.end_ts,
+            "in_progress": self.in_progress,
+            "completed": self.completed,
+            "activity_id": self.activity_id,
+            "samples": [self.samples[t].to_compact_dict() for t in sorted(self.samples)],
+            "activity_summary": self.activity_summary,
+            "night_events": self.night_events,
+            "withings_score": self.withings_score,
+            "recovery_score": self.recovery_score,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> NightSession:
+        samples: dict[int, MinuteSample] = {}
+        for item in raw.get("samples", []):
+            sample = MinuteSample.from_compact_dict(item)
+            samples[sample.t] = sample
+        return cls(
+            night_id=str(raw["night_id"]),
+            start_ts=int(raw["start_ts"]),
+            end_ts=int(raw.get("end_ts", raw["start_ts"])),
+            in_progress=bool(raw.get("in_progress", False)),
+            completed=bool(raw.get("completed", False)),
+            activity_id=_opt_int(raw.get("activity_id")),
+            samples=samples,
+            activity_summary=dict(raw.get("activity_summary") or {}),
+            night_events=dict(raw.get("night_events") or {}),
+            withings_score=dict(raw.get("withings_score") or {}),
+            recovery_score=dict(raw.get("recovery_score") or {}),
+        )
+
+
+def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
+    """Combine firmware activity_summary with minute-level derived fallbacks."""
+    summary = night.activity_summary
+    events = night.night_events
+    ordered = [night.samples[t] for t in sorted(night.samples)]
+    in_bed_samples = [s for s in ordered if s.stage != 15]
+    asleep_samples = [s for s in ordered if s.stage in (1, 2, 3)]
+
+    awake_s = _opt_int(summary.get("awake"))
+    if awake_s is None:
+        awake_s = _opt_int(events.get("wakeupduration"))
+    if awake_s is None:
+        awake_s = sum(1 for s in ordered if s.stage == 0) * 60
+
+    light_s = _opt_int(summary.get("sleep_light"))
+    if light_s is None:
+        light_s = _opt_int(events.get("lightsleepduration"))
+    if light_s is None:
+        light_s = sum(1 for s in ordered if s.stage == 1) * 60
+
+    deep_s = _opt_int(summary.get("sleep_deep"))
+    if deep_s is None:
+        deep_s = _opt_int(events.get("deepsleepduration"))
+    if deep_s is None:
+        deep_s = sum(1 for s in ordered if s.stage == 2) * 60
+
+    rem_s = _opt_int(summary.get("sleep_rem"))
+    if rem_s is None:
+        rem_s = _opt_int(events.get("remsleepduration"))
+    if rem_s is None:
+        rem_s = sum(1 for s in ordered if s.stage == 3) * 60
+
+    total_sleep_s = light_s + deep_s + rem_s
+    span_s = max(0, night.end_ts - night.start_ts)
+    derived_bed_s = len(in_bed_samples) * 60
+    time_in_bed_s = max(
+        total_sleep_s + awake_s,
+        derived_bed_s,
+        span_s if night.completed else derived_bed_s,
+    )
+
+    efficiency = (
+        round(_clamp((total_sleep_s / time_in_bed_s) * 100.0), 1)
+        if time_in_bed_s > 0
+        else None
+    )
+
+    wakeup_count = _opt_int(events.get("wakeupcount"))
+    if wakeup_count is None and ordered:
+        count = 0
+        prev_asleep = False
+        for s in ordered:
+            if s.stage in (1, 2, 3):
+                prev_asleep = True
+            elif s.stage == 0 and prev_asleep:
+                count += 1
+                prev_asleep = False
+        wakeup_count = count
+
+    duration_to_sleep_s = _opt_int(events.get("durationtosleep"))
+    if duration_to_sleep_s is None and in_bed_samples and asleep_samples:
+        duration_to_sleep_s = max(0, asleep_samples[0].t - in_bed_samples[0].t)
+
+    duration_to_wakeup_s = _opt_int(events.get("durationtowakeup"))
+    if duration_to_wakeup_s is None:
+        duration_to_wakeup_s = _opt_int(summary.get("durationtobedout"))
+    if duration_to_wakeup_s is None and in_bed_samples and asleep_samples:
+        duration_to_wakeup_s = max(0, in_bed_samples[-1].t - asleep_samples[-1].t)
+
+    hr_vals = [
+        s.hr_filtered if s.hr_filtered is not None else s.hr
+        for s in ordered
+        if _valid_hr(s.hr_filtered if s.hr_filtered is not None else s.hr, s.hrrr_gain, s.stage)
+    ]
+    rr_vals = [
+        s.rr_filtered if s.rr_filtered is not None else s.rr
+        for s in ordered
+        if _valid_rr(s.rr_filtered if s.rr_filtered is not None else s.rr, s.hrrr_gain, s.stage)
+    ]
+    rmssd_vals = [s.hrv_rmssd for s in ordered if _valid_hrv(s.hrv_rmssd, s.hrv_quality, s.stage)]
+    sdnn_vals = [s.hrv_sdnn for s in ordered if _valid_hrv(s.hrv_sdnn, s.hrv_quality, s.stage)]
+
+    hr_avg = _opt_float(events.get("hr_average"))
+    if hr_avg is None and hr_vals:
+        hr_avg = round(statistics.fmean(hr_vals), 1)
+    hr_min = _opt_float(events.get("hr_min"))
+    if hr_min is None and hr_vals:
+        hr_min = round(min(hr_vals), 1)
+    hr_max = _opt_float(events.get("hr_max"))
+    if hr_max is None and hr_vals:
+        hr_max = round(max(hr_vals), 1)
+
+    rr_avg = _opt_float(events.get("rr_average"))
+    if rr_avg is None and rr_vals:
+        rr_avg = round(statistics.fmean(rr_vals), 1)
+    rr_min = _opt_float(events.get("rr_min"))
+    if rr_min is None and rr_vals:
+        rr_min = round(min(rr_vals), 1)
+    rr_max = _opt_float(events.get("rr_max"))
+    if rr_max is None and rr_vals:
+        rr_max = round(max(rr_vals), 1)
+
+    snoring_s = _opt_int(events.get("snoring"))
+    if snoring_s is None:
+        snoring_s = sum(1 for s in ordered if s.snoring and s.snoring > 0 and s.stage != 15) * 60
+
+    snoring_episodes = _opt_int(summary.get("snoring_episodes"))
+    if snoring_episodes is None:
+        snoring_episodes = _opt_int(events.get("snoringepisodecount"))
+    if snoring_episodes is None and ordered:
+        eps = 0
+        prev_sn = False
+        for s in ordered:
+            cur_sn = bool(s.snoring and s.snoring > 0 and s.stage != 15)
+            if cur_sn and not prev_sn:
+                eps += 1
+            prev_sn = cur_sn
+        snoring_episodes = eps
+
+    breathing_prob = _opt_int(events.get("breathing_event_probability"))
+    if breathing_prob is None:
+        bp_vals = [s.breathing_prob for s in in_bed_samples if s.breathing_prob is not None and s.breathing_prob >= 0]
+        breathing_prob = int(round(max(bp_vals))) if bp_vals else None
+
+    ahi = _opt_float(events.get("apnea_hypopnea_index"))
+    if ahi is None:
+        ahi_vals = [s.ahi for s in in_bed_samples if s.ahi is not None and s.ahi >= 0]
+        if ahi_vals and total_sleep_s > 0:
+            ahi = round(sum(ahi_vals) / max(1.0, total_sleep_s / 3600.0), 2)
+
+    mvt_vals = [s.mvt_score for s in in_bed_samples if s.mvt_score is not None and s.mvt_score >= 0]
+    mvt_avg = _opt_float(events.get("mvt_score_avg"))
+    if mvt_avg is None and mvt_vals:
+        mvt_avg = round(statistics.fmean(mvt_vals), 1)
+
+    mic_vals = [s.mic_rms for s in ordered if s.mic_rms is not None and s.mic_rms >= 0]
+
+    hrv_rmssd_med = round(statistics.median(rmssd_vals), 1) if rmssd_vals else _opt_float(summary.get("rmssd"))
+    hrv_sdnn_med = round(statistics.median(sdnn_vals), 1) if sdnn_vals else _opt_float(summary.get("sdnn"))
+
+    hrv_delta: float | None = None
+    rmssd_start = _opt_float(events.get("rmssd_start_avg"))
+    rmssd_end = _opt_float(events.get("rmssd_end_avg"))
+    if rmssd_start is not None and rmssd_end is not None:
+        hrv_delta = round(rmssd_end - rmssd_start, 1)
+    elif len(rmssd_vals) >= 6:
+        third = max(2, len(rmssd_vals) // 3)
+        hrv_delta = round(statistics.fmean(rmssd_vals[-third:]) - statistics.fmean(rmssd_vals[:third]), 1)
+
+    hr_bedtime = round(statistics.fmean(hr_vals[: min(15, len(hr_vals))]), 1) if hr_vals else None
+    hr_dip_pct: float | None = None
+    if hr_bedtime and hr_min and hr_bedtime > 0:
+        hr_dip_pct = round(((hr_bedtime - hr_min) / hr_bedtime) * 100.0, 1)
+
+    return {
+        "total_sleep_s": total_sleep_s,
+        "time_in_bed_s": time_in_bed_s,
+        "awake_s": awake_s,
+        "light_s": light_s,
+        "deep_s": deep_s,
+        "rem_s": rem_s,
+        "efficiency": efficiency,
+        "wakeup_count": wakeup_count or 0,
+        "duration_to_sleep_s": duration_to_sleep_s,
+        "duration_to_wakeup_s": duration_to_wakeup_s,
+        "hr_avg": hr_avg,
+        "hr_min": hr_min,
+        "hr_max": hr_max,
+        "hr_bedtime": hr_bedtime,
+        "hr_dip_pct": hr_dip_pct,
+        "rr_avg": rr_avg,
+        "rr_min": rr_min,
+        "rr_max": rr_max,
+        "snoring_s": snoring_s,
+        "snoring_episodes": snoring_episodes or 0,
+        "breathing_prob": breathing_prob,
+        "ahi": ahi,
+        "mvt_avg": mvt_avg,
+        "mic_avg": round(statistics.fmean(mic_vals), 1) if mic_vals else None,
+        "mic_max": max(mic_vals) if mic_vals else None,
+        "hrv_rmssd": hrv_rmssd_med,
+        "hrv_sdnn": hrv_sdnn_med,
+        "hrv_recovery_delta": hrv_delta,
+        "in_bed_minutes": len(in_bed_samples),
+        "asleep_minutes": len(asleep_samples),
+    }
+
+
+def _regularity_score(night: NightSession, peer_nights: list[NightSession]) -> float:
+    """Compare bedtime and wake time consistency against recent substantial nights."""
+    others = [
+        n
+        for n in peer_nights
+        if n.night_id != night.night_id and (n.end_ts - n.start_ts) >= 3600
+    ][-7:]
+    if not others:
+        return 85.0
+
+    def _tod_minutes(ts: int) -> float:
+        lt = time.localtime(ts)
+        return lt.tm_hour * 60.0 + lt.tm_min
+
+    def _circ_diff(a: float, b: float) -> float:
+        diff = abs(a - b) % 1440.0
+        return min(diff, 1440.0 - diff)
+
+    cur_start = _tod_minutes(night.start_ts)
+    cur_end = _tod_minutes(night.end_ts)
+    start_diffs = [_circ_diff(cur_start, _tod_minutes(n.start_ts)) for n in others]
+    end_diffs = [_circ_diff(cur_end, _tod_minutes(n.end_ts)) for n in others]
+    mean_shift = (statistics.fmean(start_diffs) + statistics.fmean(end_diffs)) / 2.0
+    if mean_shift <= 20.0:
+        return 100.0
+    return round(_clamp(100.0 - ((mean_shift - 20.0) / 100.0) * 70.0), 1)
+
+
+def compute_withings_score(
+    night: NightSession,
+    peer_nights: list[NightSession] | None = None,
+) -> dict[str, Any]:
+    """Compute Withings-style 6-pillar sleep score (0-100)."""
+    m = _derive_night_metrics(night)
+    total_min = m["total_sleep_s"] / 60.0
+
+    if total_min >= 450.0:
+        duration_p = 100.0
+    elif total_min <= 120.0:
+        duration_p = _clamp((total_min / 120.0) * 25.0)
+    else:
+        duration_p = 25.0 + ((total_min - 120.0) / 330.0) * 75.0
+
+    if m["total_sleep_s"] > 0:
+        restorative_pct = ((m["deep_s"] + m["rem_s"]) / m["total_sleep_s"]) * 100.0
+        depth_p = _clamp((restorative_pct / 40.0) * 100.0)
+    else:
+        depth_p = 0.0
+
+    regularity_p = _regularity_score(night, peer_nights or [])
+
+    wake_count = m["wakeup_count"]
+    awake_min = m["awake_s"] / 60.0
+    inter_p = _clamp(100.0 - wake_count * 12.0 - max(0.0, awake_min - 15.0) * 1.1)
+
+    tts_min = (m["duration_to_sleep_s"] or 0) / 60.0
+    tts_p = 100.0 if tts_min <= 20.0 else _clamp(100.0 - (tts_min - 20.0) * 2.0)
+
+    ttw_min = (m["duration_to_wakeup_s"] or 0) / 60.0
+    ttw_p = 100.0 if ttw_min <= 15.0 else _clamp(100.0 - (ttw_min - 15.0) * 2.0)
+
+    weighted = (
+        duration_p * 0.35
+        + depth_p * 0.25
+        + regularity_p * 0.15
+        + inter_p * 0.10
+        + tts_p * 0.075
+        + ttw_p * 0.075
+    )
+    imported_score = _opt_int(night.activity_summary.get("imported_sleep_score"))
+    score: int | None = (
+        int(_clamp(float(imported_score)))
+        if imported_score is not None and imported_score > 0
+        else (
+            int(round(_clamp(weighted)))
+            if m["in_bed_minutes"] > 0 or m["total_sleep_s"] > 0
+            else None
+        )
+    )
+
+    return {
+        "score": score,
+        "pillars": {
+            "duration": round(duration_p, 1),
+            "depth": round(depth_p, 1),
+            "regularity": round(regularity_p, 1),
+            "interruptions": round(inter_p, 1),
+            "time_to_sleep": round(tts_p, 1),
+            "time_to_wakeup": round(ttw_p, 1),
+        },
+        "metrics": m,
+    }
+
+
+def compute_recovery_score(night: NightSession) -> dict[str, Any]:
+    """Compute local physiological recovery score (0-100) from WSM02 raw metrics."""
+    m = _derive_night_metrics(night)
+    insights: list[str] = []
+
+    if m["total_sleep_s"] > 0:
+        deep_pct = (m["deep_s"] / m["total_sleep_s"]) * 100.0
+        rem_pct = (m["rem_s"] / m["total_sleep_s"]) * 100.0
+        eff = m["efficiency"] if m["efficiency"] is not None else 85.0
+        deep_sub = _clamp((deep_pct / 18.0) * 100.0)
+        rem_sub = _clamp((rem_pct / 22.0) * 100.0)
+        arch_p = _clamp(deep_sub * 0.35 + rem_sub * 0.35 + eff * 0.30)
+        if deep_pct + rem_pct >= 38.0:
+            insights.append(f"Deep+REM ratio {round(deep_pct + rem_pct)}%")
+    else:
+        arch_p = 0.0
+
+    if m["hrv_rmssd"] is not None:
+        rmssd_base = _clamp(((m["hrv_rmssd"] - 15.0) / 55.0) * 85.0 + 15.0)
+        delta = m["hrv_recovery_delta"] or 0.0
+        slope_bonus = _clamp(delta * 1.5, -15.0, 20.0)
+        hrv_p = _clamp(rmssd_base * 0.8 + (50.0 + slope_bonus * 2.5) * 0.2)
+        if delta >= 4.0:
+            insights.append(f"Strong HRV rebound (+{delta:.1f} ms)")
+        elif delta <= -5.0:
+            insights.append(f"HRV dipped overnight ({delta:.1f} ms)")
+    else:
+        hrv_p = 70.0
+
+    if m["hr_dip_pct"] is not None:
+        dip = m["hr_dip_pct"]
+        if 10.0 <= dip <= 22.0:
+            dip_p = 100.0
+            insights.append(f"Healthy nocturnal HR dip ({dip:.1f}%)")
+        elif dip < 10.0:
+            dip_p = _clamp(40.0 + max(0.0, dip) * 6.0)
+            if dip < 5.0:
+                insights.append(f"Minimal HR dip ({dip:.1f}%)")
+        else:
+            dip_p = _clamp(100.0 - (dip - 22.0) * 2.5)
+    else:
+        dip_p = 75.0
+
+    ahi = m["ahi"] or 0.0
+    snore_pct = (
+        ((m["snoring_s"] / max(60, m["total_sleep_s"])) * 100.0)
+        if m["total_sleep_s"] > 0
+        else 0.0
+    )
+    bp = m["breathing_prob"] or 0
+    mic_max = m["mic_max"] or 0
+    breath_p = _clamp(100.0 - ahi * 4.5 - snore_pct * 1.4 - max(0, bp - 20) * 0.5)
+    if mic_max > 8000:
+        breath_p = _clamp(breath_p - min(12.0, (mic_max - 8000) / 1000.0))
+        insights.append("Acoustic spike detected during session")
+    if ahi >= 5.0:
+        insights.append(f"Elevated AHI ({ahi:.1f}/hr)")
+    elif snore_pct >= 15.0:
+        insights.append(f"Snoring {round(snore_pct)}% of sleep")
+
+    mvt = m["mvt_avg"] if m["mvt_avg"] is not None else 20.0
+    waso_pct = (
+        ((m["awake_s"] / max(60, m["time_in_bed_s"])) * 100.0)
+        if m["time_in_bed_s"] > 0
+        else 0.0
+    )
+    rest_p = _clamp(100.0 - max(0.0, mvt - 15.0) * 0.9 - waso_pct * 1.8)
+
+    weighted = (
+        arch_p * 0.30
+        + hrv_p * 0.25
+        + dip_p * 0.20
+        + breath_p * 0.15
+        + rest_p * 0.10
+    )
+    score: int | None = (
+        int(round(_clamp(weighted)))
+        if m["in_bed_minutes"] > 0 or m["total_sleep_s"] > 0
+        else None
+    )
+
+    return {
+        "score": score,
+        "pillars": {
+            "architecture": round(arch_p, 1),
+            "hrv_recovery": round(hrv_p, 1),
+            "cardiac_dip": round(dip_p, 1),
+            "breathing_acoustics": round(breath_p, 1),
+            "restfulness": round(rest_p, 1),
+        },
+        "insights": insights[:4],
+    }
+
+
+class SleepEngine:
+    """Maintains multi-night WSM02 sleep sessions with artifact rejection and snapshot cache."""
+
+    def __init__(self) -> None:
+        self.in_bed: bool = False
+        self.last_presence_ts: int = 0
+        self.user_id: int | None = None
+        self.last_idle_press: int | None = None
+        self.last_idle_temp: float | None = None
+        self.last_idle_mic: int | None = None
+        self.last_idle_mvt: int | None = None
+        self.last_idle_ts: int = 0
+        self.nights: dict[str, NightSession] = {}
+        self._active_night_id: str | None = None
+        self._next_activity_id: int = 1000
+        self._rev: int = 0
+        self._snapshot_cache_rev: int = -1
+        self._snapshot_cache: dict[str, Any] | None = None
+
+    def _bump_rev(self) -> None:
+        self._rev += 1
+        self._snapshot_cache = None
+
+    def _is_real_night(self, night: NightSession) -> bool:
+        """Return True when night contains real sleep/in-bed data rather than only stage=15 idle noise."""
+        if night.completed:
+            return True
+        if night.night_id == self._active_night_id and self.in_bed:
+            return True
+        if any(s.stage != 15 for s in night.samples.values()):
+            return True
+        if any(
+            (_opt_int(night.activity_summary.get(k)) or 0) > 0
+            for k in ("sleep_light", "sleep_deep", "sleep_rem", "awake", "imported_sleep_score")
+        ):
+            return True
+        if any(
+            (_opt_int(night.night_events.get(k)) or 0) > 0
+            for k in ("lightsleepduration", "deepsleepduration", "remsleepduration", "wakeupduration")
+        ):
+            return True
+        return False
+
+    def _ordered_night_ids(self) -> list[str]:
+        return sorted(
+            (nid for nid, n in self.nights.items() if self._is_real_night(n)),
+            key=lambda nid: (self.nights[nid].start_ts, nid),
+        )
+
+    def _latest_night(self) -> NightSession | None:
+        ids = self._ordered_night_ids()
+        if not ids:
+            return None
+        if (
+            self._active_night_id
+            and self._active_night_id in self.nights
+            and self._is_real_night(self.nights[self._active_night_id])
+        ):
+            return self.nights[self._active_night_id]
+        return self.nights[ids[-1]]
+
+    def _drop_phantom_nights(self) -> None:
+        for nid in [k for k, n in self.nights.items() if not self._is_real_night(n)]:
+            self.nights.pop(nid, None)
+            if self._active_night_id == nid:
+                self._active_night_id = None
+
+    def _prune_nights(self) -> None:
+        ids = sorted(self.nights.keys(), key=lambda nid: (self.nights[nid].start_ts, nid))
+        while len(ids) > MAX_STORED_NIGHTS:
+            drop_id = ids.pop(0)
+            if drop_id == self._active_night_id and ids:
+                continue
+            self.nights.pop(drop_id, None)
+
+    def _find_existing_real_night_for_ts(
+        self, epoch: int, max_gap_s: int = 1800
+    ) -> NightSession | None:
+        for nid in reversed(self._ordered_night_ids()):
+            n = self.nights[nid]
+            if n.start_ts - max_gap_s <= epoch <= n.end_ts + max_gap_s:
+                return n
+        return None
+
+    def _ensure_night_for_ts(self, epoch: int, force_new: bool = False) -> NightSession:
+        if not force_new:
+            for nid in reversed(self._ordered_night_ids()):
+                n = self.nights[nid]
+                if n.start_ts - NEW_NIGHT_GAP_S <= epoch <= n.end_ts + NEW_NIGHT_GAP_S:
+                    if epoch < n.start_ts:
+                        n.start_ts = epoch
+                    if epoch > n.end_ts:
+                        n.end_ts = epoch
+                    return n
+
+        lt = time.localtime(epoch)
+        base_id = time.strftime("%Y-%m-%d_%H%M", lt)
+        night_id = base_id
+        suffix = 1
+        while night_id in self.nights:
+            night_id = f"{base_id}_{suffix}"
+            suffix += 1
+        night = NightSession(night_id=night_id, start_ts=epoch, end_ts=epoch, in_progress=True)
+        self.nights[night_id] = night
+        self._active_night_id = night_id
+        self._prune_nights()
+        return night
+
+    def _recompute_night(self, night: NightSession) -> None:
+        ordered_ts = sorted(night.samples)
+        valid_hr_pts: list[tuple[int, float]] = []
+        valid_rr_pts: list[tuple[int, float]] = []
+
+        for t in ordered_ts:
+            s = night.samples[t]
+            s.hr_filtered = None
+            s.rr_filtered = None
+            if _valid_hr(s.hr, s.hrrr_gain, s.stage) and s.hr is not None:
+                valid_hr_pts.append((t, s.hr))
+            if _valid_rr(s.rr, s.hrrr_gain, s.stage) and s.rr is not None:
+                valid_rr_pts.append((t, s.rr))
+
+        for series, attr in ((valid_hr_pts, "hr_filtered"), (valid_rr_pts, "rr_filtered")):
+            vals = [v for _, v in series]
+            for idx, (t, _) in enumerate(series):
+                lo = max(0, idx - 1)
+                hi = min(len(vals), idx + 2)
+                med = round(statistics.median(vals[lo:hi]), 1)
+                setattr(night.samples[t], attr, med)
+
+        peers = [self.nights[nid] for nid in self._ordered_night_ids()]
+        night.withings_score = compute_withings_score(night, peer_nights=peers)
+        night.recovery_score = compute_recovery_score(night)
+
+    def ingest_event(self, event_type: int, epoch: int) -> None:
+        """Process real-time v2/event presence fire with monotonic epoch gating."""
+        if event_type not in (EVENT_IN_BED, EVENT_OUT_OF_BED):
+            return
+        ts = int(epoch)
+        if ts < self.last_presence_ts:
+            return
+        prev_in_bed = self.in_bed
+        prev_ts = self.last_presence_ts
+        self.last_presence_ts = ts
+
+        if event_type == EVENT_IN_BED:
+            self.in_bed = True
+            gap = ts - prev_ts if prev_ts > 0 else NEW_NIGHT_GAP_S + 1
+            force_new = not prev_in_bed and gap >= NEW_NIGHT_GAP_S
+            night = self._ensure_night_for_ts(ts, force_new=force_new)
+            night.in_progress = True
+            night.completed = False
+            self._active_night_id = night.night_id
+            self._recompute_night(night)
+        elif event_type == EVENT_OUT_OF_BED:
+            self.in_bed = False
+            night = self._latest_night()
+            if night is not None and ts >= night.start_ts:
+                night.end_ts = max(night.end_ts, ts)
+                self._recompute_night(night)
+        self._bump_rev()
+
+    def ingest_maint_csv(self, csv_text: str) -> int:
+        """Ingest 19-column WSM02 maint?action=store&type=4 CSV rows."""
+        if not csv_text or not csv_text.strip():
+            return 0
+
+        reader = csv.reader(io.StringIO(csv_text.strip()))
+        rows_added = 0
+        touched: set[str] = set()
+        latest_ts: int = -1
+        latest_in_bed: bool = self.in_bed
+
+        for row in reader:
+            if not row or len(row) < 12:
+                continue
+            head = row[0].strip().lower()
+            if head == "userid" or head.startswith("---"):
+                continue
+
+            uid = _opt_int(row[0])
+            ts = _opt_int(row[1])
+            stage = _opt_int(row[2])
+            if ts is None or stage is None:
+                continue
+
+            if uid is not None and self.user_id is None:
+                self.user_id = uid
+
+            padded = list(row) + [""] * max(0, 19 - len(row))
+            sample = MinuteSample(
+                t=ts,
+                stage=stage,
+                stage_raw=_opt_int(padded[3]),
+                still_awake=_opt_int(padded[4]),
+                hr=_opt_float(padded[5]),
+                rr=_opt_float(padded[6]),
+                snoring=_opt_int(padded[7]),
+                hrrr_gain=_opt_int(padded[8]),
+                press_mean=_opt_int(padded[9]),
+                mcu_temp=_opt_float(padded[10]),
+                mic_rms=_opt_int(padded[11]),
+                breathing_prob=_opt_int(padded[12]),
+                ahi=_opt_int(padded[13]),
+                hrv_sdnn=_opt_int(padded[14]),
+                hrv_rmssd=_opt_int(padded[15]),
+                afib_proba=_opt_int(padded[16]),
+                mvt_score=_opt_int(padded[17]),
+                hrv_quality=_opt_int(padded[18]),
+            )
+
+            if ts >= self.last_idle_ts:
+                self.last_idle_ts = ts
+                if sample.press_mean is not None:
+                    self.last_idle_press = sample.press_mean
+                if sample.mcu_temp is not None:
+                    self.last_idle_temp = sample.mcu_temp
+                if sample.mic_rms is not None:
+                    self.last_idle_mic = sample.mic_rms
+                if sample.mvt_score is not None:
+                    self.last_idle_mvt = sample.mvt_score
+
+            if ts > latest_ts:
+                latest_ts = ts
+                latest_in_bed = sample.stage != 15
+
+            if sample.stage == 15:
+                existing_night = self._find_existing_real_night_for_ts(ts, max_gap_s=1800)
+                if existing_night is not None:
+                    if ts > existing_night.end_ts:
+                        existing_night.end_ts = ts
+                    existing_night.samples[ts] = sample
+                    touched.add(existing_night.night_id)
+                rows_added += 1
+                continue
+
+            night = self._ensure_night_for_ts(ts)
+            night.samples[ts] = sample
+            touched.add(night.night_id)
+            rows_added += 1
+
+        for nid in touched:
+            self._recompute_night(self.nights[nid])
+
+        if latest_ts >= self.last_presence_ts:
+            self.last_presence_ts = latest_ts
+            self.in_bed = latest_in_bed
+
+        if rows_added > 0 or touched:
+            self._bump_rev()
+        return rows_added
+
+    def ingest_storewamhf(self, measuregrps_raw: list[Any] | str) -> int:
+        """Ingest v2/measure?action=storewamhf high-frequency vasistas arrays."""
+        if isinstance(measuregrps_raw, str):
+            try:
+                groups = json.loads(measuregrps_raw)
+            except ValueError:
+                return 0
+        else:
+            groups = measuregrps_raw
+
+        if not isinstance(groups, list):
+            return 0
+
+        # WSM02 measure type IDs from storewamhf payload (66 is bladder press_mean).
+        type_field_map = {
+            44: "stage",
+            11: "hr",
+            57: "rr",
+            66: "press_mean",
+            121: "breathing_prob",
+            129: "hrv_sdnn",
+            132: "hrv_rmssd",
+            153: "still_awake",
+            154: "mvt_score",
+            206: "ahi",
+            233: "afib_proba",
+        }
+        rows_added = 0
+        touched: set[str] = set()
+
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            types = grp.get("types") or []
+            dates = grp.get("dates") or []
+            vasistas = grp.get("vasistas") or []
+            for ts_raw, row in zip(dates, vasistas):
+                ts = _opt_int(ts_raw)
+                if ts is None or not isinstance(row, list):
+                    continue
+                parsed_fields: dict[str, Any] = {}
+                for tid_raw, val_raw in zip(types, row):
+                    tid = _opt_int(tid_raw)
+                    attr = type_field_map.get(tid) if tid is not None else None
+                    if not attr:
+                        continue
+                    parsed = _opt_float(val_raw) if attr in ("hr", "rr") else _opt_int(val_raw)
+                    if parsed is not None:
+                        parsed_fields[attr] = parsed
+
+                if ts >= self.last_idle_ts and parsed_fields:
+                    self.last_idle_ts = ts
+                    if "press_mean" in parsed_fields:
+                        self.last_idle_press = parsed_fields["press_mean"]
+                    if "mvt_score" in parsed_fields:
+                        self.last_idle_mvt = parsed_fields["mvt_score"]
+
+                has_vitals = any((parsed_fields.get(k) or 0) > 0 for k in ("hr", "rr", "hrv_rmssd", "hrv_sdnn"))
+                is_idle_row = parsed_fields.get("stage") in (None, 15) and not has_vitals
+                if is_idle_row:
+                    night = self._find_existing_real_night_for_ts(ts, max_gap_s=1800)
+                    if night is None:
+                        if parsed_fields.get("stage") == 15 and ts >= self.last_presence_ts:
+                            self.last_presence_ts = ts
+                            self.in_bed = False
+                        rows_added += 1
+                        continue
+                else:
+                    night = self._ensure_night_for_ts(ts)
+
+                existing = night.samples.get(ts)
+                sample = existing if existing is not None else MinuteSample(t=ts)
+                for attr, parsed in parsed_fields.items():
+                    cur = getattr(sample, attr)
+                    if cur is not None and existing is not None and attr != "stage":
+                        continue
+                    setattr(sample, attr, parsed)
+
+                night.samples[ts] = sample
+                touched.add(night.night_id)
+                rows_added += 1
+
+        for nid in touched:
+            self._recompute_night(self.nights[nid])
+        if rows_added > 0 or touched:
+            self._bump_rev()
+        return rows_added
+
+    def ingest_activity(
+        self,
+        action: str,
+        params: dict[str, Any],
+        activity_id: int | None = None,
+    ) -> int:
+        """Ingest v2/activity?action=store or action=update summary payloads."""
+        if activity_id is None:
+            raw_aid = _opt_int(params.get("activityid"))
+            if raw_aid is not None:
+                activity_id = raw_aid
+            else:
+                self._next_activity_id += 1
+                activity_id = self._next_activity_id
+        else:
+            self._next_activity_id = max(self._next_activity_id, activity_id)
+
+        start_ts = _opt_int(params.get("startdate"))
+        end_ts = _opt_int(params.get("enddate"))
+
+        target: NightSession | None = None
+        if action == "update":
+            for n in self.nights.values():
+                if n.activity_id == activity_id:
+                    target = n
+                    break
+
+        if target is None and start_ts is not None:
+            target = self._ensure_night_for_ts(start_ts, force_new=False)
+        elif target is None:
+            target = self._latest_night()
+
+        if target is None:
+            now_ts = int(time.time())
+            target = self._ensure_night_for_ts(now_ts, force_new=True)
+
+        target.activity_id = activity_id
+        if start_ts is not None:
+            target.start_ts = min(target.start_ts, start_ts) if target.samples else start_ts
+        if end_ts is not None:
+            target.end_ts = max(target.end_ts, end_ts)
+
+        completed_raw = _opt_int(params.get("completed"))
+        in_prog_raw = _opt_int(params.get("inprogress") or params.get("in_progress"))
+        if completed_raw is not None:
+            target.completed = bool(completed_raw)
+        if in_prog_raw is not None:
+            target.in_progress = bool(in_prog_raw)
+        elif target.completed:
+            target.in_progress = False
+
+        summary_keys = (
+            "startdate",
+            "enddate",
+            "awake",
+            "sleep_light",
+            "sleep_deep",
+            "sleep_rem",
+            "durationtobedout",
+            "completed",
+            "mic_muted",
+            "in_progress",
+            "snoring_episodes",
+            "sdann",
+            "sdnn",
+            "sdnn_1",
+            "sdnn_5",
+            "rmssd",
+            "apnea_medical_result",
+            "apnea_medical_status",
+            "ahi_asleep_sum",
+            "ahi_awake_sum",
+        )
+        for key in summary_keys:
+            if key in params and params[key] != "":
+                num = _opt_float(params[key])
+                target.activity_summary[key] = (
+                    int(num)
+                    if (num is not None and num.is_integer())
+                    else (num if num is not None else params[key])
+                )
+
+        raw_events = params.get("night_events")
+        if isinstance(raw_events, str) and raw_events.strip().startswith("{"):
+            try:
+                raw_events = json.loads(raw_events)
+            except ValueError:
+                raw_events = None
+        if isinstance(raw_events, dict):
+            target.night_events.update(raw_events)
+
+        if (
+            target.completed
+            and not target.in_progress
+            and end_ts
+            and end_ts >= self.last_presence_ts
+        ):
+            self.last_presence_ts = end_ts
+            self.in_bed = False
+
+        self._recompute_night(target)
+        self._bump_rev()
+        return activity_id
+
+    def ingest_maint_summary(self, data_raw: str) -> None:
+        """Ingest maint?action=store&type=1 supplementary key/value or JSON fields."""
+        night = self._latest_night()
+        if night is None or not data_raw:
+            return
+        parsed: dict[str, Any] = {}
+        stripped = data_raw.strip()
+        if stripped.startswith("{"):
+            try:
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except ValueError:
+                return
+        if parsed:
+            night.activity_summary.update(parsed)
+            self._recompute_night(night)
+            self._bump_rev()
+
+    def merge_imported_nights(
+        self,
+        imported: list[NightSession],
+        *,
+        overwrite_existing: bool = False,
+    ) -> int:
+        """Merge imported NightSessions into local card history without clobbering active sessions."""
+        if not imported:
+            return 0
+        merged = 0
+        # Keep most recent MAX_STORED_NIGHTS candidates while protecting local sessions when overwrite_existing=False.
+        for src in sorted(imported, key=lambda n: n.start_ts):
+            if src.start_ts <= 0 or src.end_ts < src.start_ts:
+                continue
+            overlap_ids = [
+                nid
+                for nid, cur in self.nights.items()
+                if not (src.end_ts < cur.start_ts - NEW_NIGHT_GAP_S or src.start_ts > cur.end_ts + NEW_NIGHT_GAP_S)
+            ]
+            if overlap_ids and not overwrite_existing:
+                continue
+            if overlap_ids and overwrite_existing:
+                for nid in overlap_ids:
+                    if nid == self._active_night_id and self.in_bed:
+                        continue
+                    self.nights.pop(nid, None)
+                # Skip overwriting an actively running in-bed session
+                if any(nid in self.nights for nid in overlap_ids):
+                    continue
+
+            lt = time.localtime(src.start_ts)
+            base_id = src.night_id or time.strftime("%Y-%m-%d_%H%M", lt)
+            nid = base_id
+            suffix = 1
+            while nid in self.nights:
+                nid = f"{base_id}_{suffix}"
+                suffix += 1
+            cloned = NightSession(
+                night_id=nid,
+                start_ts=src.start_ts,
+                end_ts=src.end_ts,
+                in_progress=False,
+                completed=True,
+                activity_id=src.activity_id,
+                samples=dict(src.samples),
+                activity_summary=dict(src.activity_summary),
+                night_events=dict(src.night_events),
+                withings_score=dict(src.withings_score),
+                recovery_score=dict(src.recovery_score),
+            )
+            self.nights[nid] = cloned
+            self._recompute_night(cloned)
+            merged += 1
+
+        if merged > 0:
+            self._prune_nights()
+            self._bump_rev()
+        return merged
+
+    def current_snapshot(self) -> dict[str, Any]:
+        """Return flat current biometric snapshot for HA sensors (version-cached)."""
+        if self._snapshot_cache is not None and self._snapshot_cache_rev == self._rev:
+            return self._snapshot_cache
+
+        night = self._latest_night()
+        if night is None:
+            snap: dict[str, Any] = {
+                "in_bed": self.in_bed,
+                "asleep": False,
+                "snoring_active": False,
+                "sleep_stage": "not_in_bed" if not self.in_bed else "awake",
+                "sleep_score": None,
+                "recovery_score": None,
+                "bladder_pressure": self.last_idle_press,
+                "mat_temperature": self.last_idle_temp,
+                "mic_sound_level": self.last_idle_mic,
+                "movement_score": self.last_idle_mvt,
+            }
+            self._snapshot_cache = snap
+            self._snapshot_cache_rev = self._rev
+            return snap
+
+        latest_sample: MinuteSample | None = (
+            night.samples[max(night.samples)] if night.samples else None
+        )
+        ws = night.withings_score or compute_withings_score(night)
+        rs = night.recovery_score or compute_recovery_score(night)
+        m = ws.get("metrics") or _derive_night_metrics(night)
+
+        sample_is_fresh = (
+            latest_sample is not None
+            and latest_sample.t >= self.last_presence_ts
+            and latest_sample.stage != 15
+        )
+        cur_stage = (
+            SLEEP_STAGE_MAP.get(latest_sample.stage, "awake")
+            if (self.in_bed and sample_is_fresh)
+            else ("awake" if self.in_bed else "not_in_bed")
+        )
+        asleep = self.in_bed and sample_is_fresh and latest_sample.stage in (1, 2, 3)
+        snoring_now = bool(
+            self.in_bed and sample_is_fresh and (latest_sample.snoring or 0) > 0
+        )
+
+        cur_hr: float | None = None
+        cur_rr: float | None = None
+        if latest_sample is not None:
+            if _valid_hr(
+                latest_sample.hr_filtered or latest_sample.hr,
+                latest_sample.hrrr_gain,
+                latest_sample.stage,
+            ):
+                cur_hr = (
+                    latest_sample.hr_filtered
+                    if latest_sample.hr_filtered is not None
+                    else latest_sample.hr
+                )
+            if _valid_rr(
+                latest_sample.rr_filtered or latest_sample.rr,
+                latest_sample.hrrr_gain,
+                latest_sample.stage,
+            ):
+                cur_rr = (
+                    latest_sample.rr_filtered
+                    if latest_sample.rr_filtered is not None
+                    else latest_sample.rr
+                )
+
+        use_idle = self.last_idle_ts > (latest_sample.t if latest_sample is not None else 0)
+        mic_level = (
+            self.last_idle_mic
+            if use_idle and self.last_idle_mic is not None
+            else (latest_sample.mic_rms if latest_sample is not None else m["mic_avg"])
+        )
+        mvt_level = (
+            self.last_idle_mvt
+            if use_idle and self.last_idle_mvt is not None
+            else (latest_sample.mvt_score if latest_sample is not None else m["mvt_avg"])
+        )
+        press_level = (
+            self.last_idle_press
+            if use_idle and self.last_idle_press is not None
+            else (latest_sample.press_mean if latest_sample is not None else None)
+        )
+        temp_level = (
+            self.last_idle_temp
+            if use_idle and self.last_idle_temp is not None
+            else (latest_sample.mcu_temp if latest_sample is not None else None)
+        )
+
+        snap = {
+            "night_id": night.night_id,
+            "in_bed": self.in_bed,
+            "asleep": asleep,
+            "snoring_active": snoring_now,
+            "sleep_stage": cur_stage,
+            "sleep_score": ws.get("score"),
+            "withings_pillars": ws.get("pillars"),
+            "recovery_score": rs.get("score"),
+            "recovery_pillars": rs.get("pillars"),
+            "recovery_insights": rs.get("insights"),
+            "total_sleep_minutes": round(m["total_sleep_s"] / 60.0, 1),
+            "time_in_bed_minutes": round(m["time_in_bed_s"] / 60.0, 1),
+            "sleep_efficiency": m["efficiency"],
+            "light_sleep_minutes": round(m["light_s"] / 60.0, 1),
+            "deep_sleep_minutes": round(m["deep_s"] / 60.0, 1),
+            "rem_sleep_minutes": round(m["rem_s"] / 60.0, 1),
+            "awake_minutes": round(m["awake_s"] / 60.0, 1),
+            "wakeup_count": m["wakeup_count"],
+            "time_to_sleep_minutes": round(m["duration_to_sleep_s"] / 60.0, 1)
+            if m["duration_to_sleep_s"] is not None
+            else None,
+            "time_to_wakeup_minutes": round(m["duration_to_wakeup_s"] / 60.0, 1)
+            if m["duration_to_wakeup_s"] is not None
+            else None,
+            "heart_rate": cur_hr if cur_hr is not None else m["hr_avg"],
+            "average_heart_rate": m["hr_avg"],
+            "minimum_heart_rate": m["hr_min"],
+            "maximum_heart_rate": m["hr_max"],
+            "respiratory_rate": cur_rr if cur_rr is not None else m["rr_avg"],
+            "average_respiratory_rate": m["rr_avg"],
+            "hrv_rmssd": m["hrv_rmssd"],
+            "hrv_sdnn": m["hrv_sdnn"],
+            "hrv_recovery_delta": m["hrv_recovery_delta"],
+            "snoring_minutes": round(m["snoring_s"] / 60.0, 1),
+            "snoring_episodes": m["snoring_episodes"],
+            "mic_sound_level": mic_level,
+            "breathing_disturbances": m["breathing_prob"],
+            "apnea_hypopnea_index": m["ahi"],
+            "movement_score": mvt_level,
+            "bladder_pressure": press_level,
+            "mat_temperature": temp_level,
+            "hr_dip_pct": m["hr_dip_pct"],
+            "sample_count": len(night.samples),
+        }
+        self._snapshot_cache = snap
+        self._snapshot_cache_rev = self._rev
+        return snap
+
+    def get_overview(self, nights: int = 14) -> dict[str, Any]:
+        """Return multi-night trends for WebSocket overview API."""
+        ids = self._ordered_night_ids()[-max(1, min(MAX_STORED_NIGHTS, nights)) :]
+        history: list[dict[str, Any]] = []
+        for nid in reversed(ids):
+            n = self.nights[nid]
+            ws = n.withings_score or compute_withings_score(n)
+            rs = n.recovery_score or compute_recovery_score(n)
+            m = ws.get("metrics") or _derive_night_metrics(n)
+            history.append(
+                {
+                    "night_id": n.night_id,
+                    "start_ts": n.start_ts,
+                    "end_ts": n.end_ts,
+                    "in_progress": n.in_progress,
+                    "completed": n.completed,
+                    "withings_score": ws.get("score"),
+                    "withings_pillars": ws.get("pillars"),
+                    "recovery_score": rs.get("score"),
+                    "recovery_pillars": rs.get("pillars"),
+                    "recovery_insights": rs.get("insights"),
+                    "total_sleep_s": m["total_sleep_s"],
+                    "time_in_bed_s": m["time_in_bed_s"],
+                    "efficiency": m["efficiency"],
+                    "light_s": m["light_s"],
+                    "deep_s": m["deep_s"],
+                    "rem_s": m["rem_s"],
+                    "awake_s": m["awake_s"],
+                    "hr_avg": m["hr_avg"],
+                    "hr_min": m["hr_min"],
+                    "rr_avg": m["rr_avg"],
+                    "hrv_rmssd": m["hrv_rmssd"],
+                    "hrv_sdnn": m["hrv_sdnn"],
+                    "snoring_s": m["snoring_s"],
+                    "snoring_episodes": m["snoring_episodes"],
+                    "ahi": m["ahi"],
+                }
+            )
+        return {
+            "in_bed": self.in_bed,
+            "snapshot": self.current_snapshot(),
+            "nights": history,
+        }
+
+    def get_night_detail(self, night_id: str | None = None) -> dict[str, Any] | None:
+        """Return compact time-series arrays for one night for chart rendering."""
+        night = self.nights.get(night_id) if night_id else self._latest_night()
+        if night is None:
+            return None
+        ordered = [night.samples[t] for t in sorted(night.samples)]
+        ws = night.withings_score or compute_withings_score(night)
+        rs = night.recovery_score or compute_recovery_score(night)
+        return {
+            "night_id": night.night_id,
+            "start_ts": night.start_ts,
+            "end_ts": night.end_ts,
+            "in_progress": night.in_progress,
+            "completed": night.completed,
+            "withings_score": ws,
+            "recovery_score": rs,
+            "series": {
+                "t": [s.t for s in ordered],
+                "stage": [s.stage for s in ordered],
+                "hr": [s.hr_filtered if s.hr_filtered is not None else s.hr for s in ordered],
+                "rr": [s.rr_filtered if s.rr_filtered is not None else s.rr for s in ordered],
+                "hrv_rmssd": [s.hrv_rmssd for s in ordered],
+                "hrv_sdnn": [s.hrv_sdnn for s in ordered],
+                "snoring": [s.snoring for s in ordered],
+                "mic_rms": [s.mic_rms for s in ordered],
+                "breathing_prob": [s.breathing_prob for s in ordered],
+                "ahi": [s.ahi for s in ordered],
+                "press_mean": [s.press_mean for s in ordered],
+                "mcu_temp": [s.mcu_temp for s in ordered],
+                "mvt_score": [s.mvt_score for s in ordered],
+            },
+        }
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        self._drop_phantom_nights()
+        self._prune_nights()
+        return {
+            "in_bed": self.in_bed,
+            "last_presence_ts": self.last_presence_ts,
+            "user_id": self.user_id,
+            "last_idle_press": self.last_idle_press,
+            "last_idle_temp": self.last_idle_temp,
+            "last_idle_mic": self.last_idle_mic,
+            "last_idle_mvt": self.last_idle_mvt,
+            "last_idle_ts": self.last_idle_ts,
+            "active_night_id": self._active_night_id,
+            "next_activity_id": self._next_activity_id,
+            "nights": [self.nights[nid].to_dict() for nid in self._ordered_night_ids()],
+        }
+
+    @classmethod
+    def from_storage_dict(cls, raw: dict[str, Any] | None) -> SleepEngine:
+        eng = cls()
+        if not raw:
+            return eng
+        eng.in_bed = bool(raw.get("in_bed", False))
+        eng.last_presence_ts = int(raw.get("last_presence_ts", 0))
+        eng.user_id = _opt_int(raw.get("user_id"))
+        eng.last_idle_press = _opt_int(raw.get("last_idle_press"))
+        eng.last_idle_temp = _opt_float(raw.get("last_idle_temp"))
+        eng.last_idle_mic = _opt_int(raw.get("last_idle_mic"))
+        eng.last_idle_mvt = _opt_int(raw.get("last_idle_mvt"))
+        eng.last_idle_ts = int(raw.get("last_idle_ts", 0))
+        eng._active_night_id = raw.get("active_night_id")
+        eng._next_activity_id = int(raw.get("next_activity_id", 1000))
+        for item in raw.get("nights", []):
+            night = NightSession.from_dict(item)
+            eng.nights[night.night_id] = night
+        eng._drop_phantom_nights()
+        eng._prune_nights()
+        eng._bump_rev()
+        return eng

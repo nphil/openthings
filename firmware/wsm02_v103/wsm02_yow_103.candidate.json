@@ -1,0 +1,85 @@
+{
+  "model": "WSM02",
+  "version": 103,
+  "status": "candidate",
+  "sourceSha256": "d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3",
+  "outputSha256": "0f44f2d89b77b9e94de4a402f324d81461382091d5367965ec907beb83fbc5a1",
+  "size": 922552,
+  "applicationEnd": 522836,
+  "reservedFlashStart": 524280,
+  "extensionUsedBeforeTail": 4830,
+  "extensionFreeBeforeTail": 3358,
+  "regions": [
+    {
+      "name": "command_table",
+      "address": 514644,
+      "length": 108
+    },
+    {
+      "name": "owner_code",
+      "address": 514752,
+      "length": 1852
+    },
+    {
+      "name": "url_wrapper",
+      "address": 516604,
+      "length": 24
+    },
+    {
+      "name": "receive_helper",
+      "address": 516628,
+      "length": 794
+    },
+    {
+      "name": "receive_wrapper",
+      "address": 517422,
+      "length": 38
+    },
+    {
+      "name": "signature_schemes",
+      "address": 517460,
+      "length": 26
+    },
+    {
+      "name": "v101_code",
+      "address": 517488,
+      "length": 1878
+    },
+    {
+      "name": "presence_step_wrapper",
+      "address": 519366,
+      "length": 10
+    },
+    {
+      "name": "wifim_req_wrapper",
+      "address": 519376,
+      "length": 12
+    },
+    {
+      "name": "wifim_cleanup_wrapper",
+      "address": 519388,
+      "length": 86
+    }
+  ],
+  "table_va": 514644,
+  "url_va": 514752,
+  "handler_va": 515008,
+  "wrapper_va": 516604,
+  "helper_va": 516628,
+  "receive_wrapper_va": 517422,
+  "v101_va": 517488,
+  "v101_symbols": {
+    "$t": 517488,
+    "yow_presence_hook": 517488,
+    "yow_presence_get": 518776,
+    "yow_wifim_request": 518812,
+    "yow_wifim_connect": 518894,
+    "yow_get_saved_sync_flags": 518948,
+    "yow_wifim_cleanup": 518960,
+    "yow_ble_prestart": 519126,
+    "yow_mic_block": 519206
+  },
+  "schemes_va": 517460,
+  "transport": "http+https",
+  "hostLimit": 48
+}

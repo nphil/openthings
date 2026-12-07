@@ -1,0 +1,24 @@
+# Compiled Python & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Proprietary vendor binaries, local databases, and generated keys/certs
+*.bin
+*.pem
+*.key
+*.crt
+*.db
+*.sqlite*
+
+# Temporary build outputs
+*.o
+*.elf
+build/
+dist/
+htmlcov/
+.coverage
+.DS_Store

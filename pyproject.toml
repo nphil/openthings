@@ -1,0 +1,16 @@
+[project]
+name = "openthings"
+version = "0.2.0"
+description = "Fully local Home Assistant integration for Withings Sleep, Body+ Scale, and Thermo devices with custom open firmware and onboarding."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = false
+warn_unused_ignores = true

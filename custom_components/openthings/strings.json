@@ -1,0 +1,121 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up OpenThings Local Hub",
+        "description": "Configure the local TLS/HTTP endpoint that custom-firmware Withings devices sync with.",
+        "data": {
+          "lan_host": "Home Assistant LAN IP or hostname",
+          "tls_port": "Local HTTPS/TLS port",
+          "http_port": "Local HTTP port (for Wi-Fi firmware download / maintenance)",
+          "enable_http": "Enable plain HTTP listener for Wi-Fi OTA & /once fallback"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure OpenThings Local Hub",
+        "description": "Update the local hostname/IP or listener ports used by OpenThings devices.",
+        "data": {
+          "lan_host": "Home Assistant LAN IP or hostname",
+          "tls_port": "Local HTTPS/TLS port",
+          "http_port": "Local HTTP port (for Wi-Fi firmware download / maintenance)",
+          "enable_http": "Enable plain HTTP listener for Wi-Fi OTA & /once fallback"
+        }
+      }
+    },
+    "error": {
+      "invalid_host": "Enter a valid LAN IP address or lowercase hostname.",
+      "port_conflict": "TLS port and HTTP port must be different numbers."
+    },
+    "abort": {
+      "single_instance_allowed": "OpenThings hub is already configured. Open Configure to add or edit devices.",
+      "reconfigure_successful": "OpenThings hub settings updated and reloaded."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Manage OpenThings Hub & Devices",
+        "description": "For guided firmware flashing, shared-bed pairing, and Withings statistics import, use the Add Mat or Import buttons inside the OpenThings Sleep Card.",
+        "menu_options": {
+          "discover_ble": "Discover nearby Sleep Mat over Bluetooth",
+          "add_device": "Add device manually (WSM02 / WBS05 / SCT01)",
+          "manage_devices": "Edit or remove configured device",
+          "network_settings": "Edit hub host & ports"
+        }
+      },
+      "network_settings": {
+        "title": "Hub Network Settings",
+        "data": {
+          "lan_host": "Home Assistant LAN IP or hostname",
+          "tls_port": "Local HTTPS/TLS port",
+          "http_port": "Local HTTP port",
+          "enable_http": "Enable plain HTTP listener"
+        }
+      },
+      "add_device": {
+        "title": "Add Device Manually",
+        "data": {
+          "name": "Device name",
+          "mac": "Device Wi-Fi MAC",
+          "ble_mac": "Device Bluetooth MAC (optional)",
+          "model": "Device model",
+          "secret": "Device secret (hex)",
+          "kl_secret": "Local BLE key (kl_secret hex, optional)",
+          "user_id": "Withings User ID",
+          "user_name": "Household member name",
+          "bed_name": "Bed name (matches partner mat for shared beds)",
+          "bed_side": "Bed placement"
+        }
+      },
+      "manage_devices": {
+        "title": "Select Device to Edit",
+        "data": {
+          "mac": "Configured device"
+        }
+      },
+      "edit_device": {
+        "title": "Edit Device",
+        "data": {
+          "name": "Device name",
+          "ble_mac": "Bluetooth MAC",
+          "secret": "Replace device secret (leave blank to keep existing)",
+          "kl_secret": "Replace kl_secret (leave blank to keep existing)",
+          "user_id": "Withings User ID",
+          "user_name": "Household member name",
+          "bed_name": "Bed name",
+          "bed_side": "Bed placement",
+          "remove": "Remove this device"
+        }
+      },
+      "discover_ble": {
+        "title": "Nearby Bluetooth Sleep Mats",
+        "description": "Select a Sleep Mat found via Home Assistant Bluetooth. Factory-reset mats can use the interactive Sleep Card Setup Wizard without keys.",
+        "data": {
+          "address": "Bluetooth device",
+          "kl_secret": "BLE authentication key (kl_secret)"
+        }
+      },
+      "ble_wifi": {
+        "title": "Configure Mat Wi-Fi & Owner Target",
+        "data": {
+          "ssid": "2.4 GHz Wi-Fi SSID",
+          "password": "Wi-Fi password",
+          "name": "Device name",
+          "secret": "Device secret (optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_mac": "Enter a 12-character hex MAC address.",
+      "invalid_host": "Enter a valid LAN IP address or hostname.",
+      "port_conflict": "TLS port and HTTP port must be different numbers.",
+      "ble_connect_failed": "Could not connect or authenticate over Bluetooth.",
+      "wifi_save_failed": "Mat rejected Wi-Fi credentials."
+    },
+    "abort": {
+      "no_devices": "No devices are configured yet.",
+      "device_not_found": "Selected device no longer exists.",
+      "no_ble_devices": "No Withings Sleep Mats were seen on local Bluetooth scanners. Power on the mat within Bluetooth range and retry."
+    }
+  }
+}
