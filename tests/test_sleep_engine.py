@@ -345,10 +345,23 @@ def test_snapshot_temp_fallback_and_series_outlier_gating() -> None:
     saved = eng.to_storage_dict()
     saved["last_idle_temp"] = None
     saved["last_idle_mic"] = None
+    eng0 = SleepEngine()
+    eng0.last_idle_press = 3636
+    s0 = eng0.current_snapshot()
+    assert s0["bladder_pressure"] == 3636
+    assert s0["bladder_pressure_mmhg"] == 36.4
+    assert s0["idle_baseline_pressure"] == 3636
+    assert s0["hrrr_gain"] is None
+    assert s0["hrv_quality_score"] is None
+
     reloaded = SleepEngine.from_storage_dict(saved)
     snap = reloaded.current_snapshot()
     assert snap["mat_temperature"] == 31.7
     assert snap["mic_sound_level"] == 458
+    assert snap["bladder_pressure_mmhg"] == round(snap["bladder_pressure"] / 100.0, 1)
+    assert snap["idle_baseline_pressure"] == reloaded.last_idle_press
+    assert snap["hrrr_gain"] == 255
+    assert snap["hrv_quality_score"] == 80
 
     detail = reloaded.get_night_detail()
     assert detail is not None

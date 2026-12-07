@@ -494,6 +494,15 @@ def test_person_linking_persistence_and_serialization(tmp_path: Path) -> None:
     assert bs.extra_state_attributes is None
     assert _serialize_device_summary(dev, fake_hass)["person_picture"] == ""
 
+    # services.yaml send_command options strictly match supported firmware commands
+    import yaml
+
+    svc_doc = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / "custom_components/openthings/services.yaml").read_text()
+    )
+    opts = set(svc_doc["send_command"]["fields"]["command"]["selector"]["select"]["options"])
+    assert opts == {"reboot", "ble"}
+
 
 
 def test_pending_command_and_wifi_onboarding_translations(tmp_path: Path) -> None:
@@ -795,4 +804,13 @@ def test_person_linking_persistence_and_serialization(tmp_path: Path) -> None:
     assert dev.person_entity_id == ""
     assert bs.extra_state_attributes is None
     assert _serialize_device_summary(dev, fake_hass)["person_picture"] == ""
+
+    # services.yaml send_command options strictly match supported firmware commands
+    import yaml
+
+    svc_doc = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / "custom_components/openthings/services.yaml").read_text()
+    )
+    opts = set(svc_doc["send_command"]["fields"]["command"]["selector"]["select"]["options"])
+    assert opts == {"reboot", "ble"}
 

@@ -74,11 +74,12 @@
 ### Option 2: Manual Installation
 1. Download `openthings.zip` from the [latest release](https://github.com/nphil/openthings/releases/latest) (or copy `custom_components/openthings` from this repository) into `<config>/custom_components/openthings`.
 2. Restart Home Assistant.
-3. Add the **OpenThings** integration via **Settings > Devices & Services > Add Integration** and add a `custom:openthings-sleep-card` card to any dashboard.
+3. Add the **OpenThings** integration via **Settings > Devices & Services > Add Integration** and add a `custom:openthings-sleep-card` card to any dashboard (no third-party cards required; see [Dashboard & Fallback Guide](docs/DASHBOARD.md)).
 
 ## Documentation
 
 - [Onboarding & Shared Bed Guide](docs/ONBOARDING.md)
+- [Sleep Dashboard & Fallback Guide](docs/DASHBOARD.md)
 - [System Architecture & Local API](docs/ARCHITECTURE.md)
 - [WSM02 Firmware & WPP Protocol Research](docs/FIRMWARE_RESEARCH.md)
 - [Credits & Attribution](docs/CREDITS.md)

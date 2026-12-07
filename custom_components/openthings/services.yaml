@@ -15,9 +15,7 @@ send_command:
         select:
           options:
             - reboot
-            - maint
-            - ota
-            - ping
+            - ble
 
 stage_wifi_ota:
   name: Stage Wi-Fi OTA Firmware

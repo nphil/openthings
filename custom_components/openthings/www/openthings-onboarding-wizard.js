@@ -121,6 +121,15 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._job = null;
     this._unsubEvent = null;
     this._pollTimer = null;
+    this._importSources = null;
+    this._importBusy = false;
+    this._importResult = null;
+    this._importError = "";
+    this._selectedWithingsEntry = "";
+    this._importLookback = 365;
+    this._removeConfirm = false;
+    this._clearOrphanStats = true;
+    this._removeResult = "";
     this._prefillContext = null;
     this._lastScrolledStep = -1;
     this._lastRenderedStep = -1;
@@ -146,6 +155,15 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._probe = null;
     this._job = null;
     this._klSecret = "";
+    this._importSources = null;
+    this._importBusy = false;
+    this._importResult = null;
+    this._importError = "";
+    this._selectedWithingsEntry = "";
+    this._importLookback = 365;
+    this._removeConfirm = false;
+    this._clearOrphanStats = true;
+    this._removeResult = "";
     this._lastScrolledStep = -1;
     this._lastRenderedStep = -1;
     this._prefillContext = prefill ? { ...prefill } : null;
@@ -226,6 +244,9 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     if (data.stage === "complete") {
       this._step = 4;
       this._stopPolling();
+      if (!this._importSources && !this._importBusy) {
+        this._loadImportSources();
+      }
       this.dispatchEvent(
         new CustomEvent("mat-onboarded", { detail: data, bubbles: true, composed: true })
       );
@@ -605,9 +626,108 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         new CustomEvent("open-importer", { detail: { mac }, bubbles: true, composed: true })
       );
     });
+    root.querySelector("#ot-wiz-ha-entry")?.addEventListener("change", (ev) => {
+      this._selectedWithingsEntry = ev.target.value;
+      this._removeConfirm = false;
+      this._render();
+    });
+    root.querySelector("#ot-wiz-ha-days")?.addEventListener("change", (ev) => {
+      this._importLookback = Number(ev.target.value || 365);
+    });
+    root.querySelector('[data-action="wiz-import-preview"]')?.addEventListener("click", () => {
+      this._runWizardImport(true);
+    });
+    root.querySelector('[data-action="wiz-import-run"]')?.addEventListener("click", () => {
+      this._runWizardImport(false);
+    });
+    root.querySelector("#ot-wiz-clear-orphans")?.addEventListener("change", (ev) => {
+      this._clearOrphanStats = Boolean(ev.target.checked);
+    });
+    root.querySelector('[data-action="wiz-remove-ask"]')?.addEventListener("click", () => {
+      this._removeConfirm = true;
+      this._render();
+    });
+    root.querySelector('[data-action="wiz-remove-cancel"]')?.addEventListener("click", () => {
+      this._removeConfirm = false;
+      this._render();
+    });
+    root.querySelector('[data-action="wiz-remove-confirm"]')?.addEventListener("click", () => {
+      this._removeWithingsEntry();
+    });
     root.querySelector('[data-action="done"]')?.addEventListener("click", () => {
       this.close();
     });
+  }
+
+  async _loadImportSources() {
+    if (!this._hass) return;
+    try {
+      const res = await this._hass.callWS({ type: `${OT_BRAND.wsPrefix}/import_sources` });
+      this._importSources = res;
+      const entries = res?.withings_entries || [];
+      if (entries.length && (!this._selectedWithingsEntry || !entries.some((e) => e.entry_id === this._selectedWithingsEntry))) {
+        const hint = String(this._form.userName || this._form.name || "").trim().split(/\s+/)[0].toLowerCase();
+        const matched = hint ? entries.find((e) => String(e.title || "").toLowerCase().includes(hint)) : null;
+        this._selectedWithingsEntry = (matched || entries[0]).entry_id;
+      }
+      this._render();
+    } catch (_e) {
+      // keep completion screen usable even if source scan fails
+    }
+  }
+
+  async _runWizardImport(dryRun) {
+    const mac = this._job?.wifi_mac || "";
+    if (!this._hass || !mac) return;
+    this._importBusy = true;
+    this._importError = "";
+    this._importResult = null;
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: `${OT_BRAND.wsPrefix}/import_from_ha_withings`,
+        mac,
+        ...(this._selectedWithingsEntry ? { withings_entry_id: this._selectedWithingsEntry } : {}),
+        mode: "cloud_and_recorder",
+        lookback_days: Number(this._importLookback || 365),
+        dry_run: Boolean(dryRun),
+        overwrite_existing: false,
+      });
+      this._importResult = res;
+      if (!dryRun && this._job) {
+        this.dispatchEvent(
+          new CustomEvent("mat-onboarded", { detail: this._job, bubbles: true, composed: true })
+        );
+      }
+    } catch (err) {
+      this._importError = err?.message || "Withings history import failed.";
+    } finally {
+      this._importBusy = false;
+      this._render();
+    }
+  }
+
+  async _removeWithingsEntry() {
+    if (!this._hass || !this._selectedWithingsEntry) return;
+    this._importBusy = true;
+    this._importError = "";
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: `${OT_BRAND.wsPrefix}/remove_withings_entry`,
+        entry_id: this._selectedWithingsEntry,
+        clear_orphaned_statistics: Boolean(this._clearOrphanStats),
+      });
+      this._removeConfirm = false;
+      this._removeResult = `Removed '${res.removed_title || "Withings"}' and cleared ${Number(res.cleared_statistics || 0)} statistics.`;
+      this._selectedWithingsEntry = "";
+      await this._loadImportSources();
+    } catch (err) {
+      this._importError = err?.message || "Failed to remove native Withings integration.";
+    } finally {
+      this._importBusy = false;
+      this._render();
+    }
   }
 
   _renderStepDiscover() {
@@ -1049,6 +1169,86 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   _renderStepComplete() {
     const job = this._job || {};
+    const src = this._importSources;
+    const entries = src?.withings_entries || [];
+    const hasHaWithings = Boolean(src?.has_withings_integration) || (src?.recorder_stat_count || 0) > 0;
+    const selEntry = entries.find((e) => e.entry_id === this._selectedWithingsEntry) || entries[0] || null;
+    const nonSleepCount = selEntry ? Math.max(0, Number(selEntry.total_entities || 0) - Number(selEntry.sleep_entities || 0)) : 0;
+    const imp = this._importResult;
+    const impYearSpan = imp?.earliest_epoch
+      ? `(${new Date(imp.earliest_epoch * 1000).getFullYear()} - ${new Date((imp.latest_epoch || imp.earliest_epoch) * 1000).getFullYear()})`
+      : "";
+
+    const migratePanel = hasHaWithings
+      ? `<div class="ot-panel ot-wizard-migrate">
+           <h4>Migrate Existing Withings Sleep History</h4>
+           <p class="ot-muted-text">Detected ${entries.length} native Withings account and ${src?.recorder_stat_count || 0} Recorder sleep entities. Pull past nights into OpenThings before disconnecting Withings Cloud.</p>
+           ${
+             entries.length
+               ? `<div class="ot-field-row">
+                    <div class="ot-field">
+                      <label>Withings Account</label>
+                      <select id="ot-wiz-ha-entry" class="ot-input" ${this._importBusy ? "disabled" : ""}>
+                        ${entries.map((e) => `<option value="${escHtml(e.entry_id)}" ${selEntry?.entry_id === e.entry_id ? "selected" : ""}>${escHtml(e.title)} (${e.cloud_api_available ? "Cloud + Recorder" : "Recorder"})</option>`).join("")}
+                      </select>
+                    </div>
+                    <div class="ot-field">
+                      <label>Lookback</label>
+                      <select id="ot-wiz-ha-days" class="ot-input" ${this._importBusy ? "disabled" : ""}>
+                        <option value="365" ${Number(this._importLookback) === 365 ? "selected" : ""}>Last 1 year</option>
+                        <option value="1825" ${Number(this._importLookback) === 1825 ? "selected" : ""}>Last 5 years</option>
+                        <option value="3650" ${Number(this._importLookback) === 3650 ? "selected" : ""}>Up to 10 years</option>
+                      </select>
+                    </div>
+                  </div>`
+               : `<div class="ot-field">
+                    <label>Lookback</label>
+                    <select id="ot-wiz-ha-days" class="ot-input" ${this._importBusy ? "disabled" : ""}>
+                      <option value="365" ${Number(this._importLookback) === 365 ? "selected" : ""}>Last 1 year</option>
+                      <option value="1825" ${Number(this._importLookback) === 1825 ? "selected" : ""}>Last 5 years</option>
+                      <option value="3650" ${Number(this._importLookback) === 3650 ? "selected" : ""}>Up to 10 years</option>
+                    </select>
+                  </div>`
+           }
+           ${this._importError ? `<div class="ot-alert ot-alert-err"><p>${escHtml(this._importError)}</p></div>` : ""}
+           ${
+             imp
+               ? `<div class="ot-wiz-preview num">
+                    <strong>${imp.dry_run ? "Preview Result" : "Import Complete"}</strong>
+                    <span>Nights: <b>${imp.nights_found}</b> · Merged: <b>${imp.nights_merged}</b> · Recorder points: <b>${imp.dry_run ? imp.statistics_planned : imp.statistics_written}</b> ${escHtml(impYearSpan)}</span>
+                  </div>`
+               : ""
+           }
+           <div class="ot-foot">
+             <button class="ot-btn ot-btn-secondary" data-action="wiz-import-preview" ${this._importBusy ? "disabled" : ""}>Preview</button>
+             <button class="ot-btn ot-btn-primary" data-action="wiz-import-run" ${this._importBusy ? "disabled" : ""}>${this._importBusy ? "Importing..." : "Import History"}</button>
+           </div>
+           ${
+             selEntry
+               ? `<div class="ot-danger-box">
+                    <div class="ot-row-main">
+                      <strong>Remove Native Withings Integration</strong>
+                      <p class="ot-muted-text">${escHtml(selEntry.title)} owns ${selEntry.total_entities} entities (${selEntry.sleep_entities} sleep).</p>
+                      ${nonSleepCount > 0 ? `<p class="ot-warn-txt">Warning: This account also provides ${nonSleepCount} non-sleep entities (such as a scale or BPM).</p>` : ""}
+                    </div>
+                    <label class="ot-toggle-line">
+                      <input id="ot-wiz-clear-orphans" type="checkbox" ${this._clearOrphanStats ? "checked" : ""} />
+                      <span>Also clear old Withings recorder statistics (prevents orphaned stats)</span>
+                    </label>
+                    <div class="ot-foot-left">
+                      ${
+                        this._removeConfirm
+                          ? `<button class="ot-btn ot-btn-danger" data-action="wiz-remove-confirm" ${this._importBusy ? "disabled" : ""}>Confirm Removal</button>
+                             <button class="ot-btn ot-btn-ghost" data-action="wiz-remove-cancel" ${this._importBusy ? "disabled" : ""}>Cancel</button>`
+                          : `<button class="ot-btn ot-btn-secondary" data-action="wiz-remove-ask" ${this._importBusy ? "disabled" : ""}>Remove Withings Integration</button>`
+                      }
+                    </div>
+                  </div>`
+               : ""
+           }
+         </div>`
+      : "";
+
     return `
       <div class="ot-complete-box">
         <div class="ot-complete-ico">${svgIcon("check", 34)}</div>
@@ -1058,8 +1258,10 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
           ${job.bed_mode === "shared" ? `Paired as the <strong>${escHtml(job.bed_side)}</strong> side of <strong>${escHtml(job.bed_name)}</strong>.` : ""}
         </p>
         ${(job.warnings || []).map((w) => `<div class="ot-alert ot-alert-warn">${escHtml(w)}</div>`).join("")}
+        ${this._removeResult ? `<div class="ot-alert ot-alert-info"><p>${escHtml(this._removeResult)}</p></div>` : ""}
+        ${migratePanel}
         <div class="ot-complete-actions">
-          <button class="ot-btn ot-btn-secondary" data-action="open-importer">Import Past Withings Sleep History</button>
+          <button class="ot-btn ot-btn-secondary" data-action="open-importer">Upload Withings .zip / .csv Export</button>
           <button class="ot-btn ot-btn-primary" data-action="done">View Sleep Card</button>
         </div>
       </div>
@@ -1292,6 +1494,11 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
           display: inline-flex; align-items: center; justify-content: center;
         }
         .ot-complete-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: 6px; }
+        .ot-wizard-migrate { width: 100%; text-align: left; }
+        .ot-wiz-preview { padding: 9px 11px; border-radius: 9px; background: var(--ot-bg); border: 1px solid var(--ot-accent); display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+        .ot-danger-box { margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--ot-border); display: flex; flex-direction: column; gap: 8px; }
+        .ot-warn-txt { color: var(--ot-warn); font-size: 12px; font-weight: 600; margin-top: 3px; }
+        .ot-btn-danger { background: var(--ot-err); color: #fff; }
         .ot-spin { animation: ot-rot 0.9s linear infinite; }
         @keyframes ot-rot { to { transform: rotate(360deg); } }
         @media (max-width: 560px) {

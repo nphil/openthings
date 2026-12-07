@@ -1112,6 +1112,14 @@ class SleepEngine:
                 "sleep_score": None,
                 "recovery_score": None,
                 "bladder_pressure": self.last_idle_press,
+                "bladder_pressure_mmhg": (
+                    round(self.last_idle_press / 100.0, 1)
+                    if self.last_idle_press is not None
+                    else None
+                ),
+                "idle_baseline_pressure": self.last_idle_press,
+                "hrrr_gain": None,
+                "hrv_quality_score": None,
                 "mat_temperature": self.last_idle_temp,
                 "mic_sound_level": self.last_idle_mic,
                 "movement_score": self.last_idle_mvt,
@@ -1267,6 +1275,12 @@ class SleepEngine:
             "apnea_hypopnea_index": m["ahi"],
             "movement_score": mvt_level,
             "bladder_pressure": press_level,
+            "bladder_pressure_mmhg": (
+                round(press_level / 100.0, 1) if press_level is not None else None
+            ),
+            "idle_baseline_pressure": self.last_idle_press,
+            "hrrr_gain": _latest_attr("hrrr_gain"),
+            "hrv_quality_score": _latest_attr("hrv_quality"),
             "mat_temperature": temp_level,
             "hr_dip_pct": m["hr_dip_pct"],
             "sample_count": len(night.samples),
