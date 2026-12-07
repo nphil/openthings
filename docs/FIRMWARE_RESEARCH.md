@@ -1,0 +1,109 @@
+# WSM02 Firmware & Protocol Research Findings
+
+This document captures the static analysis, dynamic BLE probing, ARM Cortex-M4 emulation, and live hardware telemetry studies behind OpenThings and the open-source **YOW v103** firmware patch set ([firmware/wsm02_v103/](../firmware/wsm02_v103/) and [wsm02_6201_map.json](../firmware/wsm02_v103/wsm02_6201_map.json)).
+
+> **Hardware notice:** This research applies to standalone Withings Sleep / Sleep Analyzer (`WSM02`) units on baseline firmware `v6201` (Bootloader 6) and shares architectural heritage with `WBS05` (`v1651`, BL6) and `SCT01` (`v1551`). Newer revisions that use Bootloader 8 (such as the 2022 `WBS05S`) are not compatible with BL6 patch recipes.
+
+---
+
+## 1. Hardware & Device Family Architecture
+
+Static inspection and cross-referencing against [TomAnthony/YourOwnWeigh](https://github.com/TomAnthony/YourOwnWeigh) confirmed that Withings Sleep (`WSM02`, FCC ID `XNAWSM02`, model `63`) is a close hardware, radio, and bootloader twin of the `WBS05` (`Body+`, `v1651`) scale:
+
+| Component | `WSM02` (`v6201`) | `WBS05` (`v1651`) Notes |
+| :--- | :--- | :--- |
+| **Bootloader (Section 4)** | `16,384` bytes, **Bootloader v6**, CRC `0x9F1656E3`, SP `0x20010000`, base `0x00000000` | Identical BL6 CRC-32 validation model (no asymmetric signature verification) |
+| **Wi-Fi Radio (Section 2)** | `363,805` bytes (`BCM43430A1` v7.45.45.17), CRC `0x8DC2465E` | Byte-identical Wi-Fi firmware blob to `WBS05` `v1651` |
+| **Bluetooth Radio (Section 3)** | `35,769` bytes (`BCM4343A1` BT 4.2), CRC `0x37E5FFFE` | Byte-identical BT firmware blob to `WBS05` `v1651` |
+| **Main MCU Application (Section 1)** | ARM Cortex-M4 Thumb at `0x00004000`, `0x79A54` bytes (runtime ends `0x7DA54`) | Leaves **9,636 bytes** spare internal flash before `0x7FFF8` |
+| **Wi-Fi / BLE MAC Mapping** | Deterministic LSB offset between Wi-Fi and BLE MAC | Normalized in `ble_ota.derive_wifi_mac_from_ble()` |
+
+Because `WSM02` embeds Withings' Ed25519 TLS 1.3 stack (`CN=WSM02` Origin CA at `0x078EF5`/`0x0007CE71`, alternate `CN=WUP01` CA at `0x06A9C0`), DNS interception alone fails TLS verification. Patching the application slot redirects Wi-Fi traffic cleanly while keeping dual-slot external recovery intact.
+
+---
+
+## 2. Container Layout, Bootloader 6 Emulation & Static Hook Map
+
+The full verified address map for `WSM02` `v6201` lives in [wsm02_6201_map.json](../firmware/wsm02_v103/wsm02_6201_map.json) and [constants.py](../firmware/wsm02_v103/constants.py).
+
+- **Container Framing (`0x00..0x83`)**: Total length (`0xDF3B8` stock -> expanded cleanly for `v103`), 4-entry 20-byte section descriptor table at `0x30`, three outer/header/trailer CRC-32 checksums (`0x28`, `0x80`, EOF-4), and little-endian version at offset `0x08` (`6201` -> `103`).
+- **Unicorn 2.1.4 BL6 Verification**: Emulating Bootloader 6 validator (`0x153C`) and copier (`0x0458`) across both external SPI flash slots (`0x18000`, `0x1A8000`) verified:
+  - `stock`: `validator_rc=0`, `copy_rc=0` (`974` writes)
+  - `stale_crc`: `validator_rc=2` (correctly rejects bad CRCs)
+  - `recomputed_crcs`: `validator_rc=0`, `copy_rc=0` (`974` writes)
+  - `expanded_4k`: `validator_rc=0`, `copy_rc=0` (`982` writes, reserved word `0x7FFF8` preserved)
+- **Key Patch & Hook Sites**:
+  - **NVRAM / DBLIB**: `db_get` `0x5308F`, `db_set` `0x1E501`, `db_del` `0x1E59D`.
+  - **WPP Dispatcher & Command Table**: Dispatch at `0x2F5F8`, expanded 9-entry command table copied from `0x43A0..0x4400` (`96 -> 108` bytes), reply init `0x56261` / context `0x56255` / reply `0x2D52D`.
+  - **Owner Redirect (`WPP 0x0170`)**: Implemented in [owner_target.c](../firmware/wsm02_v103/owner_target.c), persisting NVRAM item `0x1F0` (`YOW1` magic, transport `0=http`/`1=https`, lowercase ASCII `host[:port]` up to 48 bytes). Writes are gated on `SETUP_ACTIVE()` (`0x0E4D5`) or authenticated `WPP` state `2` (`0x1FFF47B0`), and `*.withings.net` hostnames are rejected by design.
+  - **URL Resolver & TLS/HTTP Staging**: `url_target_resolver` `0x23278` hooked at `0x313A8`; HTTP staging hook at `0x210E2`; TLS read hook at `0x34A16`; TLS verification bypasses at `0x3630E`, `0x3648C`, `0x364A8`, `0x364D2`, and `0x3608E`; TLS read/staging limit raised from `800` to `4096` bytes (`0x366A8`, `0x3674A`, `0x46D88`).
+  - **64-Byte Reserved RAM State Slot**: Carved cleanly between `_ebss` and `xHeapRegions[0]` at `0x1FFF5C68..0x1FFF5CA7` (updating pointers at `0x0E2BC`, `0x5DBB4`, `0x28130`, `0x28278`).
+
+---
+
+## 3. BLE GATT, WPP Protocol, SMP Pairing & Provisioning Study
+
+Live hardware captures verified the complete Withings Unified WPP GATT profile and provisioning state machine:
+
+- **BLE Discovery**: Standard service data UUID `0xFD77` encodes hardware family bytes (byte 1 = `0x3F` / `63` for `WSM02`). Paired mats advertise only during boot/setup windows unless awakened; factory-reset mats (5-second pinhole hold) advertise in `NOAUTH` mode.
+- **Unified WPP GATT Service (`00000000-0000-5749-5448-494e47530000`)**:
+  - `00000004-...`: Plaintext WPP (CCCD requires standard BLE SMP `client.pair()`, patch `0x167E0` `00 20 70 47` enables SMP pairing cleanly during remote `cmd=ble` windows too).
+  - `00000005-...`: TLS 1.3 WPP channel (`wsm02-wpp.withings.net`, Ed25519 + X25519 + ChaCha20-Poly1305).
+  - `00000006` / `00000007` / `00000008`: Device info / lock / rotating presence characteristics.
+- **WPP `0x0101` Probe & Auth Regimes**:
+  1. **Factory / 5-Second Reset (`NVRAM 0xA2 == 1`)**: Opens directly in `NOAUTH`. `WPP 0x0101` (`01 01 01 00 0a 01 2a 00 06 01 01 00 00 00 01`) returns the Wi-Fi MAC, bootloader/firmware versions, and NVRAM hardware key `#3` (`secret`). Crucially, `WPP 0x0151` reboot after `0x0403` OTA stays in `NOAUTH` (`0xA2 == 1`), enabling **zero-replug** end-to-end onboarding.
+  2. **Paired State (`NVRAM 0xA2 == 0`)**: Mat replies with `0x0128` (challenge nonce), requiring `SHA1(nonce + mac_ascii + kl_secret_ascii)`.
+  3. **Transitioning `NOAUTH -> Paired` Safely**: Must occur **only after** Wi-Fi credentials succeed:
+     - `WPP 0x0134` (`0x10944`): Sends TLV `0x0135` (`user_id: uint32_be`, `len: uint8`, `kl_secret`) + TLV `0x0136` (`len: uint8`, `kl_secret`), writing key `0x79` and account table (`0x4E96E`).
+     - `WPP 0x0113` (`0x2DDD8`): Clears `NVRAM 0xA2 = 0` so future boots connect automatically over Wi-Fi.
+- **OTA Flash Reliability Rules**:
+  - **BLE Advertising Window**: Extended from `45s` (`0xAFC8`) to `65.5s` (`0xFFFF`) at `0x1A5F4`.
+  - **Post-`0x0403` Self-Disconnect**: Stock firmware sleeps `501 ms` (`0x16CBC`) after `0x0403` before posting reboot event `0x18`; disconnecting early triggers `event 4` (`0x1F826`) and clears `UPDATE_BOOT_2` back to `NORMAL_BOOT`. Always keep the BLE link open until the mat disconnects itself.
+
+---
+
+## 4. Live Hardware HTTP/1.1 & TLS 1.3 Sync Protocol
+
+Hardware packet and runtime testing uncovered three strict firmware expectations:
+
+1. **TLS 1.3 Cipher & Curve Profile**: `WSM02` negotiates `TLS_CHACHA20_POLY1305_SHA256` with `X25519` key shares and ECDSA/Ed25519 signatures cleanly against self-signed P-256 certs once TLS verification hooks are active.
+2. **HTTP/1.1 Keep-Alive Constraint (`0x2146C..0x21470`)**: Stock parser checks `(http_parser.flags << 2) == 0x10`, which fails if both `Content-Length` and `Connection: close` appear together (`0x110 != 0x10`), and immediately reuses the TCP socket from `/once` into `/session`. Servers **must** answer with `Connection: keep-alive` and explicit `Content-Length`.
+3. **Session ID Cap (`char[32]`)**: `WSM02` truncates `sessionid` at 31 bytes; servers must issue `<= 30`-character session IDs.
+4. **Remote Commands & Wi-Fi Chunked OTA**: [v101_features.c](../firmware/wsm02_v103/v101_features.c) and [tls_http_read.c](../firmware/wsm02_v103/tls_http_read.c) inspect `X-Yow-Cmd` HTTP headers (`reboot`, `ble`) cleanly on `/session` and `/maint` responses, and `0x3218C`/`0x1A976` enable native `/session` `syp` `blc` + SHA-1 Wi-Fi chunked OTA downloads from `/fw/<token>`.
+
+---
+
+## 5. v101-v103 Firmware Enhancements ([v101_features.c](../firmware/wsm02_v103/v101_features.c))
+
+1. **Low-Latency Bed Entry (`yow_presence_hook` at `0x44E02`)**: Avoids the slow ~2-minute stock entry delay using calibrated pressure thresholds (`delta_p`), forest score counters, warmup guard (`sample_count >= 11250`), and BCG free-decay mattress-bounce rejection (`prev_bcg` decay check) so sitting/leaving quickly or rolling does not false-trigger.
+2. **Conservative Anti-Roll Exit & Standing Guard**: Multi-stage exit EMA + pressure confirmation prevents accidental `out_of_bed` triggers while turning over.
+3. **Wi-Fi Standby Fast-Reconnect (`yow_wifim_request` / `yow_wifim_cleanup`)**: Preserves `saved_sync_flags`, skips full re-association when `WIFIM_STATE == 4`, and automatically falls back to cold retry if standby send fails.
+4. **Acoustic Microphone Blanking (`yow_mic_block` at `0x080AE`)**: Substitutes `last_quiet_amp` during active Wi-Fi TX bursts (`WIFIM_STATE >= 2`) plus a `20`-block cooldown tail (`mic_tail_blocks`) so Wi-Fi RF noise does not pollute snoring/ambient decibel readings.
+5. **Tightened Sync Cadence**: High-frequency telemetry period tightened from `540s` (`0x21C`) to `120s` (`0x78`) at `0x4D2E0`.
+
+---
+
+## 6. On-Device Telemetry, `storewamhf`, Idle `stage=15` Handling & Scoring
+
+- **On-Device Classifiers**: Almost all sleep classification runs on the Cortex-M4 MCU itself (`v2/event` for `in_bed`/`out_of_bed`, 19-column CSV on `/maint?action=store&type=4`, `storewamhf` binary vasistas arrays on `/v2/measure`, and night summaries on `/v2/activity`).
+- **`storewamhf` Type IDs**: Cross-checking live `/maint` CSV against `/v2/measure?action=storewamhf` verified `44=stage`, `11=hr`, `57=rr`, `66=press_mean`, `121=breathing_prob`, `129=hrv_sdnn`, `132=hrv_rmssd`, `153=still_awake`, `154=mvt_score`, `206=ahi`, and `233=afib_proba`.
+- **Empty-Bed Idle Telemetry (`stage=15`)**: When unoccupied, periodic daytime maintenance syncs send `stage=15` rows containing bladder pressure, mat temperature, mic RMS, and movement score without heart/respiratory rate. `SleepEngine` updates live sensor values from these check-ins without creating a `0`-minute phantom sleep session over the previous night's real sleep history.
+- **Filtering & Scoring**: [sleep_engine.py](../custom_components/openthings/sleep_engine.py) applies `hrrr_gain` / `hrv_quality` gating, 3-point median spike filtering on HR/RR, and calculates both a Withings-style 6-pillar Sleep Score (`duration`, `depth`, `regularity`, `interruptions`, `time_to_sleep`, `time_to_wakeup`) and a 5-pillar physiological Recovery Score (`architecture`, `hrv_recovery`, `cardiac_dip`, `breathing_acoustics`, `restfulness`).
+
+---
+
+## 7. Reproducing & Verifying the Firmware Locally
+
+No proprietary Withings firmware binary is distributed in this repository. To build and emulate `wsm02_yow_103.bin` from your own stock `WSM02` `v6201` image (`914,360` bytes, SHA-1 `53c555358613b96a4461553b0154dd678d660055`, SHA-256 `d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3`):
+
+```bash
+# Requires Python 3.12+, zig, capstone, pyelftools, and unicorn
+export WSM02_STOCK_PATH=/path/to/wsm02_6201_stock.bin
+python3 firmware/wsm02_v103/build.py --stock "$WSM02_STOCK_PATH" --out wsm02_yow_103.bin
+# Expected output SHA-256: 0f44f2d89b77b9e94de4a402f324d81461382091d5367965ec907beb83fbc5a1
+
+# Run full ARM Unicorn Bootloader/ABI emulation + host simulation suite
+python3 firmware/wsm02_v103/test_v101.py
+```
+
+Upload the resulting `wsm02_yow_103.bin` directly inside Step 1 of the OpenThings Sleep Card Setup Wizard (or place it in `<ha_config>/openthings_firmware/wsm02_yow_103.bin`).

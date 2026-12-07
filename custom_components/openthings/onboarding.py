@@ -1,0 +1,1009 @@
+"""Guided Sleep Mat onboarding workflow manager for OpenThings."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import hashlib
+import logging
+import os
+from pathlib import Path
+import secrets
+import time
+from typing import Any
+
+from aiohttp import web
+
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+
+from .ble_ota import (
+    BleAuthRequiredError,
+    async_flash_firmware,
+    async_probe_for_onboarding,
+    async_provision_v103_on_ble,
+    derive_wifi_mac_from_ble,
+    discover_ble_mats,
+)
+from .const import (
+    BED_SIDE_LEFT,
+    BED_SIDE_RIGHT,
+    BED_SIDE_SINGLE,
+    CONF_BED_ID,
+    CONF_BED_NAME,
+    CONF_BED_SIDE,
+    CONF_BLE_MAC,
+    CONF_DEVICES,
+    CONF_KL_SECRET,
+    CONF_MAC,
+    CONF_MODEL,
+    CONF_NAME,
+    CONF_SECRET,
+    CONF_USER_ID,
+    CONF_USER_NAME,
+    DOMAIN,
+    EVENT_ONBOARDING_UPDATE,
+    FIRMWARE_DIR_NAME,
+    MODEL_WSM02,
+    TARGET_YOW_FIRMWARE_VERSION,
+    normalize_mac,
+    slugify_bed_id,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+FIRMWARE_CANDIDATE_FILENAMES = (
+    "wsm02_yow_103.bin",
+    "wsm02_yow_latest.bin",
+)
+
+
+@dataclass(frozen=True)
+class FirmwareArtifact:
+    """Validated local firmware binary ready for BLE OTA."""
+
+    path: str
+    filename: str
+    size: int
+    version: int
+    sha256: str
+
+
+def _scan_firmware_sync(search_dirs: list[Path]) -> tuple[FirmwareArtifact | None, bytes | None]:
+    """Synchronously locate and validate a local WSM02 YOW firmware image."""
+    for folder in search_dirs:
+        if not folder.is_dir():
+            continue
+        for fname in FIRMWARE_CANDIDATE_FILENAMES:
+            fpath = folder / fname
+            if not fpath.is_file():
+                continue
+            try:
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            if len(raw) < 0x100 or (raw[:4] != b"WSM2" and len(raw) <= 0x1000):
+                continue
+            ver = int.from_bytes(raw[8:12], "little") if len(raw) >= 12 else 0
+            sha = hashlib.sha256(raw).hexdigest()
+            return (
+                FirmwareArtifact(
+                    path=str(fpath),
+                    filename=fpath.name,
+                    size=len(raw),
+                    version=ver,
+                    sha256=sha,
+                ),
+                raw,
+            )
+    return None, None
+
+
+async def async_find_local_firmware(
+    hass: HomeAssistant,
+    *,
+    load_bytes: bool = False,
+) -> tuple[FirmwareArtifact | None, bytes | None]:
+    """Find local YOW firmware off the event loop."""
+    dirs = [
+        Path(hass.config.path(FIRMWARE_DIR_NAME)),
+        Path(__file__).resolve().parent / "firmware",
+        Path(hass.config.path("openwithings_firmware")),
+    ]
+    art, data = await hass.async_add_executor_job(_scan_firmware_sync, dirs)
+    return art, (data if load_bytes else None)
+
+
+def _get_current_hub(hass: HomeAssistant):
+    entries = list(hass.config_entries.async_entries(DOMAIN))
+    for entry in entries:
+        hub = getattr(entry, "runtime_data", None)
+        if hub is not None:
+            return hub, entry
+    domain_data = hass.data.get(DOMAIN)
+    if isinstance(domain_data, dict):
+        for entry in entries:
+            hub = domain_data.get(entry.entry_id)
+            if hub is not None:
+                return hub, entry
+        for item in domain_data.values():
+            if hasattr(item, "devices"):
+                return item, entries[0] if entries else None
+    return None, None
+
+
+def _format_owner_host(hub: Any, transport: str) -> str:
+    host = str(getattr(hub, "lan_host", "") or "").strip().lower()
+    if not host:
+        raise RuntimeError("Hub LAN host is not configured")
+    if ":" in host:
+        return host
+    if transport == "http":
+        port = int(hub.bound_http_port)
+        return host if port == 80 else f"{host}:{port}"
+    port = int(hub.bound_tls_port)
+    return host if port == 443 else f"{host}:{port}"
+
+
+def classify_onboarding_error(exc: Exception, stage: str = "") -> tuple[str, str, str]:
+    """Classify an onboarding failure into (code, message, actionable_hint)."""
+    if isinstance(exc, asyncio.CancelledError):
+        return (
+            "cancelled",
+            "Onboarding was cancelled.",
+            "Click Start Setup whenever you are ready to try again.",
+        )
+    if isinstance(exc, BleAuthRequiredError):
+        return (
+            "auth_required",
+            "This mat is already paired with an account key.",
+            "Either hold the side reset pinhole for 5 seconds until it blinks (recommended for instant factory setup), or paste its existing kl_secret.",
+        )
+
+    msg = str(exc)
+    low = msg.lower()
+    if "noauth" in low or "auth" in low or "unauthorized" in low or "challenge" in low:
+        return (
+            "auth_rejected",
+            f"BLE authentication failed: {msg}",
+            "Verify the kl_secret matches this mat, or hold the reset pinhole for 5 seconds for factory setup.",
+        )
+    if "password" in low or "auth_err" in low or "assoc_fail" in low or "wifi" in low:
+        return (
+            "wifi_failed",
+            f"Wi-Fi connection failed: {msg}",
+            "Confirm your 2.4 GHz SSID and password. Note: your custom firmware flash checkpoint is preserved, so just fix Wi-Fi and click Retry.",
+        )
+    if "not found" in low or "ssid" in low or "no_ap" in low:
+        return (
+            "ap_not_found",
+            f"2.4 GHz Wi-Fi network not found: {msg}",
+            "Sleep mats only support 2.4 GHz Wi-Fi (not 5 GHz-only SSIDs). Pick a scanned 2.4 GHz network or move the mat closer to an AP.",
+        )
+    if "firmware" in low or "wsm02_yow" in low or "sha-256" in low:
+        return (
+            "firmware_missing",
+            msg,
+            "Build wsm02_yow_103.bin from your WSM02 image (see docs/ONBOARDING.md) and place it in <config>/openthings_firmware/.",
+        )
+    if "bootloader" in low:
+        return (
+            "bootloader_unsupported",
+            msg,
+            "Only WSM02 BL6 mats support automated BLE OTA flashing here.",
+        )
+    if "timeout" in low or "disconnect" in low or "not seen" in low or "ble" in low:
+        return (
+            "ble_timeout",
+            f"BLE connection stalled during {stage or 'setup'}: {msg}",
+            "Make sure the mat is powered on within range of a Home Assistant Bluetooth adapter or proxy, then click Retry.",
+        )
+    return (
+        "unexpected_error",
+        msg or "Unexpected error during onboarding.",
+        "Check Home Assistant logs for details and click Retry.",
+    )
+
+
+def _initial_checks() -> dict[str, dict[str, str]]:
+    return {
+        "firmware_file": {"status": "pending", "detail": "Waiting for check"},
+        "ble_reachable": {"status": "pending", "detail": "Waiting for check"},
+        "auth_ready": {"status": "pending", "detail": "Waiting for check"},
+        "firmware_ready": {"status": "pending", "detail": "Waiting for check"},
+        "wifi_provisioned": {"status": "pending", "detail": "Waiting for check"},
+        "hub_registered": {"status": "pending", "detail": "Waiting for check"},
+        "first_sync": {"status": "pending", "detail": "Waiting for check"},
+    }
+
+
+@dataclass
+class OnboardingSession:
+    """Mutable per-mat onboarding workflow state (secrets excluded from UI serialization)."""
+
+    ble_address: str
+    wifi_mac: str = ""
+    name: str = ""
+    secret: str = ""
+    kl_secret: str = ""
+    user_id: int = 1
+    user_name: str = "User"
+    bed_mode: str = "separate"  # "shared" | "separate"
+    bed_id: str = ""
+    bed_name: str = ""
+    bed_side: str = BED_SIDE_SINGLE
+    partner_mac: str = ""
+    area_id: str = ""
+    ssid: str = ""
+    password: str = ""
+    preferred_source: str = ""
+    owner_transport: str = "https"
+
+    auth_mode: str = ""
+    current_fw: int | None = None
+    target_fw: int = TARGET_YOW_FIRMWARE_VERSION
+    bootloader_version: int | None = None
+    needs_flash: bool = True
+    flash_completed: bool = False
+
+    stage: str = "idle"
+    status_label: str = "Ready"
+    overall_pct: int = 0
+    flash_pct: float = 0.0
+    bytes_sent: int = 0
+    bytes_total: int = 0
+    packets: int = 0
+    total_packets: int = 0
+
+    checks: dict[str, dict[str, str]] = field(default_factory=_initial_checks)
+    action_needed: dict[str, str] | None = None
+    error_code: str = ""
+    error: str = ""
+    action_hint: str = ""
+    warnings: list[str] = field(default_factory=list)
+    updated_at: float = field(default_factory=time.time)
+
+    # Runtime coordination primitives
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    resume_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+    def set_check(self, key: str, status: str, detail: str) -> None:
+        self.checks[key] = {"status": status, "detail": detail}
+        self.updated_at = time.time()
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize UI-safe progress and checks (strictly omitting all secrets/passwords)."""
+        return {
+            "ble_address": self.ble_address,
+            "wifi_mac": self.wifi_mac,
+            "name": self.name,
+            "user_id": self.user_id,
+            "user_name": self.user_name,
+            "bed_mode": self.bed_mode,
+            "bed_id": self.bed_id,
+            "bed_name": self.bed_name,
+            "bed_side": self.bed_side,
+            "partner_mac": self.partner_mac,
+            "area_id": self.area_id,
+            "ssid": self.ssid,
+            "preferred_source": self.preferred_source,
+            "owner_transport": self.owner_transport,
+            "auth_mode": self.auth_mode,
+            "current_fw": self.current_fw,
+            "target_fw": self.target_fw,
+            "bootloader_version": self.bootloader_version,
+            "needs_flash": self.needs_flash,
+            "flash_completed": self.flash_completed,
+            "stage": self.stage,
+            "status_label": self.status_label,
+            "overall_pct": self.overall_pct,
+            "flash_pct": self.flash_pct,
+            "bytes_sent": self.bytes_sent,
+            "bytes_total": self.bytes_total,
+            "packets": self.packets,
+            "total_packets": self.total_packets,
+            "checks": {k: dict(v) for k, v in self.checks.items()},
+            "action_needed": dict(self.action_needed) if self.action_needed else None,
+            "error_code": self.error_code,
+            "error": self.error,
+            "action_hint": self.action_hint,
+            "warnings": list(self.warnings),
+            "running": bool(self.task is not None and not self.task.done()),
+            "updated_at": round(self.updated_at, 2),
+        }
+
+
+class OpenThingsOnboardingManager:
+    """Coordinates BLE discovery, preflight probes, OTA flashing, and HA registration."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self.sessions: dict[str, OnboardingSession] = {}
+
+    def _emit_update(self, session: OnboardingSession) -> None:
+        session.updated_at = time.time()
+        self.hass.bus.async_fire(EVENT_ONBOARDING_UPDATE, session.to_public_dict())
+
+    def get_session(self, ble_address: str) -> OnboardingSession | None:
+        return self.sessions.get(ble_address.strip().upper())
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        return [s.to_public_dict() for s in self.sessions.values()]
+
+    async def async_discover_candidates(
+        self,
+        *,
+        include_all: bool = False,
+    ) -> dict[str, Any]:
+        """Discover nearby BLE sleep mats, firmware readiness, and existing beds."""
+        hub, _entry = _get_current_hub(self.hass)
+        scan = discover_ble_mats(
+            self.hass,
+            hub.devices if hub is not None else None,
+            include_all=include_all,
+        )
+        discovered = scan.get("devices") or []
+        firmware, _ = await async_find_local_firmware(self.hass, load_bytes=False)
+
+        configured_by_mac: dict[str, Any] = {}
+        configured_by_ble: dict[str, Any] = {}
+        beds: list[dict[str, Any]] = []
+        if hub is not None:
+            for dev in hub.devices.values():
+                configured_by_mac[normalize_mac(dev.mac)] = dev
+                if dev.ble_mac:
+                    configured_by_ble[normalize_mac(dev.ble_mac)] = dev
+            beds = hub.list_beds()
+
+        candidates: list[dict[str, Any]] = []
+        for item in discovered:
+            ble_addr = str(item.get("address") or "").upper()
+            derived_wifi = derive_wifi_mac_from_ble(ble_addr)
+            existing = configured_by_ble.get(normalize_mac(ble_addr)) or configured_by_mac.get(
+                normalize_mac(derived_wifi)
+            )
+            row = dict(item)
+            row["ble_address"] = ble_addr
+            row["derived_wifi_mac"] = derived_wifi
+            row["already_configured"] = existing is not None
+            if existing is not None:
+                row["configured_name"] = existing.name
+                row["configured_mac"] = existing.mac
+                row["configured_fw"] = existing.firmware_version
+                row["configured_bed_id"] = existing.bed_id
+                row["configured_bed_name"] = existing.bed_name
+                row["configured_bed_side"] = existing.bed_side
+            active = self.sessions.get(ble_addr)
+            if active is not None:
+                row["onboarding_stage"] = active.stage
+            candidates.append(row)
+
+        return {
+            "candidates": candidates,
+            "scanners": scan.get("proxies", []),
+            "recommended_source": scan.get("recommended_source", ""),
+            "beds": beds,
+            "firmware_ready": firmware is not None,
+            "firmware": (
+                {
+                    "filename": firmware.filename,
+                    "version": firmware.version,
+                    "size": firmware.size,
+                    "sha256": firmware.sha256,
+                }
+                if firmware is not None
+                else None
+            ),
+            "hub_ready": hub is not None,
+            "lan_host": hub.lan_host if hub is not None else "",
+            "tls_port": hub.bound_tls_port if hub is not None else 8445,
+            "http_port": hub.bound_http_port if hub is not None else 8085,
+            "enable_http": hub.enable_http if hub is not None else True,
+        }
+
+    async def async_probe_candidate(
+        self,
+        ble_address: str,
+        *,
+        kl_secret: str = "",
+        preferred_source: str = "",
+        scan_wifi: bool = True,
+    ) -> dict[str, Any]:
+        """Connect over BLE for pre-flight verification (supports NOAUTH & kl_secret)."""
+        addr = ble_address.strip().upper()
+        hub, _entry = _get_current_hub(self.hass)
+        firmware, _ = await async_find_local_firmware(self.hass, load_bytes=False)
+
+        try:
+            probe = await async_probe_for_onboarding(
+                self.hass,
+                addr,
+                kl_secret=kl_secret.strip(),
+                allow_noauth=True,
+                preferred_source=preferred_source.strip(),
+                wait_seconds=35,
+                scan_wifi=scan_wifi,
+            )
+        except BleAuthRequiredError as exc:
+            return {
+                "ok": False,
+                "needs_auth": True,
+                "ble_address": addr,
+                "error_code": "auth_required",
+                "error": str(exc),
+                "action_hint": (
+                    "Hold the side reset pinhole for 5 seconds until it blinks for instant automatic onboarding, "
+                    "or paste this mat's kl_secret to keep its existing Withings pairing."
+                ),
+                "firmware_ready": firmware is not None,
+            }
+        except Exception as exc:  # noqa: BLE001
+            code, msg, hint = classify_onboarding_error(exc, "preflight")
+            return {
+                "ok": False,
+                "needs_auth": code in {"auth_required", "auth_rejected"},
+                "ble_address": addr,
+                "error_code": code,
+                "error": msg,
+                "action_hint": hint,
+                "firmware_ready": firmware is not None,
+            }
+
+        fw_ver = probe.get("firmware_version")
+        target_ver = firmware.version if firmware else TARGET_YOW_FIRMWARE_VERSION
+        needs_flash = fw_ver is None or int(fw_ver) < target_ver
+
+        wifi_mac = normalize_mac(probe.get("mac") or derive_wifi_mac_from_ble(addr))
+        return {
+            "ok": True,
+            "needs_auth": False,
+            "ble_address": addr,
+            "wifi_mac": wifi_mac,
+            "source": probe.get("source"),
+            "rssi": probe.get("rssi"),
+            "auth_mode": probe.get("auth_mode"),
+            "has_factory_secret": bool(probe.get("secret")),
+            "firmware_version": fw_ver,
+            "bootloader_version": probe.get("bootloader_version"),
+            "needs_flash": needs_flash,
+            "firmware_ready": firmware is not None,
+            "target_firmware_version": target_ver,
+            "saved_ssid": probe.get("saved_ssid") or "",
+            "aps": probe.get("aps") or [],
+            "beds": hub.list_beds() if hub is not None else [],
+            "lan_host": hub.lan_host if hub is not None else "",
+        }
+
+    async def async_start_job(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Start or restart the multi-stage sleep mat onboarding background task."""
+        addr = str(params["ble_address"]).strip().upper()
+        existing = self.sessions.get(addr)
+        if existing is not None and existing.task is not None and not existing.task.done():
+            raise RuntimeError(f"Onboarding is already running for {addr}")
+
+        name = str(params.get("name") or "").strip() or f"Sleep Mat {addr[-5:]}"
+        user_id = int(params.get("user_id") or (existing.user_id if existing else 1))
+        user_name = str(params.get("user_name") or name).strip() or "User"
+        bed_mode = str(params.get("bed_mode") or "separate").strip().lower()
+        if bed_mode not in {"shared", "separate"}:
+            bed_mode = "separate"
+        bed_name = str(params.get("bed_name") or ("Shared Bed" if bed_mode == "shared" else name)).strip()
+        bed_id = slugify_bed_id(str(params.get("bed_id") or bed_name))
+        bed_side = str(
+            params.get("bed_side")
+            or (BED_SIDE_RIGHT if bed_mode == "shared" else BED_SIDE_SINGLE)
+        ).strip().lower()
+        if bed_side not in {BED_SIDE_SINGLE, BED_SIDE_LEFT, BED_SIDE_RIGHT}:
+            bed_side = BED_SIDE_SINGLE
+
+        # Preserve flash_completed checkpoint if same mat session is retried after a Wi-Fi error.
+        preserve_flash_ckpt = bool(existing and existing.flash_completed and not params.get("force_reflash"))
+
+        session = OnboardingSession(
+            ble_address=addr,
+            wifi_mac=normalize_mac(params.get("wifi_mac") or derive_wifi_mac_from_ble(addr)),
+            name=name,
+            secret=str(params.get("secret") or (existing.secret if existing else "")).strip(),
+            kl_secret=str(params.get("kl_secret") or (existing.kl_secret if existing else "")).strip(),
+            user_id=user_id,
+            user_name=user_name,
+            bed_mode=bed_mode,
+            bed_id=bed_id,
+            bed_name=bed_name,
+            bed_side=bed_side,
+            partner_mac=normalize_mac(params.get("partner_mac") or "") if params.get("partner_mac") else "",
+            area_id=str(params.get("area_id") or "").strip(),
+            ssid=str(params.get("ssid") or "").strip(),
+            password=str(params.get("password") or ""),
+            preferred_source=str(params.get("preferred_source") or "").strip(),
+            owner_transport=str(params.get("owner_transport") or "https").strip().lower() or "https",
+            flash_completed=preserve_flash_ckpt,
+        )
+        self.sessions[addr] = session
+        session.task = self.hass.async_create_task(self._run_job(session))
+        self._emit_update(session)
+        return session.to_public_dict()
+
+    async def async_resume_job(self, ble_address: str, updates: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Resume a paused `action_needed` onboarding job (e.g. after USB replug)."""
+        addr = ble_address.strip().upper()
+        session = self.sessions.get(addr)
+        if session is None:
+            raise ValueError(f"No onboarding session for {addr}")
+        if updates:
+            if "ssid" in updates and updates["ssid"]:
+                session.ssid = str(updates["ssid"]).strip()
+            if "password" in updates:
+                session.password = str(updates["password"])
+        if session.stage == "action_needed" and session.task is not None and not session.task.done():
+            session.action_needed = None
+            session.resume_event.set()
+            self._emit_update(session)
+            return session.to_public_dict()
+        # If previous task exited on an error, re-launch cleanly while preserving checkpoints.
+        return await self.async_start_job(
+            {
+                "ble_address": session.ble_address,
+                "wifi_mac": session.wifi_mac,
+                "name": session.name,
+                "secret": session.secret,
+                "kl_secret": session.kl_secret,
+                "user_id": session.user_id,
+                "user_name": session.user_name,
+                "bed_mode": session.bed_mode,
+                "bed_id": session.bed_id,
+                "bed_name": session.bed_name,
+                "bed_side": session.bed_side,
+                "partner_mac": session.partner_mac,
+                "area_id": session.area_id,
+                "ssid": session.ssid,
+                "password": session.password,
+                "preferred_source": session.preferred_source,
+                "owner_transport": session.owner_transport,
+            }
+        )
+
+    async def async_cancel_job(self, ble_address: str) -> dict[str, Any]:
+        """Request clean cancellation of an active onboarding session."""
+        addr = ble_address.strip().upper()
+        session = self.sessions.get(addr)
+        if session is None:
+            raise ValueError(f"No onboarding session for {addr}")
+        session.cancel_event.set()
+        session.resume_event.set()
+        if session.task is not None and not session.task.done():
+            session.task.cancel()
+        session.stage = "cancelled"
+        session.status_label = "Cancelled"
+        self._emit_update(session)
+        return session.to_public_dict()
+
+    async def _run_job(self, session: OnboardingSession) -> None:
+        hub, config_entry = _get_current_hub(self.hass)
+        if hub is None or config_entry is None:
+            session.stage = "failed"
+            session.error_code = "hub_not_ready"
+            session.error = "OpenThings hub is not loaded yet."
+            session.action_hint = "Finish setting up the OpenThings integration first."
+            self._emit_update(session)
+            return
+
+        stage = "preflight"
+        try:
+            # ------------------------------------------------------------------
+            # Stage 1: Probe mat & firmware verification
+            # ------------------------------------------------------------------
+            session.stage = "preflight"
+            session.status_label = "Checking firmware & BLE link"
+            session.overall_pct = 8
+            session.set_check("ble_reachable", "running", "Connecting over BLE...")
+            self._emit_update(session)
+
+            probe = await async_probe_for_onboarding(
+                self.hass,
+                session.ble_address,
+                kl_secret=session.kl_secret,
+                allow_noauth=True,
+                preferred_source=session.preferred_source,
+                wait_seconds=60,
+                scan_wifi=False,
+            )
+            session.auth_mode = str(probe.get("auth_mode") or "noauth")
+            session.preferred_source = str(probe.get("source") or session.preferred_source)
+            session.wifi_mac = normalize_mac(probe.get("mac") or session.wifi_mac)
+            session.current_fw = probe.get("firmware_version")
+            session.bootloader_version = probe.get("bootloader_version")
+            if probe.get("secret"):
+                session.secret = str(probe["secret"])
+
+            session.set_check(
+                "ble_reachable",
+                "pass",
+                f"Connected via {session.preferred_source or 'BLE'} (RSSI {probe.get('rssi')})",
+            )
+            session.set_check(
+                "auth_ready",
+                "pass",
+                "Factory / reset mode (NOAUTH)" if session.auth_mode == "noauth" else "Authenticated with kl_secret",
+            )
+
+            if session.cancel_event.is_set():
+                raise asyncio.CancelledError
+
+            fw_art, fw_bytes = await async_find_local_firmware(self.hass, load_bytes=True)
+            if fw_art is not None:
+                session.target_fw = fw_art.version
+                session.set_check("firmware_file", "pass", f"{fw_art.filename} (v{fw_art.version})")
+            else:
+                session.set_check("firmware_file", "warn", "Local YOW binary not found")
+
+            needs_flash = (
+                session.current_fw is None or int(session.current_fw) < session.target_fw
+            ) and not session.flash_completed
+            session.needs_flash = needs_flash
+
+            if not needs_flash and session.current_fw is not None and int(session.current_fw) >= session.target_fw:
+                session.flash_completed = True
+                session.set_check("firmware_ready", "pass", f"Already running fw={session.current_fw}")
+
+            # ------------------------------------------------------------------
+            # Stage 2: BLE OTA Flash (skipped if already on >= v103 or checkpointed)
+            # ------------------------------------------------------------------
+            if needs_flash:
+                if fw_art is None or fw_bytes is None:
+                    raise RuntimeError(
+                        "Mat needs v103 firmware flash, but wsm02_yow_103.bin was not found in openthings_firmware/."
+                    )
+                stage = "flashing"
+                session.stage = "flashing"
+                session.status_label = f"Flashing firmware v{fw_art.version}"
+                session.overall_pct = 15
+                session.bytes_total = len(fw_bytes)
+                session.set_check("firmware_ready", "running", f"Streaming {len(fw_bytes)} bytes...")
+                self._emit_update(session)
+
+                last_emit_ts = 0.0
+
+                def _on_flash_progress(sent: int, total: int, pkts: int, total_pkts: int) -> None:
+                    nonlocal last_emit_ts
+                    pct = round((sent / total) * 100.0, 1) if total > 0 else 0.0
+                    session.bytes_sent = sent
+                    session.bytes_total = total
+                    session.packets = pkts
+                    session.total_packets = total_pkts
+                    session.flash_pct = pct
+                    session.overall_pct = min(65, 15 + int(pct * 0.5))
+                    now = time.monotonic()
+                    if now - last_emit_ts >= 0.35 or sent >= total:
+                        last_emit_ts = now
+                        self._emit_update(session)
+
+                reboot_sent_at = time.time()
+                await async_flash_firmware(
+                    self.hass,
+                    session.ble_address,
+                    session.kl_secret,
+                    fw_bytes,
+                    expected_sha256=fw_art.sha256,
+                    allow_noauth=(session.auth_mode == "noauth"),
+                    preferred_source=session.preferred_source,
+                    progress_cb=_on_flash_progress,
+                    cancel_event=session.cancel_event,
+                )
+                session.flash_completed = True
+                session.flash_pct = 100.0
+                session.overall_pct = 68
+
+                # ------------------------------------------------------------------
+                # Stage 3: Post-flash reboot (NOAUTH = automatic, kl_secret = replug)
+                # ------------------------------------------------------------------
+                if session.auth_mode == "kl_secret":
+                    stage = "waiting_replug"
+                    session.stage = "action_needed"
+                    session.status_label = "Power-cycle mat to load flashed firmware"
+                    session.action_needed = {
+                        "kind": "replug_usb",
+                        "title": "Unplug and replug the Sleep Mat USB power",
+                        "detail": (
+                            "Because this mat kept its existing Withings pairing instead of a 5-second factory reset, "
+                            "unplug USB-C for 3 seconds, plug it back in, then click Continue."
+                        ),
+                    }
+                    session.set_check("firmware_ready", "running", "Flash streamed; waiting for USB replug")
+                    session.resume_event.clear()
+                    self._emit_update(session)
+                    await session.resume_event.wait()
+                    if session.cancel_event.is_set():
+                        raise asyncio.CancelledError
+                    reboot_sent_at = time.time() - 5.0
+
+                stage = "waiting_reboot"
+                session.stage = "waiting_reboot"
+                session.status_label = "Waiting for mat to boot flashed firmware"
+                session.overall_pct = 72
+                self._emit_update(session)
+
+                post_probe = await async_probe_for_onboarding(
+                    self.hass,
+                    session.ble_address,
+                    kl_secret=session.kl_secret,
+                    allow_noauth=(session.auth_mode == "noauth"),
+                    min_seen_time=reboot_sent_at,
+                    preferred_source=session.preferred_source,
+                    wait_seconds=90,
+                    scan_wifi=False,
+                )
+                session.current_fw = post_probe.get("firmware_version")
+                if post_probe.get("secret"):
+                    session.secret = str(post_probe["secret"])
+                session.set_check("firmware_ready", "pass", f"Booted fw={session.current_fw}")
+
+            # ------------------------------------------------------------------
+            # Stage 4: Provision Owner Target + Wi-Fi + Credentials + Exit Factory
+            # ------------------------------------------------------------------
+            stage = "provisioning"
+            session.stage = "provisioning"
+            session.status_label = "Configuring server target & Wi-Fi"
+            session.overall_pct = 80
+            session.set_check("wifi_provisioned", "running", f"Connecting mat to '{session.ssid}'...")
+            self._emit_update(session)
+
+            # Re-fetch hub in case user reloaded options while flashing
+            hub, config_entry = _get_current_hub(self.hass)
+            if hub is None or config_entry is None:
+                raise RuntimeError("OpenThings hub disappeared during setup")
+
+            owner_host = _format_owner_host(hub, session.owner_transport)
+            use_new_kl = session.auth_mode == "noauth" or not session.kl_secret
+            new_kl_secret = secrets.token_hex(16) if use_new_kl else session.kl_secret
+
+            prov_res = await async_provision_v103_on_ble(
+                self.hass,
+                session.ble_address,
+                kl_secret=session.kl_secret,
+                allow_noauth=(session.auth_mode == "noauth"),
+                owner_host=owner_host,
+                owner_transport=session.owner_transport,
+                ssid=session.ssid,
+                password=session.password,
+                set_account_secret=use_new_kl,
+                user_id=session.user_id,
+                new_kl_secret=new_kl_secret,
+                send_setup_ok=(session.auth_mode == "noauth"),
+                reboot_after=True,
+                preferred_source=session.preferred_source,
+                wait_seconds=60,
+            )
+            if not prov_res.get("saved"):
+                err_name = prov_res.get("error") or "Wi-Fi association failed"
+                raise RuntimeError(f"Wi-Fi error ({err_name})")
+
+            if use_new_kl:
+                session.kl_secret = new_kl_secret
+            session.set_check(
+                "wifi_provisioned",
+                "pass",
+                f"Joined '{session.ssid}' (status {prov_res.get('status')}); targeting {owner_host}",
+            )
+
+            # ------------------------------------------------------------------
+            # Stage 5: Register device + shared bed in OpenThings config entry
+            # ------------------------------------------------------------------
+            stage = "registering"
+            session.stage = "registering"
+            session.status_label = "Registering device & bed assignment"
+            session.overall_pct = 90
+            session.set_check("hub_registered", "running", "Saving device to OpenThings...")
+            self._emit_update(session)
+
+            registered_at = time.time()
+            dev_cfg: dict[str, Any] = {
+                CONF_MAC: session.wifi_mac,
+                CONF_BLE_MAC: normalize_mac(session.ble_address),
+                CONF_NAME: session.name,
+                CONF_MODEL: MODEL_WSM02,
+                CONF_SECRET: session.secret,
+                CONF_KL_SECRET: session.kl_secret,
+                CONF_USER_ID: session.user_id,
+                CONF_USER_NAME: session.user_name,
+                CONF_BED_ID: session.bed_id,
+                CONF_BED_NAME: session.bed_name,
+                CONF_BED_SIDE: session.bed_side,
+            }
+            if not session.secret:
+                session.warnings.append(
+                    "Device secret was unavailable over BLE; enter your device secret in Options if /once sync rejects."
+                )
+
+            devices = [dict(d) for d in config_entry.options.get(CONF_DEVICES, [])]
+            target_area = session.area_id
+
+            # If joining a partner's existing bed and partner was "single", upgrade partner side
+            # cleanly WITHOUT altering partner's MAC, name, secrets, or entity IDs.
+            partner_side = BED_SIDE_LEFT if session.bed_side == BED_SIDE_RIGHT else BED_SIDE_RIGHT
+            replaced = False
+            for idx, existing_cfg in enumerate(devices):
+                ex_mac = normalize_mac(existing_cfg.get(CONF_MAC, ""))
+                if ex_mac == session.wifi_mac:
+                    devices[idx] = {**existing_cfg, **dev_cfg}
+                    replaced = True
+                elif session.bed_mode == "shared" and session.partner_mac and ex_mac == session.partner_mac:
+                    existing_cfg[CONF_BED_ID] = session.bed_id
+                    existing_cfg[CONF_BED_NAME] = session.bed_name
+                    if str(existing_cfg.get(CONF_BED_SIDE) or BED_SIDE_SINGLE) == BED_SIDE_SINGLE:
+                        existing_cfg[CONF_BED_SIDE] = partner_side
+                    if not target_area:
+                        partner_dev = dr.async_get(self.hass).async_get_device(
+                            identifiers={(DOMAIN, ex_mac)}
+                        )
+                        if partner_dev and partner_dev.area_id:
+                            target_area = partner_dev.area_id
+
+            if not replaced:
+                devices.append(dev_cfg)
+
+            self.hass.config_entries.async_update_entry(
+                config_entry,
+                options={**config_entry.options, CONF_DEVICES: devices},
+            )
+            # Wait briefly for entry reload to create device registry entry + new hub
+            await asyncio.sleep(1.5)
+            dev_reg = dr.async_get(self.hass)
+            if target_area:
+                reg_dev = dev_reg.async_get_device(identifiers={(DOMAIN, session.wifi_mac)})
+                if reg_dev is not None and reg_dev.area_id != target_area:
+                    dev_reg.async_update_device(reg_dev.id, area_id=target_area)
+                    session.area_id = target_area
+
+            session.set_check("hub_registered", "pass", f"Added '{session.name}' ({session.bed_name})")
+
+            # ------------------------------------------------------------------
+            # Stage 6: Wait for first Wi-Fi check-in from rebooting mat
+            # ------------------------------------------------------------------
+            stage = "verifying_sync"
+            session.stage = "verifying_sync"
+            session.status_label = "Waiting for mat Wi-Fi check-in"
+            session.overall_pct = 95
+            session.set_check("first_sync", "running", "Listening for local HTTPS /once handshake...")
+            self._emit_update(session)
+
+            synced = False
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not session.cancel_event.is_set():
+                cur_hub, _ = _get_current_hub(self.hass)
+                cur_dev = cur_hub.devices.get(session.wifi_mac) if cur_hub else None
+                if cur_dev is not None and cur_dev.last_seen >= registered_at:
+                    synced = True
+                    break
+                await asyncio.sleep(1.0)
+
+            if synced:
+                session.set_check("first_sync", "pass", "Live local sync confirmed")
+            else:
+                session.set_check(
+                    "first_sync",
+                    "warn",
+                    "Registered in HA; mat will check in on its next Wi-Fi cycle",
+                )
+
+            session.stage = "complete"
+            session.status_label = "Onboarding complete"
+            session.overall_pct = 100
+            session.action_needed = None
+            session.error = ""
+            session.error_code = ""
+            session.action_hint = ""
+            self._emit_update(session)
+
+        except Exception as exc:  # noqa: BLE001
+            code, msg, hint = classify_onboarding_error(exc, stage)
+            if code == "cancelled":
+                session.stage = "cancelled"
+                session.status_label = "Cancelled"
+            else:
+                session.stage = "failed"
+                session.status_label = "Setup paused on error"
+            session.error_code = code
+            session.error = msg
+            session.action_hint = hint
+            if code in {"wifi_failed", "ap_not_found"}:
+                session.set_check("wifi_provisioned", "fail", msg)
+            elif code in {"auth_required", "auth_rejected"}:
+                session.set_check("auth_ready", "fail", msg)
+            elif stage == "flashing":
+                session.set_check("firmware_ready", "fail", msg)
+            else:
+                session.set_check("ble_reachable", "warn", msg)
+            self._emit_update(session)
+
+
+MAX_FIRMWARE_UPLOAD_BYTES = 0xFA000  # 1,024,000 byte ceiling matching WSM02 slot
+
+
+def _save_validated_firmware_sync(dest_dir: Path, raw: bytes) -> dict[str, Any]:
+    """Atomically write validated WSM2 firmware image to <config>/openthings_firmware/."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ver = int.from_bytes(raw[8:12], "little")
+    sha256 = hashlib.sha256(raw).hexdigest()
+    target = dest_dir / FIRMWARE_CANDIDATE_FILENAMES[0]
+    tmp_path = dest_dir / f".{FIRMWARE_CANDIDATE_FILENAMES[0]}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return {
+        "ok": True,
+        "filename": target.name,
+        "version": ver,
+        "size": len(raw),
+        "sha256": sha256,
+    }
+
+
+class OpenThingsFirmwareUploadView(HomeAssistantView):
+    """Admin-only HTTP endpoint for uploading validated WSM02 custom firmware binaries."""
+
+    url = f"/api/{DOMAIN}/upload_firmware"
+    name = f"api:{DOMAIN}:upload_firmware"
+    requires_auth = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        user = request.get("hass_user")
+        if user is None or not user.is_admin:
+            return web.json_response({"ok": False, "error": "Admin privileges required"}, status=403)
+
+        try:
+            reader = await request.multipart()
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": f"Invalid multipart upload: {exc}"}, status=400)
+
+        raw_bytes: bytes | None = None
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name != "file":
+                await part.release()
+                continue
+            buf = bytearray()
+            while True:
+                chunk = await part.read_chunk(size=65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > MAX_FIRMWARE_UPLOAD_BYTES:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": f"Firmware binary exceeds {MAX_FIRMWARE_UPLOAD_BYTES} byte WSM02 slot limit",
+                        },
+                        status=413,
+                    )
+            raw_bytes = bytes(buf)
+            break
+
+        if raw_bytes is None:
+            return web.json_response({"ok": False, "error": "Missing multipart firmware file"}, status=400)
+        if len(raw_bytes) < 0x1000 or raw_bytes[:4] != b"WSM2":
+            return web.json_response(
+                {"ok": False, "error": "Invalid WSM02 firmware image (expected WSM2 header and >= 4 KB)"},
+                status=400,
+            )
+        ver = int.from_bytes(raw_bytes[8:12], "little")
+        if ver < 100 or ver > 99999:
+            return web.json_response(
+                {"ok": False, "error": f"Unsupported custom firmware version ({ver}); expected YOW >= 100"},
+                status=400,
+            )
+
+        dest_dir = Path(hass.config.path(FIRMWARE_DIR_NAME))
+        res = await hass.async_add_executor_job(_save_validated_firmware_sync, dest_dir, raw_bytes)
+        _LOGGER.info("Uploaded custom firmware %s v%d sha256=%s", res["filename"], res["version"], res["sha256"][:12])
+        return web.json_response(res)

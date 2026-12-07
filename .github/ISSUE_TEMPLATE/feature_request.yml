@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest an improvement or new Withings device model for OpenThings
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature description
+      description: Describe what you want to add or improve and the use case behind it.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Relevant device model (if applicable)
+      placeholder: "e.g. WSM02 / WBS05 / SCT01"

@@ -1,0 +1,244 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (for example 0.2.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release on GitHub"
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: "Optional markdown release notes (defaults to CHANGELOG.md section or auto-generated notes)"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify tests, audits, and Hassfest
+    uses: ./.github/workflows/ci.yml
+    with:
+      run_hacs: false
+
+  release:
+    name: Build Archive & Publish GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Resolve version, validate or bump manifests, and extract release notes
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import tomllib
+
+          SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+          event = os.environ["EVENT_NAME"]
+          raw_ver = os.environ["REF_NAME"] if event == "push" else os.environ["INPUT_VERSION"]
+          version = raw_ver.strip().lstrip("vV")
+          if not SEMVER_RE.match(version):
+              raise SystemExit(f"Invalid semantic version: {raw_ver!r}")
+          tag = f"v{version}"
+
+          manifest_path = pathlib.Path("custom_components/openthings/manifest.json")
+          pyproject_path = pathlib.Path("pyproject.toml")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          pyproject_text = pyproject_path.read_text(encoding="utf-8")
+          pyproject = tomllib.loads(pyproject_text)
+          py_ver = str(pyproject.get("project", {}).get("version", ""))
+
+          if event == "push":
+              if manifest.get("version") != version or py_ver != version:
+                  raise SystemExit(
+                      f"Tag {tag} does not match manifest.json ({manifest.get('version')}) "
+                      f"and pyproject.toml ({py_ver})."
+                  )
+          else:
+              tag_check = subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if tag_check.returncode == 0:
+                  raise SystemExit(f"Tag {tag} already exists; refusing to overwrite release.")
+              if manifest.get("version") != version:
+                  manifest["version"] = version
+                  manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+              if py_ver != version:
+                  updated, count = re.subn(
+                      r'(?m)^(\s*version\s*=\s*")([^"]+)(")',
+                      rf'\g<1>{version}\g<3>',
+                      pyproject_text,
+                      count=1,
+                  )
+                  if count != 1:
+                      raise SystemExit("Could not update version in pyproject.toml")
+                  pyproject_path.write_text(updated, encoding="utf-8")
+
+          notes = os.environ.get("INPUT_NOTES", "").strip()
+          if not notes:
+              changelog = pathlib.Path("CHANGELOG.md")
+              if changelog.is_file():
+                  lines = changelog.read_text(encoding="utf-8").splitlines()
+                  in_section = False
+                  collected = []
+                  targets = {f"## {version}", f"## v{version}"}
+                  for line in lines:
+                      stripped = line.strip()
+                      if stripped in targets:
+                          in_section = True
+                          continue
+                      if in_section and stripped.startswith("## "):
+                          break
+                      if in_section:
+                          collected.append(line)
+                  notes = "\n".join(collected).strip()
+
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          use_generated = "false"
+          if notes:
+              (runner_temp / "release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          else:
+              use_generated = "true"
+
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"use_generated_notes={use_generated}\n")
+          print(f"Prepared release tag={tag} version={version} use_generated_notes={use_generated}")
+          PY
+
+      - name: Commit and push version bump if changed
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ! git diff --quiet -- custom_components/openthings/manifest.json pyproject.toml; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add custom_components/openthings/manifest.json pyproject.toml
+            git commit -m "chore(release): v${VERSION}"
+            git push origin "HEAD:${REF_NAME}"
+          fi
+
+      - name: Build and verify openthings release zip
+        id: pkg
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import zipfile
+
+          version = os.environ["VERSION"]
+          hacs = json.loads(pathlib.Path("hacs.json").read_text(encoding="utf-8"))
+          zip_name = str(hacs.get("filename") or "openthings.zip")
+          comp_dir = pathlib.Path("custom_components/openthings")
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          zip_path = runner_temp / zip_name
+
+          excluded_names = {".DS_Store"}
+          excluded_suffixes = {".pyc", ".pyo", ".bin"}
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(comp_dir.rglob("*")):
+                  if not path.is_file():
+                      continue
+                  rel = path.relative_to(comp_dir)
+                  if "__pycache__" in rel.parts or path.name in excluded_names or path.suffix in excluded_suffixes:
+                      continue
+                  zf.write(path, rel.as_posix())
+
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              names = set(zf.namelist())
+              for required in ("manifest.json", "__init__.py", "www/openthings-sleep-card.js"):
+                  assert required in names, f"Missing {required} in {zip_name}"
+              assert not any("__pycache__" in n or n.endswith(".bin") for n in names)
+              packed_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+              assert packed_manifest.get("version") == version, (
+                  f"Packaged manifest version {packed_manifest.get('version')} != {version}"
+              )
+
+          digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          (runner_temp / f"{zip_name}.sha256").write_text(f"{digest}  {zip_name}\n", encoding="utf-8")
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"zip_name={zip_name}\n")
+          print(f"Built {zip_name} ({zip_path.stat().st_size} bytes, sha256={digest})")
+          PY
+
+      - name: Tag and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          USE_GENERATED_NOTES: ${{ steps.meta.outputs.use_generated_notes }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
+          args=(
+            release create "$TAG"
+            "${RUNNER_TEMP}/${ZIP_NAME}"
+            "${RUNNER_TEMP}/${ZIP_NAME}.sha256"
+            --title "OpenThings ${TAG}"
+          )
+          if [ "$USE_GENERATED_NOTES" = "true" ]; then
+            args+=(--generate-notes)
+          else
+            args+=(--notes-file "${RUNNER_TEMP}/release_notes.md")
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"
+
+  validate_hacs:
+    name: Validate published HACS release
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag || github.ref }}
+      - uses: hacs/action@main
+        with:
+          category: integration
+          ignore: brands

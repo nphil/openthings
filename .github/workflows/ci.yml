@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      run_hacs:
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Python Tests & Repo Audits
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio aiohttp cryptography voluptuous homeassistant pyyaml bleak-retry-connector
+      - name: Run unit tests
+        run: |
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -p asyncio -v tests
+      - name: Validate frontend syntax
+        run: |
+          node --check custom_components/openthings/www/openthings-brand.js
+          node --check custom_components/openthings/www/openthings-onboarding-wizard.js
+          node --check custom_components/openthings/www/openthings-sleep-card.js
+      - name: Repository hygiene, parity, and zip-release audit
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          import re
+          import tempfile
+          import tomllib
+          import yaml
+          import zipfile
+
+          root = pathlib.Path(".")
+          bins = list(root.rglob("*.bin"))
+          assert not bins, f"Binary files committed: {bins}"
+
+          forbidden = [
+              (re.compile(r"/data/" + r"home/|/mnt/" + r"data/"), "local machine path"),
+              (re.compile(r"192\.168\.\d+\.\d+"), "personal LAN IP"),
+              (re.compile(r"(?i)" + "f1:9f:" + "66"), "personal MAC"),
+              (re.compile(r"(?i)" + "ni" + "tin|" + "isa" + "bel|" + "beast" + "nas|" + "nates" + "home"), "personal identifier"),
+          ]
+          skip_dirs = {".git", "__pycache__", ".pytest_cache"}
+          text_suffixes = {".py", ".js", ".json", ".yaml", ".yml", ".md", ".toml"}
+          for path in root.rglob("*"):
+              if any(part in skip_dirs for part in path.parts) or not path.is_file():
+                  continue
+              if path.suffix not in text_suffixes:
+                  continue
+              txt = path.read_text(encoding="utf-8")
+              assert "\u2014" not in txt and "\u2013" not in txt, f"Unexpected dash in {path}"
+              for pat, label in forbidden:
+                  assert not pat.search(txt), f"Unexpected {label} in {path}"
+              if path.suffix == ".json":
+                  json.loads(txt)
+              elif path.suffix in {".yaml", ".yml"}:
+                  yaml.safe_load(txt)
+
+          comp_dir = root / "custom_components" / "openthings"
+          strings = json.loads((comp_dir / "strings.json").read_text(encoding="utf-8"))
+          en = json.loads((comp_dir / "translations" / "en.json").read_text(encoding="utf-8"))
+          assert strings == en, "strings.json and translations/en.json are out of sync"
+
+          manifest = json.loads((comp_dir / "manifest.json").read_text(encoding="utf-8"))
+          assert "quality_scale" not in manifest, "quality_scale is not allowed in custom manifest.json"
+          deps = manifest.get("dependencies", [])
+          assert deps == sorted(deps), f"manifest.json dependencies not sorted: {deps}"
+
+          pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+          assert manifest.get("version") == pyproject.get("project", {}).get("version"), (
+              f"Version mismatch: manifest={manifest.get('version')} pyproject={pyproject.get('project', {}).get('version')}"
+          )
+
+          hacs = json.loads((root / "hacs.json").read_text(encoding="utf-8"))
+          assert "render_readme" not in hacs, "render_readme is deprecated in hacs.json"
+          if hacs.get("zip_release"):
+              fname = str(hacs.get("filename", ""))
+              assert fname.endswith(".zip"), f"hacs.json zip_release requires .zip filename, got: {fname!r}"
+
+          excluded_names = {".DS_Store"}
+          excluded_suffixes = {".pyc", ".pyo", ".bin"}
+          with tempfile.TemporaryDirectory() as td:
+              zip_path = pathlib.Path(td) / (hacs.get("filename") or "openthings.zip")
+              with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for f in sorted(comp_dir.rglob("*")):
+                      if not f.is_file():
+                          continue
+                      rel = f.relative_to(comp_dir)
+                      if "__pycache__" in rel.parts or f.name in excluded_names or f.suffix in excluded_suffixes:
+                          continue
+                      zf.write(f, rel.as_posix())
+              with zipfile.ZipFile(zip_path, "r") as zf:
+                  names = set(zf.namelist())
+                  for required in ("manifest.json", "__init__.py", "www/openthings-sleep-card.js"):
+                      assert required in names, f"Missing {required} at root of release zip"
+                  assert not any("__pycache__" in n or n.endswith(".bin") for n in names)
+          print("REPO_AUDIT_OK")
+          PY
+
+  hassfest:
+    name: Hassfest validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: home-assistant/actions/hassfest@master
+
+  hacs:
+    name: HACS validation
+    if: ${{ github.event_name != 'workflow_call' || inputs.run_hacs }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hacs/action@main
+        with:
+          category: integration
+          ignore: brands

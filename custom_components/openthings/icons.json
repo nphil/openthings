@@ -1,0 +1,50 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "in_bed": {
+        "default": "mdi:bed-empty",
+        "state": {
+          "on": "mdi:bed",
+          "off": "mdi:bed-empty"
+        }
+      },
+      "anyone_in_bed": {
+        "default": "mdi:bed-empty",
+        "state": {
+          "on": "mdi:bed",
+          "off": "mdi:bed-empty"
+        }
+      },
+      "both_in_bed": {
+        "default": "mdi:bed-king-outline",
+        "state": {
+          "on": "mdi:bed-king",
+          "off": "mdi:bed-king-outline"
+        }
+      }
+    }
+  },
+  "services": {
+    "send_command": {
+      "service": "mdi:send"
+    },
+    "stage_wifi_ota": {
+      "service": "mdi:wifi-arrow-up-down"
+    },
+    "flash_ble_firmware": {
+      "service": "mdi:chip"
+    },
+    "scan_wifi": {
+      "service": "mdi:wifi-refresh"
+    },
+    "configure_wifi": {
+      "service": "mdi:wifi-cog"
+    },
+    "configure_owner_target": {
+      "service": "mdi:server-network"
+    },
+    "import_withings_sleep": {
+      "service": "mdi:database-import-outline"
+    }
+  }
+}

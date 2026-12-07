@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg-light" x1="48" y1="36" x2="464" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14233C" />
+      <stop offset="100%" stop-color="#0B1324" />
+    </linearGradient>
+    <linearGradient id="accent-ring" x1="128" y1="120" x2="396" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#2DD4BF" />
+    </linearGradient>
+    <linearGradient id="pulse-stroke" x1="140" y1="264" x2="372" y2="264" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" />
+      <stop offset="50%" stop-color="#F8FAFC" />
+      <stop offset="100%" stop-color="#5EEAD4" />
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bg-light)" />
+  <rect x="24" y="24" width="464" height="464" rx="112" stroke="#1E3A5F" stroke-width="6" />
+  <!-- Open hardware ring with gap at top-right signifying unlocked local hardware -->
+  <path
+    d="M 347 148 A 136 136 0 1 0 384 294"
+    stroke="url(#accent-ring)"
+    stroke-width="34"
+    stroke-linecap="round"
+  />
+  <!-- Local hub beacon dot -->
+  <circle cx="372" cy="182" r="22" fill="#38BDF8" />
+  <!-- Biometric & sleep pulse wave across center -->
+  <path
+    d="M 148 264 H 192 L 220 210 L 258 312 L 292 232 L 316 264 H 364"
+    stroke="url(#pulse-stroke)"
+    stroke-width="24"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

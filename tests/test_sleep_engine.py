@@ -1,0 +1,312 @@
+"""Tests for the OpenThings error-corrected sleep & recovery engine."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from custom_components.openthings.sleep_engine import SleepEngine
+
+
+HEADER = (
+    "userid,start_time,sleep_stage,sleep_stage_bef_rewrite,still_awake,"
+    "hr_median,rr_median,snoring,hrrr_gain,press_mean,mcu_temp,mic_rms,"
+    "breathing_event_probability,apnea_hypopnea_index,hrv_sdnn_1,hrv_rmssd,"
+    "afib_proba,mvt_score,hrv_quality_score"
+)
+
+
+def _sample_row(ts: int, stage: int, hr: float, rr: float, **kw: object) -> str:
+    vals = {
+        "uid": kw.get("uid", 999999),
+        "ts": ts,
+        "st": stage,
+        "sr": kw.get("sr", stage),
+        "sa": kw.get("sa", 1 if stage == 0 else 0),
+        "hr": hr,
+        "rr": rr,
+        "sn": kw.get("sn", 0),
+        "g": kw.get("g", 255),
+        "pm": kw.get("pm", 4050),
+        "mt": kw.get("mt", 28.5),
+        "mic": kw.get("mic", 620),
+        "bp": kw.get("bp", 0),
+        "ahi": kw.get("ahi", 0),
+        "sd": kw.get("sd", 48),
+        "rm": kw.get("rm", 36),
+        "af": kw.get("af", 0),
+        "mv": kw.get("mv", 12),
+        "hq": kw.get("hq", 80),
+    }
+    return (
+        f"{vals['uid']},{vals['ts']},{vals['st']},{vals['sr']},{vals['sa']},"
+        f"{vals['hr']},{vals['rr']},{vals['sn']},{vals['g']},{vals['pm']},"
+        f"{vals['mt']},{vals['mic']},{vals['bp']},{vals['ahi']},{vals['sd']},"
+        f"{vals['rm']},{vals['af']},{vals['mv']},{vals['hq']}"
+    )
+
+
+def test_csv_parsing_median_artifact_rejection_and_storage() -> None:
+    eng = SleepEngine()
+    base = 1796600000
+    rows = [
+        HEADER,
+        # Awful corrupted line must be skipped cleanly
+        "bad,line,only,four",
+        # Valid wake / sleep progression + injected single-minute HR/RR glitch + gain=0 glitch
+        _sample_row(base + 0, 0, 72.0, 17.0, rm=26, sd=35, g=255, mic=15985, pm=4054, mt=28.8),
+        _sample_row(base + 60, 0, 70.0, 16.5, rm=28, sd=37, g=255),
+        _sample_row(base + 120, 1, 60.0, 15.0, rm=32, sd=42, mv=18),
+        # Motion spike in single epoch: 122 bpm gets smoothed by 3-point median back to ~60 bpm
+        _sample_row(base + 180, 1, 122.0, 29.0, rm=34, sd=44, sn=1),
+        _sample_row(base + 240, 2, 58.0, 14.5, rm=38, sd=50, g=255),
+        # Out-of-range HR (210) and gain=0 RR glitch must be rejected cleanly
+        _sample_row(base + 300, 2, 210.0, 48.0, rm=240, sd=300, hq=0, g=0),
+        _sample_row(base + 360, 3, 56.0, 14.0, rm=44, sd=55, g=255),
+        _sample_row(base + 420, 3, 55.0, 14.2, rm=46, sd=58, g=255),
+        # Out of bed
+        _sample_row(base + 480, 15, 65.4, 31.2, g=255, pm=4039, mt=28.7, mv=55),
+    ]
+    count = eng.ingest_maint_csv("\n".join(rows))
+    assert count == 9
+    # Duplicate ingest must preserve deduplicated count
+    assert eng.ingest_maint_csv("\n".join(rows[:3])) == 1
+
+    snap = eng.current_snapshot()
+    assert snap["in_bed"] is False
+    assert snap["bladder_pressure"] == 4039
+    assert snap["mat_temperature"] == 28.7
+    assert snap["movement_score"] == 55
+
+    detail = eng.get_night_detail()
+    assert detail is not None
+    # Sample at base+180 must be median-smoothed between [60.0, 122.0, 58.0] -> 60.0
+    idx_180 = detail["series"]["t"].index(base + 180)
+    assert detail["series"]["hr"][idx_180] == 60.0
+    assert detail["series"]["rr"][idx_180] == 15.0
+
+    # Round-trip storage preserves all nights cleanly
+    raw = eng.to_storage_dict()
+    restored = SleepEngine.from_storage_dict(json.loads(json.dumps(raw)))
+    assert restored.in_bed is False
+    assert restored.user_id == 999999
+    assert len(restored.nights) == 1
+    assert restored.get_night_detail()["series"]["hr"][idx_180] == 60.0
+
+
+def test_monotonic_presence_storewamhf_and_dual_scoring() -> None:
+    eng = SleepEngine()
+    t0 = 1796600000
+    # Event in_bed (74) at t0 + 120 must not be reversed by older out_of_bed (75) at t0 + 60
+    eng.ingest_event(74, t0 + 120)
+    assert eng.in_bed is True
+    eng.ingest_event(75, t0 + 60)
+    assert eng.in_bed is True
+    # Non-presence hardware telemetry events (99, 100, 101) must be ignored
+    for tel_type in (99, 100, 101):
+        eng.ingest_event(tel_type, t0 + 999)
+        assert eng.in_bed is True
+        assert eng.last_presence_ts == t0 + 120
+
+    # Ingest rich CSV for first minute, then storewamhf for same + next minutes
+    eng.ingest_maint_csv(
+        HEADER + "\n" + _sample_row(t0 + 120, 1, 59.0, 15.0, pm=4111, mt=29.1, mic=900)
+    )
+    groups = [
+        {
+            "model": 63,
+            "format": "byvasistas",
+            "types": [44, 11, 57, 66, 121, 129, 132, 153, 154, 206, 233],
+            "dates": [t0 + 120, t0 + 180, t0 + 240],
+            "vasistas": [
+                [1, 99.0, 25.0, 0, 0, 10, 10, 0, 99, 0, 0],
+                [2, 56.0, 14.0, 0, 0, 50, 42, 0, 5, 0, 0],
+                [3, 55.0, 14.0, 1, 0, 55, 48, 0, 8, 0, 0],
+            ],
+        }
+    ]
+    assert eng.ingest_storewamhf(groups) == 3
+    detail = eng.get_night_detail()
+    assert detail is not None
+    # CSV-only hardware fields at t0+120 must be preserved
+    assert detail["series"]["press_mean"][0] == 4111
+    assert detail["series"]["mic_rms"][0] == 900
+
+    # Activity store + update produces realistic 6-pillar Withings + Recovery scores
+    aid = eng.ingest_activity(
+        "store",
+        {
+            "startdate": t0,
+            "enddate": t0 + 8 * 3600,
+            "completed": "1",
+            "inprogress": "0",
+            "awake": "900",
+            "sleep_light": "14400",
+            "sleep_deep": "6300",
+            "sleep_rem": "6300",
+            "night_events": json.dumps(
+                {
+                    "wakeupcount": 1,
+                    "durationtosleep": 600,
+                    "durationtowakeup": 300,
+                    "hr_average": 58,
+                    "hr_min": 50,
+                    "hr_max": 72,
+                    "rr_average": 14,
+                    "snoring": 300,
+                    "snoringepisodecount": 1,
+                    "apnea_hypopnea_index": 1.2,
+                    "rmssd_start_avg": 34,
+                    "rmssd_end_avg": 46,
+                }
+            ),
+        },
+    )
+    assert aid > 0
+    snap = eng.current_snapshot()
+    assert snap["sleep_score"] >= 85
+    assert snap["recovery_score"] >= 80
+    assert "duration" in snap["withings_pillars"]
+    assert "hrv_recovery" in snap["recovery_pillars"]
+    assert any("HRV rebound" in item for item in snap["recovery_insights"])
+
+
+def test_thirty_night_eviction() -> None:
+    eng = SleepEngine()
+    day = 86400
+    for i in range(35):
+        start = 1790000000 + i * day
+        eng.ingest_event(74, start)
+        eng.ingest_maint_csv(HEADER + "\n" + _sample_row(start + 60, 2, 57.0, 14.5))
+        eng.ingest_event(75, start + 25000)
+    assert len(eng.nights) == 30
+
+
+def test_in_bed_stage_never_shows_not_in_bed() -> None:
+    eng = SleepEngine()
+    t0 = 1796600000
+    eng.ingest_maint_csv(HEADER + "\n" + _sample_row(t0, 15, 58.0, 15.0))
+    eng.ingest_event(74, t0 + 60)
+    snap = eng.current_snapshot()
+    assert snap["in_bed"] is True
+    assert snap["sleep_stage"] == "awake"
+    assert snap["asleep"] is False
+
+    eng.ingest_maint_csv(HEADER + "\n" + _sample_row(t0 + 120, 2, 56.0, 14.0))
+    snap2 = eng.current_snapshot()
+    assert snap2["in_bed"] is True
+    assert snap2["sleep_stage"] == "deep"
+    assert snap2["asleep"] is True
+
+
+def test_storewamhf_type66_snapshot_cache_and_merge_imported_nights() -> None:
+    from custom_components.openthings.sleep_engine import NightSession
+
+    eng = SleepEngine()
+    t0 = 1796600000
+    eng.ingest_storewamhf(
+        [
+            {
+                "model": 63,
+                "format": "byvasistas",
+                "types": [44, 11, 57, 66],
+                "dates": [t0],
+                "vasistas": [[2, 54.0, 14.0, 4215]],
+            }
+        ]
+    )
+    detail = eng.get_night_detail()
+    assert detail is not None
+    assert detail["series"]["press_mean"][0] == 4215
+    assert detail["series"]["snoring"][0] is None
+
+    # Versioned snapshot cache returns identical object until mutation
+    snap_a = eng.current_snapshot()
+    snap_b = eng.current_snapshot()
+    assert snap_a is snap_b
+
+    # Active in_bed session must not be clobbered even when overwrite_existing=True
+    eng.ingest_event(74, t0 + 120)
+    snap_c = eng.current_snapshot()
+    assert snap_c is not snap_a
+
+    overlapping = NightSession(
+        night_id="2026-12-01_2200",
+        start_ts=t0,
+        end_ts=t0 + 1000,
+        completed=True,
+        activity_summary={"startdate": t0, "enddate": t0 + 1000, "sleep_score": 77},
+    )
+    historical = NightSession(
+        night_id="2026-11-10_2300",
+        start_ts=t0 - 10 * 86400,
+        end_ts=t0 - 10 * 86400 + 27000,
+        completed=True,
+        activity_summary={"startdate": t0 - 10 * 86400, "enddate": t0 - 10 * 86400 + 27000, "sleep_score": 91},
+    )
+    merged = eng.merge_imported_nights([overlapping, historical], overwrite_existing=True)
+    assert merged == 1
+    assert eng.in_bed is True
+    assert "2026-11-10_2300" in eng.nights
+
+
+def test_stage_15_idle_does_not_create_phantom_zero_night() -> None:
+    eng = SleepEngine()
+    t_idle = 1796654640
+
+    # Brand-new mat sending daytime empty-bed stage=15 maintenance telemetry
+    eng.ingest_maint_csv(HEADER + "\n" + _sample_row(t_idle, 15, 0.0, 0.0, pm=2863, mt=26.5, mic=410, mv=0))
+    eng.ingest_storewamhf(
+        [
+            {
+                "model": 63,
+                "format": "byvasistas",
+                "types": [44, 66, 154],
+                "dates": [t_idle + 60],
+                "vasistas": [[15, 2875, 0]],
+            }
+        ]
+    )
+    assert len(eng.nights) == 0
+    empty_snap = eng.current_snapshot()
+    assert empty_snap["sleep_score"] is None
+    assert empty_snap["recovery_score"] is None
+    assert empty_snap["bladder_pressure"] == 2875
+    assert empty_snap["mat_temperature"] == 26.5
+
+    # Ingest a real prior sleep night, then daytime stage=15 rows hours later
+    t_night = t_idle - 8 * 3600
+    eng.ingest_event(74, t_night)
+    rows = [HEADER]
+    for m in range(180):
+        rows.append(_sample_row(t_night + m * 60, 2 if m % 3 else 1, 56.0, 14.0, pm=4120, mt=29.2, rm=44))
+    eng.ingest_maint_csv("\n".join(rows))
+    eng.ingest_event(75, t_night + 180 * 60)
+
+    real_score = eng.current_snapshot()["sleep_score"]
+    assert real_score is not None and real_score > 0
+    eng.ingest_maint_csv(HEADER + "\n" + _sample_row(t_idle + 3600, 15, 0.0, 0.0, pm=2899, mt=25.8, mic=350, mv=1))
+    assert len(eng.nights) == 1
+    after_snap = eng.current_snapshot()
+    assert after_snap["sleep_score"] == real_score
+    assert after_snap["bladder_pressure"] == 2899
+    assert after_snap["mat_temperature"] == 25.8
+
+    # Legacy phantom night with only stage=15 samples is pruned cleanly on restore
+    phantom_raw = eng.to_storage_dict()
+    phantom_raw["nights"].append(
+        {
+            "night_id": "2026-12-07_0944",
+            "start_ts": t_idle + 3600,
+            "end_ts": t_idle + 7200,
+            "in_progress": True,
+            "completed": False,
+            "samples": [{"t": t_idle + 3600, "st": 15}],
+        }
+    )
+    restored = SleepEngine.from_storage_dict(phantom_raw)
+    assert "2026-12-07_0944" not in restored.nights
+    assert restored.current_snapshot()["sleep_score"] == real_score

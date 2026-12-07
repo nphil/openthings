@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="320" viewBox="0 0 1024 320" fill="none">
+  <defs>
+    <linearGradient id="dlbg" x1="36" y1="36" x2="276" y2="284" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B" />
+      <stop offset="100%" stop-color="#0F172A" />
+    </linearGradient>
+    <linearGradient id="dlring" x1="88" y1="84" x2="230" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+  </defs>
+  <rect x="24" y="28" width="264" height="264" rx="64" fill="url(#dlbg)" stroke="#334155" stroke-width="4" />
+  <path d="M 208 98 A 78 78 0 1 0 229 181" stroke="url(#dlring)" stroke-width="20" stroke-linecap="round" />
+  <circle cx="222" cy="117" r="13" fill="#60A5FA" />
+  <path
+    d="M 94 162 H 119 L 136 130 L 158 190 L 178 144 L 192 162 H 218"
+    stroke="#F8FAFC"
+    stroke-width="14"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <text
+    x="334"
+    y="174"
+    fill="#F8FAFC"
+    font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+    font-size="108"
+    font-weight="700"
+    letter-spacing="-3"
+  >Open<tspan fill="#38BDF8">Things</tspan></text>
+  <text
+    x="338"
+    y="232"
+    fill="#94A3B8"
+    font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+    font-size="34"
+    font-weight="500"
+    letter-spacing="1.5"
+  >LOCAL HEALTH &amp; SLEEP TELEMETRY</text>
+</svg>

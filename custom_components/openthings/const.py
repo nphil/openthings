@@ -1,0 +1,133 @@
+"""Constants and protocol mappings for OpenThings."""
+
+from __future__ import annotations
+
+import re
+
+# Centralized branding constants for easy future rebranding.
+BRAND_NAME = "OpenThings"
+DOMAIN = "openthings"
+VERSION = "0.2.0"
+TARGET_YOW_FIRMWARE_VERSION = 103
+
+DEFAULT_TLS_PORT = 8445
+DEFAULT_HTTP_PORT = 8085
+DEFAULT_ENABLE_HTTP = True
+
+CARD_ASSET_BASE = f"/{DOMAIN}"
+CARD_FILENAME = f"{DOMAIN}-sleep-card.js"
+CARD_URL = f"{CARD_ASSET_BASE}/{CARD_FILENAME}"
+WIZARD_FILENAME = f"{DOMAIN}-onboarding-wizard.js"
+BRAND_JS_FILENAME = f"{DOMAIN}-brand.js"
+
+STORAGE_KEY = f"{DOMAIN}.storage"
+LEGACY_STORAGE_KEYS: tuple[str, ...] = ("openwithings.storage",)
+FIRMWARE_DIR_NAME = f"{DOMAIN}_firmware"
+
+CONF_TLS_PORT = "tls_port"
+CONF_HTTP_PORT = "http_port"
+CONF_ENABLE_HTTP = "enable_http"
+CONF_LAN_HOST = "lan_host"
+CONF_DEVICES = "devices"
+
+CONF_MAC = "mac"
+CONF_BLE_MAC = "ble_mac"
+CONF_NAME = "name"
+CONF_MODEL = "model"
+CONF_SECRET = "secret"
+CONF_KL_SECRET = "kl_secret"
+CONF_USER_ID = "user_id"
+CONF_USER_NAME = "user_name"
+CONF_BED_ID = "bed_id"
+CONF_BED_NAME = "bed_name"
+CONF_BED_SIDE = "bed_side"
+
+BED_SIDE_SINGLE = "single"
+BED_SIDE_LEFT = "left"
+BED_SIDE_RIGHT = "right"
+VALID_BED_SIDES: tuple[str, ...] = (BED_SIDE_SINGLE, BED_SIDE_LEFT, BED_SIDE_RIGHT)
+
+MODEL_WSM02 = 63
+MODEL_WBS05 = 5
+MODEL_SCT01 = 70
+
+MODEL_LABELS: dict[int, str] = {
+    MODEL_WSM02: "Sleep / Sleep Analyzer (WSM02)",
+    MODEL_WBS05: "Body+ Scale (WBS05)",
+    MODEL_SCT01: "Thermo (SCT01)",
+}
+
+SLEEP_STAGE_MAP: dict[int, str] = {
+    0: "awake",
+    1: "light",
+    2: "deep",
+    3: "rem",
+    15: "not_in_bed",
+}
+
+EVENT_IN_BED = 74  # WSM02 firmware 0x4a ({"startdate": epoch})
+EVENT_OUT_OF_BED = 75  # WSM02 firmware 0x4b ({"enddate": epoch})
+
+MAX_STORED_NIGHTS = 30
+NONCE_HISTORY_LIMIT = 128
+
+WPP_CHAR_UUID = "00000004-0000-5749-5448-494e47530000"
+
+SIGNAL_DEVICE_NEW = f"{DOMAIN}_device_new"
+SIGNAL_DEVICE_UPDATE = f"{DOMAIN}_device_update"
+EVENT_OTA_PROGRESS = f"{DOMAIN}_ota_progress"
+EVENT_ONBOARDING_UPDATE = f"{DOMAIN}_onboarding_update"
+
+MAINT_CSV_COLUMNS = (
+    "userid",
+    "start_time",
+    "sleep_stage",
+    "sleep_stage_bef_rewrite",
+    "still_awake",
+    "hr_median",
+    "rr_median",
+    "snoring",
+    "hrrr_gain",
+    "press_mean",
+    "mcu_temp",
+    "mic_rms",
+    "breathing_event_probability",
+    "apnea_hypopnea_index",
+    "hrv_sdnn_1",
+    "hrv_rmssd",
+    "afib_proba",
+    "mvt_score",
+    "hrv_quality_score",
+)
+
+SCALE_MEASURE_TYPES: dict[int, tuple[str, float]] = {
+    1: ("weight", 1.0),
+    6: ("fat_ratio", 1.0),
+    8: ("fat_mass", 1.0),
+    11: ("heart_rate", 1.0),
+    12: ("temperature", 1.0),
+    35: ("co2", 1.0),
+    76: ("muscle_mass", 1.0),
+    77: ("hydration", 1.0),
+    88: ("bone_mass", 1.0),
+    91: ("pulse_wave_velocity", 1.0),
+}
+
+THERMO_MEASURE_TYPES: dict[int, tuple[str, float]] = {
+    71: ("body_temperature", 1.0),
+    12: ("ambient_temperature", 1.0),
+}
+
+
+def normalize_mac(mac: str) -> str:
+    """Normalize any MAC representation to lowercase colon-separated aa:bb:cc:dd:ee:ff."""
+    raw = "".join(ch for ch in str(mac or "").strip().lower() if ch in "0123456789abcdef")
+    if len(raw) != 12:
+        return str(mac or "").strip().lower()
+    return ":".join(raw[i : i + 2] for i in range(0, 12, 2))
+
+
+def slugify_bed_id(name: str) -> str:
+    """Convert a human bed name into a clean underscore bed identifier (<= 40 chars)."""
+    slug = re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
+    return slug[:40].strip("_")
