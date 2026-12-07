@@ -6,11 +6,14 @@ import asyncio
 from pathlib import Path
 import struct
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from custom_components.openthings import async_unload_entry
+from custom_components.openthings import ble_ota as ble_mod
 from custom_components.openthings import onboarding as onb_mod
 from custom_components.openthings.ble_ota import BleAuthRequiredError
 from custom_components.openthings.const import (
@@ -34,6 +37,7 @@ from custom_components.openthings.onboarding import (
     classify_onboarding_error,
     is_custom_firmware_ready,
 )
+from custom_components.openthings.websocket_api import ONBOARDING_MANAGER_KEY
 
 
 class _FakeBus:
@@ -406,3 +410,102 @@ def test_kl_secret_replug_checkpoint_and_wifi_retry_no_reflash(tmp_path: Path) -
     assert sess2.stage == "complete"
     assert flash_count == 1
     assert prov_attempt == 2
+
+
+def test_probe_metadata_wait_monotonic_guard_and_unload_preserves_running_mgr(tmp_path: Path) -> None:
+    hub = OpenThingsHub(
+        None,
+        lan_host="192.0.2.10",
+        tls_port=8445,
+        http_port=8085,
+        certs_dir=tmp_path / "certs",
+    )
+    entry = SimpleNamespace(entry_id="e1", options={CONF_DEVICES: []}, runtime_data=hub)
+    hass = _FakeHass(tmp_path, entry)
+    mgr = OpenThingsOnboardingManager(hass)  # type: ignore[arg-type]
+
+    # 1. async_probe_candidate returns model, model_code, model_label, and mfg_id
+    async def _fake_probe_meta(_h: Any, _addr: str, **kw: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mac": "00:24:e4:aa:bb:40",
+            "pid": MODEL_WSM02,
+            "mfg_id": "wsm02-hw-6",
+            "firmware_version": 6201,
+            "bootloader_version": 6,
+            "auth_mode": "noauth",
+            "source": "bt0",
+            "rssi": -50,
+            "aps": [],
+            "saved_ssid": "",
+        }
+
+    orig_probe = onb_mod.async_probe_for_onboarding
+    onb_mod.async_probe_for_onboarding = _fake_probe_meta  # type: ignore[assignment]
+    try:
+        probe_res = asyncio.run(mgr.async_probe_candidate("00:24:E4:AA:BB:41"))
+    finally:
+        onb_mod.async_probe_for_onboarding = orig_probe
+
+    assert probe_res["ok"] is True
+    assert probe_res["model"] == MODEL_WSM02
+    assert probe_res["model_code"] == "WSM02"
+    assert "WSM02" in probe_res["model_label"]
+    assert probe_res["mfg_id"] == "wsm02-hw-6"
+
+    # 2. _wait_for_ble_device ignores wall-clock epoch min_seen_time when fresh monotonic adv exists
+    now_mono = time.monotonic()
+    fake_ble_dev = SimpleNamespace(address="00:24:E4:AA:BB:41", name="Sleep 40")
+    fake_sdev = SimpleNamespace(
+        ble_device=fake_ble_dev,
+        scanner=SimpleNamespace(source="bt0", discovered_device_timestamps={"00:24:E4:AA:BB:41": now_mono}),
+        advertisement=SimpleNamespace(rssi=-52),
+    )
+    fake_bt = SimpleNamespace(
+        async_scanner_devices_by_address=lambda _h, _a, connectable=True: [fake_sdev],
+        async_last_service_info=lambda _h, _a, connectable=True: None,
+    )
+    orig_bt = ble_mod.bluetooth
+    ble_mod.bluetooth = fake_bt
+    try:
+        dev_out, meta_out = asyncio.run(
+            ble_mod._wait_for_ble_device(
+                hass,  # type: ignore[arg-type]
+                "00:24:E4:AA:BB:41",
+                wait_seconds=1,
+                min_seen_time=1_800_000_000.0,
+            )
+        )
+    finally:
+        ble_mod.bluetooth = orig_bt
+    assert dev_out is fake_ble_dev
+    assert meta_out["source"] == "bt0"
+
+    # 3. async_unload_entry keeps active onboarding manager while running and clears when idle
+    class _UnloadHass:
+        def __init__(self, e: Any, m: OpenThingsOnboardingManager) -> None:
+            self.data: dict[str, Any] = {DOMAIN: {e.entry_id: e.runtime_data}, ONBOARDING_MANAGER_KEY: m}
+            self.config_entries = SimpleNamespace(async_unload_platforms=self._unload_platforms)
+
+        async def _unload_platforms(self, _entry: Any, _plats: Any) -> bool:
+            return True
+
+    async def _dummy_stop() -> None:
+        return None
+
+    hub.async_stop = _dummy_stop  # type: ignore[method-assign]
+    sess_running = OnboardingSession(
+        ble_address="00:24:E4:AA:BB:41",
+        stage="provisioning",
+        task=SimpleNamespace(done=lambda: False),  # type: ignore[arg-type]
+    )
+    mgr.sessions["00:24:E4:AA:BB:41"] = sess_running
+    uh1 = _UnloadHass(entry, mgr)
+    asyncio.run(async_unload_entry(uh1, entry))  # type: ignore[arg-type]
+    assert ONBOARDING_MANAGER_KEY in uh1.data
+
+    sess_running.stage = "complete"
+    sess_running.task = SimpleNamespace(done=lambda: True)  # type: ignore[arg-type]
+    uh2 = _UnloadHass(entry, mgr)
+    asyncio.run(async_unload_entry(uh2, entry))  # type: ignore[arg-type]
+    assert ONBOARDING_MANAGER_KEY not in uh2.data

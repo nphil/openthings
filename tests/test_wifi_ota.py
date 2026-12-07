@@ -214,7 +214,7 @@ def test_wifi_ota_stage_offer_range_serve_and_verify(tmp_path: Path) -> None:
 
 
 def test_ble_exclude_sources_skips_failed_proxy() -> None:
-    addr = "00:24:E4:F1:9F:67"
+    addr = "00:24:E4:AA:BB:67"
 
     def _sdev(source: str, rssi: int, seen_at: float) -> SimpleNamespace:
         return SimpleNamespace(
@@ -275,7 +275,7 @@ def test_ble_exclude_sources_skips_failed_proxy() -> None:
 
 
 def test_wait_for_ble_device_fast_rssi_and_short_settle() -> None:
-    addr = "00:24:E4:F1:9F:67"
+    addr = "00:24:E4:AA:BB:67"
 
     def _sdev(source: str, rssi: int, seen_at: float) -> SimpleNamespace:
         return SimpleNamespace(

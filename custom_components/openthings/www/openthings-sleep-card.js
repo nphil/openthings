@@ -1,5 +1,5 @@
 import { OT_BRAND } from "./openthings-brand.js";
-import "./openthings-onboarding-wizard.js";
+import "./openthings-onboarding-wizard.js?v=0.2.1";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -68,6 +68,8 @@ function svgIco(name, size = 16) {
       return `<svg ${s}><path d="M3 18v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5"/><path d="M3 16h18"/><path d="M6 11V7a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v4"/></svg>`;
     case "upload":
       return `<svg ${s}><path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>`;
+    case "heart":
+      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>`;
     default:
       return `<svg ${s}><circle cx="12" cy="12" r="9"/></svg>`;
   }
@@ -280,7 +282,11 @@ export class OpenThingsSleepCard extends HTMLElement {
   }
 
   _openWizard(prefill = null) {
-    const wiz = this.shadowRoot?.querySelector(OT_BRAND.wizardTag);
+    let wiz = this.shadowRoot?.querySelector(OT_BRAND.wizardTag);
+    if (!wiz) {
+      this._render();
+      wiz = this.shadowRoot?.querySelector(OT_BRAND.wizardTag);
+    }
     if (wiz) {
       wiz.hass = this._hass;
       wiz.open(prefill);
@@ -300,7 +306,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   async _saveBedAssignment() {
     if (!this._hass || !this._selectedMac) return;
-    const root = this.shadowRoot;
+    const root = this.shadowRoot?.querySelector("#ot-card-root") || this.shadowRoot;
     const name = root.querySelector("#ot-bed-dev-name")?.value?.trim();
     const bedMode = root.querySelector("#ot-bed-mode-sel")?.value || "separate";
     const bedName = root.querySelector("#ot-bed-group-name")?.value?.trim();
@@ -395,47 +401,150 @@ export class OpenThingsSleepCard extends HTMLElement {
     `;
   }
 
+  _shortBedPersonName(member, bed) {
+    const uname = String(member?.user_name || "").trim();
+    const rawName = String(member?.name || "").trim();
+    if (uname && !/\bsleep\b|\bmat\b/i.test(uname) && uname.length <= 20) {
+      return uname;
+    }
+    let clean = rawName || uname || "Mat";
+    const bedPrefix = String(bed?.bed_name || "").trim();
+    if (bedPrefix && clean.toLowerCase().startsWith(bedPrefix.toLowerCase() + " ")) {
+      clean = clean.slice(bedPrefix.length).trim();
+    }
+    clean = clean
+      .replace(/(?:'s|\u2019s)\s+sleep\s+mat$/i, "")
+      .replace(/\s+sleep\s+mat$/i, "")
+      .replace(/(?:'s|\u2019s)\s+mat$/i, "")
+      .replace(/\s+mat$/i, "")
+      .trim();
+    return clean || rawName || uname || "Mat";
+  }
+
   _renderSharedBedStrip(dev, partner, bed) {
     if (!bed || !dev) return "";
     if (bed.layout !== "king" && bed.members?.length < 2) return "";
 
+    const stageConfig = {
+      deep: { label: "Deep", color: "#4338ca" },
+      rem: { label: "REM", color: "#8b5cf6" },
+      light: { label: "Light", color: "#0ea5e9" },
+      awake: { label: "Awake", color: "#f59e0b" },
+    };
+
     const renderSlot = (sideLabel, member, snap, emptySide) => {
       if (!member) {
         return `
-          <button class="ot-king-slot ot-king-empty" data-pair-side="${esc(emptySide)}">
-            <div>
-              <strong>${sideLabel}: Unpaired</strong>
-              <small>Click to pair partner Sleep Mat on this side</small>
+          <button type="button" class="ot-bed-half ot-bed-empty" data-pair-side="${esc(emptySide)}">
+            <div class="ot-bed-pillow ot-pillow-ghost">
+              <span class="ot-bed-person">${sideLabel} Side</span>
+              <span class="ot-bed-status">Open</span>
             </div>
-            <span class="ot-btn-inline">+ Pair Side</span>
+            <div class="ot-bed-mat ot-mat-ghost" aria-hidden="true"></div>
+            <div class="ot-bed-duvet ot-duvet-empty">
+              <span class="ot-btn-inline">+ Pair ${sideLabel} Side</span>
+            </div>
           </button>`;
       }
+
       const isSelected = member.mac === dev.mac;
-      const inBed = snap?.in_bed ?? member.in_bed;
-      const score = snap?.sleep_score ?? "--";
-      const hr = snap?.heart_rate ? `${Math.round(snap.heart_rate)} bpm` : "-- bpm";
+      const inBed = Boolean(snap?.in_bed ?? member.in_bed);
+      const stageRaw = String(snap?.sleep_stage || (inBed ? "awake" : "not_in_bed")).toLowerCase();
+      const stageMeta = !inBed
+        ? { label: "Away", color: "#64748b" }
+        : stageConfig[stageRaw] || { label: "In Bed", color: "#0ea5e9" };
+
+      const hrRaw = Number(snap?.heart_rate);
+      const hrVal = Number.isFinite(hrRaw) && hrRaw > 0 ? hrRaw : null;
+      const rrRaw = Number(snap?.respiratory_rate);
+      const rrVal = Number.isFinite(rrRaw) && rrRaw > 0 ? rrRaw : null;
+      const pressVal =
+        snap?.bladder_pressure !== null &&
+        snap?.bladder_pressure !== undefined &&
+        Number.isFinite(Number(snap.bladder_pressure))
+          ? Number(snap.bladder_pressure)
+          : null;
+      const tempVal =
+        snap?.mat_temperature !== null &&
+        snap?.mat_temperature !== undefined &&
+        Number.isFinite(Number(snap.mat_temperature))
+          ? Number(snap.mat_temperature)
+          : null;
+
+      const hrClamp = Math.max(42, Math.min(130, hrVal || 64));
+      const rrClamp = Math.max(8, Math.min(28, rrVal || 15));
+      const hrDur = (60 / hrClamp).toFixed(2);
+      const rrDur = (60 / rrClamp).toFixed(2);
+      const pressScale =
+        pressVal !== null ? Math.max(0.08, Math.min(1, (pressVal - 1000) / 11000)) : 0;
+
+      const shortName = this._shortBedPersonName(member, bed);
+      const wavePath =
+        "M0,15 L22,15 L30,15 L35,11 L40,19 L45,4 L51,25 L57,12 L64,15 L122,15 L130,15 L135,11 L140,19 L145,4 L151,25 L157,12 L164,15 L200,15";
+
+      const leftVital = inBed
+        ? `<span class="ot-vital-main num"><span class="ot-heart-ico">${svgIco("heart", 12)}</span><b>${hrVal !== null ? Math.round(hrVal) : "--"}</b><small>bpm</small></span>`
+        : `<span class="ot-vital-main muted num"><small>Press</small><b>${pressVal !== null ? Math.round(pressVal).toLocaleString() : "--"}</b></span>`;
+      const rightVital = inBed
+        ? rrVal !== null
+          ? `<span class="ot-vital-sub num"><b>${rrVal.toFixed(0)}</b><small>br/m</small></span>`
+          : pressVal !== null
+          ? `<span class="ot-vital-sub num"><small>Press</small><b>${Math.round(pressVal).toLocaleString()}</b></span>`
+          : ""
+        : tempVal !== null
+        ? `<span class="ot-vital-sub num">${tempVal.toFixed(1)}°C</span>`
+        : "";
+
+      const matTip = `Under-mattress horizontal chest mat (${sideLabel} side)${pressVal !== null ? `, pressure ${Math.round(pressVal)}` : ""}`;
+
       return `
-        <button class="ot-king-slot ${isSelected ? "active" : ""}" data-select-mac="${esc(member.mac)}">
-          <div class="ot-king-meta">
-            <span class="ot-slot-side">${sideLabel}</span>
-            <strong>${esc(member.name)}</strong>
-            <small class="num">${inBed ? "In Bed" : "Away"} · ${hr}</small>
+        <button
+          type="button"
+          class="ot-bed-half ${isSelected ? "active" : ""} ${inBed ? "occupied" : "away"}"
+          data-select-mac="${esc(member.mac)}"
+          style="--ot-stage-col:${stageMeta.color};--ot-hr-dur:${hrDur}s;--ot-rr-dur:${rrDur}s;--ot-press-scale:${pressScale.toFixed(3)};"
+          aria-pressed="${isSelected ? "true" : "false"}"
+        >
+          <div class="ot-bed-pillow">
+            <span class="ot-bed-person">${esc(shortName)}</span>
+            <span class="ot-bed-status ${inBed ? "live" : ""}"><i class="ot-pulse-dot"></i>${esc(stageMeta.label)}</span>
           </div>
-          <div class="ot-king-score num">${score}</div>
+          <div class="ot-bed-mat" title="${esc(matTip)}">
+            <div class="ot-mat-aura" aria-hidden="true"></div>
+            <svg class="ot-mat-wave" viewBox="0 0 200 28" preserveAspectRatio="none" aria-hidden="true">
+              ${
+                inBed
+                  ? `<path d="${wavePath}" fill="none" stroke="var(--ot-stage-col)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.22" />
+                     <path d="${wavePath}" fill="none" stroke="var(--ot-stage-col)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="56 144" class="ot-wave-glide" />`
+                  : `<line x1="0" y1="15" x2="200" y2="15" stroke="currentColor" stroke-width="1.4" stroke-dasharray="3 4" opacity="0.22" />`
+              }
+            </svg>
+            <div class="ot-press-bar" aria-hidden="true">
+              <div class="ot-press-fill"></div>
+            </div>
+          </div>
+          <div class="ot-bed-duvet">
+            ${leftVital}
+            ${rightVital}
+          </div>
         </button>`;
     };
 
     const byMac = {
-      [dev.mac]: { member: { mac: dev.mac, name: dev.name, bed_side: dev.bed_side, in_bed: dev.in_bed }, snap: this._data?.current },
+      [dev.mac]: { member: { mac: dev.mac, name: dev.name, user_name: dev.user_name, bed_side: dev.bed_side, in_bed: dev.in_bed }, snap: this._data?.current },
       ...(partner ? { [partner.mac]: { member: partner, snap: partner.current } } : {}),
     };
     const leftObj = bed.left_mac ? byMac[bed.left_mac] : null;
     const rightObj = bed.right_mac ? byMac[bed.right_mac] : null;
 
     return `
-      <div class="ot-king-strip">
-        ${renderSlot("Left", leftObj?.member, leftObj?.snap, "left")}
-        ${renderSlot("Right", rightObj?.member, rightObj?.snap, "right")}
+      <div class="ot-bed-hero" role="region" aria-label="Shared bed live view">
+        <div class="ot-bed-headboard" aria-hidden="true"></div>
+        <div class="ot-bed-mattress">
+          ${renderSlot("Left", leftObj?.member, leftObj?.snap, "left")}
+          ${renderSlot("Right", rightObj?.member, rightObj?.snap, "right")}
+        </div>
+        <div class="ot-bed-footboard" aria-hidden="true"></div>
       </div>
     `;
   }
@@ -772,7 +881,10 @@ export class OpenThingsSleepCard extends HTMLElement {
       ];
       body = `
         <div class="ot-panel">
-          <h4>Sleep Mat Hardware Controls</h4>
+          <div class="ot-panel-head">
+            <h4>Sleep Mat Hardware Controls</h4>
+            <span class="ot-model-badge num">${esc(curFull.model_code || "WSM02")}${curFull.firmware_version ? ` · v${esc(curFull.firmware_version)}` : ""}</span>
+          </div>
           ${this._hwNotice ? `<div class="ot-alert-mini">${esc(this._hwNotice)}</div>` : ""}
           <div class="ot-hw-list">
             ${hwDefs
@@ -928,6 +1040,10 @@ export class OpenThingsSleepCard extends HTMLElement {
         <div class="ot-panel num">
           <h4>Hardware & Firmware</h4>
           <div class="ot-kv-list">
+            <div><span>Model</span><strong>${esc(curFull.model_label || "Sleep / Sleep Analyzer (WSM02)")}</strong></div>
+            <div><span>Hardware Model</span><strong>${esc(curFull.model_code || (curFull.model ? `ID-${curFull.model}` : "--"))}${curFull.model ? ` (PID ${esc(curFull.model)})` : ""}</strong></div>
+            ${curFull.bootloader_version !== null && curFull.bootloader_version !== undefined ? `<div><span>Bootloader</span><strong>BL${esc(curFull.bootloader_version)}</strong></div>` : ""}
+            ${curFull.mfg_id ? `<div><span>Hardware ID</span><strong>${esc(curFull.mfg_id)}</strong></div>` : ""}
             <div><span>Wi-Fi MAC</span><strong>${esc(curFull.mac || "--")}</strong></div>
             <div><span>Bluetooth MAC</span><strong>${esc(curFull.ble_mac || "--")}</strong></div>
             <div><span>Firmware</span><strong>v${esc(curFull.firmware_version ?? "--")}</strong></div>
@@ -961,19 +1077,11 @@ export class OpenThingsSleepCard extends HTMLElement {
     `;
   }
 
-  _bindEvents() {
-    const root = this.shadowRoot;
-    if (!root) return;
-
-    const wiz = root.querySelector(OT_BRAND.wizardTag);
-    if (wiz) {
-      wiz.hass = this._hass;
-      wiz.addEventListener("mat-onboarded", () => this._fetchData(true));
-      wiz.addEventListener("open-importer", (ev) => {
-        if (ev.detail?.mac) this._selectedMac = ev.detail.mac;
-        this._openDrawer("import", "ha");
-      });
+  _bindEvents(root = null) {
+    if (!root) {
+      root = this.shadowRoot?.querySelector("#ot-card-root") || this.shadowRoot;
     }
+    if (!root) return;
 
     root.querySelectorAll('[data-action="open-wizard"]').forEach((el) => {
       el.addEventListener("click", () => {
@@ -1187,7 +1295,8 @@ export class OpenThingsSleepCard extends HTMLElement {
          </div>`
       : `${this._renderSharedBedStrip(dev, partner, bed)}${this._renderNightDashboard()}`;
 
-    this.shadowRoot.innerHTML = `
+    if (!this.shadowRoot.querySelector("#ot-card-root")) {
+      this.shadowRoot.innerHTML = `
       <style>
         :host {
           display: block;
@@ -1236,19 +1345,254 @@ export class OpenThingsSleepCard extends HTMLElement {
           background: var(--ot-surface); color: var(--ot-fg); cursor: pointer;
           display: inline-flex; align-items: center; justify-content: center;
         }
-        .ot-king-strip { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-        .ot-king-slot {
-          display: flex; justify-content: space-between; align-items: center; gap: 10px;
-          padding: 12px 14px; border-radius: 12px; text-align: left; cursor: pointer;
-          background: var(--ot-surface); border: 1px solid var(--ot-border); color: var(--ot-fg);
+        .ot-panel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .ot-model-badge {
+          font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px;
+          background: var(--ot-bg); border: 1px solid var(--ot-border); color: var(--ot-muted); white-space: nowrap;
         }
-        .ot-king-slot.active { border-color: var(--ot-accent); }
-        .ot-king-empty { border-style: dashed; color: var(--ot-muted); }
-        .ot-king-empty strong { color: var(--ot-fg); display: block; }
-        .ot-king-empty small { display: block; margin-top: 2px; line-height: 1.35; }
-        .ot-king-meta { display: flex; flex-direction: column; gap: 2px; }
-        .ot-slot-side { font-size: 11px; font-weight: 700; color: var(--ot-muted); text-transform: uppercase; letter-spacing: 0.04em; }
-        .ot-king-score { font-size: 24px; font-weight: 800; color: var(--ot-accent); }
+        .ot-bed-hero {
+          border-radius: 16px;
+          border: 1px solid var(--ot-border);
+          background: color-mix(in srgb, var(--ot-surface) 88%, var(--ot-bg));
+          overflow: hidden;
+          display: flex;
+          flex-direction: column;
+        }
+        .ot-bed-headboard {
+          height: 11px;
+          background: color-mix(in srgb, var(--ot-fg) 6%, var(--ot-surface));
+          border-bottom: 1px solid var(--ot-border);
+        }
+        .ot-bed-footboard {
+          height: 8px;
+          background: color-mix(in srgb, var(--ot-fg) 5%, var(--ot-surface));
+          border-top: 1px solid var(--ot-border);
+        }
+        .ot-bed-mattress {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          min-height: 248px;
+          position: relative;
+        }
+        .ot-bed-mattress::after {
+          content: "";
+          position: absolute;
+          top: 12px;
+          bottom: 12px;
+          left: 50%;
+          border-left: 1px dashed color-mix(in srgb, var(--ot-fg) 14%, transparent);
+          pointer-events: none;
+        }
+        .ot-bed-half {
+          appearance: none;
+          border: none;
+          background: transparent;
+          color: var(--ot-fg);
+          font-family: inherit;
+          text-align: left;
+          cursor: pointer;
+          padding: 14px 14px 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 11px;
+          position: relative;
+          min-width: 0;
+          transition: background 220ms ease;
+        }
+        .ot-bed-half:hover {
+          background: color-mix(in srgb, var(--ot-fg) 3%, transparent);
+        }
+        .ot-bed-half:focus-visible {
+          outline: 2px solid var(--ot-accent);
+          outline-offset: -2px;
+        }
+        .ot-bed-half.active {
+          background: color-mix(in srgb, var(--ot-accent) 7%, var(--ot-bg));
+        }
+        .ot-bed-half.active::after {
+          content: "";
+          position: absolute;
+          bottom: 4px;
+          left: 50%;
+          transform: translateX(-50%);
+          width: 44px;
+          height: 3px;
+          border-radius: 999px;
+          background: var(--ot-accent);
+        }
+        .ot-bed-pillow {
+          background: var(--ot-bg);
+          border: 1px solid color-mix(in srgb, var(--ot-fg) 10%, var(--ot-border));
+          border-radius: 11px 11px 15px 15px;
+          padding: 10px 13px;
+          box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          min-width: 0;
+        }
+        .ot-pillow-ghost {
+          border-style: dashed;
+          box-shadow: none;
+          opacity: 0.72;
+        }
+        .ot-bed-person {
+          font-size: 14px;
+          font-weight: 700;
+          letter-spacing: -0.01em;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          min-width: 0;
+        }
+        .ot-bed-status {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          font-size: 11px;
+          font-weight: 600;
+          color: var(--ot-muted);
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .ot-bed-status.live {
+          color: var(--ot-stage-col, var(--ot-accent));
+        }
+        .ot-pulse-dot {
+          width: 6px;
+          height: 6px;
+          border-radius: 999px;
+          background: currentColor;
+          opacity: 0.45;
+          display: inline-block;
+        }
+        .ot-bed-half.occupied .ot-pulse-dot {
+          opacity: 1;
+          animation: ot-dot-pulse var(--ot-rr-dur, 4s) ease-in-out infinite;
+        }
+        .ot-bed-mat {
+          position: relative;
+          width: 100%;
+          height: 54px;
+          border-radius: 9px;
+          border: 1px dashed color-mix(in srgb, var(--ot-stage-col, #64748b) 30%, var(--ot-border));
+          background: color-mix(in srgb, var(--ot-bg) 62%, transparent);
+          overflow: hidden;
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          padding: 7px 10px 6px;
+        }
+        .ot-bed-half.occupied .ot-bed-mat {
+          border-style: solid;
+          border-color: color-mix(in srgb, var(--ot-stage-col, var(--ot-accent)) 44%, var(--ot-border));
+        }
+        .ot-mat-ghost {
+          opacity: 0.35;
+        }
+        .ot-mat-aura {
+          position: absolute;
+          inset: 0;
+          background: radial-gradient(ellipse at 50% 45%, color-mix(in srgb, var(--ot-stage-col, #0ea5e9) 22%, transparent), transparent 74%);
+          opacity: 0;
+          pointer-events: none;
+        }
+        .ot-bed-half.occupied .ot-mat-aura {
+          animation: ot-breathe var(--ot-rr-dur, 4s) ease-in-out infinite;
+        }
+        .ot-mat-wave {
+          width: 100%;
+          height: 28px;
+          position: relative;
+          z-index: 1;
+          display: block;
+          color: var(--ot-muted);
+        }
+        .ot-wave-glide {
+          animation: ot-wave-glide calc(var(--ot-hr-dur, 0.94s) * 2) linear infinite;
+        }
+        .ot-press-bar {
+          position: relative;
+          z-index: 1;
+          width: 100%;
+          height: 4px;
+          border-radius: 999px;
+          background: color-mix(in srgb, var(--ot-fg) 8%, transparent);
+          overflow: hidden;
+        }
+        .ot-press-fill {
+          width: 100%;
+          height: 100%;
+          border-radius: 999px;
+          background: color-mix(in srgb, var(--ot-stage-col, var(--ot-accent)) 72%, var(--ot-accent));
+          transform-origin: left center;
+          transform: scaleX(var(--ot-press-scale, 0));
+          transition: transform 650ms cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        .ot-bed-duvet {
+          margin-top: auto;
+          padding-top: 14px;
+          border-top: 1px solid color-mix(in srgb, var(--ot-fg) 7%, transparent);
+          display: flex;
+          align-items: baseline;
+          justify-content: space-between;
+          gap: 8px;
+          min-height: 54px;
+          min-width: 0;
+        }
+        .ot-duvet-empty {
+          justify-content: center;
+          align-items: center;
+        }
+        .ot-vital-main, .ot-vital-sub {
+          display: inline-flex;
+          align-items: baseline;
+          gap: 4px;
+          white-space: nowrap;
+        }
+        .ot-vital-main b { font-size: 16px; font-weight: 700; color: var(--ot-fg); }
+        .ot-vital-main small { font-size: 11px; color: var(--ot-muted); font-weight: 600; }
+        .ot-vital-main.muted b { font-size: 14px; color: var(--ot-muted); }
+        .ot-vital-sub { font-size: 12px; color: var(--ot-muted); }
+        .ot-vital-sub b { font-weight: 600; color: var(--ot-fg); }
+        .ot-vital-sub small { font-size: 10px; color: var(--ot-muted); }
+        .ot-heart-ico {
+          display: inline-flex;
+          align-items: center;
+          color: #f43f5e;
+          transform-origin: center;
+          animation: ot-heartbeat var(--ot-hr-dur, 0.94s) ease-in-out infinite;
+        }
+        @keyframes ot-heartbeat {
+          0%, 100% { transform: scale(1); opacity: 0.86; }
+          14% { transform: scale(1.26); opacity: 1; }
+          26% { transform: scale(0.96); opacity: 0.9; }
+          38% { transform: scale(1.12); opacity: 0.96; }
+          56% { transform: scale(1); opacity: 0.86; }
+        }
+        @keyframes ot-breathe {
+          0%, 100% { opacity: 0.28; transform: scale(0.98); }
+          50% { opacity: 0.72; transform: scale(1.02); }
+        }
+        @keyframes ot-wave-glide {
+          from { stroke-dashoffset: 200; }
+          to { stroke-dashoffset: 0; }
+        }
+        @keyframes ot-dot-pulse {
+          0%, 100% { opacity: 1; transform: scale(1); }
+          50% { opacity: 0.45; transform: scale(0.84); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .ot-bed-half.occupied .ot-pulse-dot,
+          .ot-bed-half.occupied .ot-mat-aura,
+          .ot-wave-glide,
+          .ot-heart-ico {
+            animation: none !important;
+          }
+          .ot-bed-half.occupied .ot-mat-aura { opacity: 0.45; }
+          .ot-press-fill { transition: none; }
+        }
         .ot-btn-inline { font-size: 12px; font-weight: 700; color: var(--ot-accent); white-space: nowrap; flex-shrink: 0; }
         .ot-night-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
         .ot-seg-inline { display: inline-flex; background: var(--ot-surface); border-radius: 10px; padding: 3px; border: 1px solid var(--ot-border); }
@@ -1364,19 +1708,45 @@ export class OpenThingsSleepCard extends HTMLElement {
         .ot-kv-list > div { display: flex; justify-content: space-between; padding: 6px 10px; border-radius: 8px; background: var(--ot-bg); }
         .ot-kv-list span { color: var(--ot-muted); }
         @media (max-width: 640px) {
-          .ot-hero-grid, .ot-king-strip, .ot-field-row, .ot-kv-list { grid-template-columns: 1fr; }
+          .ot-hero-grid, .ot-field-row, .ot-kv-list { grid-template-columns: 1fr; }
+          .ot-bed-mattress { min-height: 214px; }
+          .ot-bed-half { padding: 10px 9px 10px; gap: 8px; }
+          .ot-bed-pillow { padding: 8px 9px; border-radius: 9px 9px 12px 12px; }
+          .ot-bed-person { font-size: 13px; }
+          .ot-bed-status { font-size: 10px; gap: 4px; }
+          .ot-bed-mat { height: 46px; padding: 5px 8px; }
+          .ot-bed-duvet { padding-top: 10px; min-height: 42px; gap: 6px; }
+          .ot-vital-main b { font-size: 14px; }
           .ot-kpi-grid { grid-template-columns: 1fr 1fr; }
           .ot-score-box { flex-direction: column; align-items: flex-start; }
         }
       </style>
+      <div id="ot-card-root"></div>
+      <${OT_BRAND.wizardTag}></${OT_BRAND.wizardTag}>
+      `;
+      const wiz = this.shadowRoot.querySelector(OT_BRAND.wizardTag);
+      if (wiz) {
+        wiz.hass = this._hass;
+        wiz.addEventListener("mat-onboarded", () => this._fetchData(true));
+        wiz.addEventListener("open-importer", (ev) => {
+          if (ev.detail?.mac) this._selectedMac = ev.detail.mac;
+          this._openDrawer("import", "ha");
+        });
+      }
+    }
+
+    const wiz = this.shadowRoot.querySelector(OT_BRAND.wizardTag);
+    if (wiz) wiz.hass = this._hass;
+    const cardRoot = this.shadowRoot.querySelector("#ot-card-root");
+    if (!cardRoot) return;
+    cardRoot.innerHTML = `
       <div class="ot-card">
         ${this._renderHeader(dev, beds)}
         ${mainBody}
       </div>
       ${this._renderDrawer()}
-      <${OT_BRAND.wizardTag}></${OT_BRAND.wizardTag}>
     `;
-    this._bindEvents();
+    this._bindEvents(cardRoot);
   }
 }
 

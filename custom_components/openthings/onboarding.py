@@ -45,6 +45,8 @@ from .const import (
     DOMAIN,
     EVENT_ONBOARDING_UPDATE,
     FIRMWARE_DIR_NAME,
+    MODEL_CODES,
+    MODEL_LABELS,
     MODEL_WSM02,
     TARGET_YOW_FIRMWARE_VERSION,
     normalize_mac,
@@ -255,6 +257,8 @@ class OnboardingSession:
     auth_mode: str = ""
     current_fw: int | None = None
     target_fw: int = TARGET_YOW_FIRMWARE_VERSION
+    detected_model: int = MODEL_WSM02
+    mfg_id: str = ""
     bootloader_version: int | None = None
     needs_flash: bool = True
     flash_completed: bool = False
@@ -281,6 +285,11 @@ class OnboardingSession:
     resume_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     task: asyncio.Task[None] | None = field(default=None, repr=False)
 
+    @property
+    def running(self) -> bool:
+        """Return True while the onboarding background task is still running."""
+        return bool(self.task is not None and not self.task.done())
+
     def set_check(self, key: str, status: str, detail: str) -> None:
         self.checks[key] = {"status": status, "detail": detail}
         self.updated_at = time.time()
@@ -305,6 +314,10 @@ class OnboardingSession:
             "auth_mode": self.auth_mode,
             "current_fw": self.current_fw,
             "target_fw": self.target_fw,
+            "model": self.detected_model,
+            "model_code": MODEL_CODES.get(self.detected_model, f"ID-{self.detected_model}"),
+            "model_label": MODEL_LABELS.get(self.detected_model, f"Model {self.detected_model}"),
+            "mfg_id": self.mfg_id,
             "bootloader_version": self.bootloader_version,
             "needs_flash": self.needs_flash,
             "flash_completed": self.flash_completed,
@@ -322,7 +335,7 @@ class OnboardingSession:
             "error": self.error,
             "action_hint": self.action_hint,
             "warnings": list(self.warnings),
-            "running": bool(self.task is not None and not self.task.done()),
+            "running": self.running,
             "updated_at": round(self.updated_at, 2),
         }
 
@@ -466,6 +479,9 @@ class OpenThingsOnboardingManager:
         fw_ver = probe.get("firmware_version")
         target_ver = firmware.version if firmware else TARGET_YOW_FIRMWARE_VERSION
         needs_flash = not is_custom_firmware_ready(fw_ver, target_ver)
+        pid_raw = probe.get("pid")
+        pid = int(pid_raw) if isinstance(pid_raw, int) and pid_raw > 0 else MODEL_WSM02
+        mfg_id = str(probe.get("mfg_id") or "").strip()
 
         wifi_mac = normalize_mac(probe.get("mac") or derive_wifi_mac_from_ble(addr))
         return {
@@ -473,6 +489,10 @@ class OpenThingsOnboardingManager:
             "needs_auth": False,
             "ble_address": addr,
             "wifi_mac": wifi_mac,
+            "model": pid,
+            "model_code": MODEL_CODES.get(pid, f"ID-{pid}"),
+            "model_label": MODEL_LABELS.get(pid, f"Model {pid}"),
+            "mfg_id": mfg_id,
             "source": probe.get("source"),
             "rssi": probe.get("rssi"),
             "auth_mode": probe.get("auth_mode"),
@@ -627,6 +647,11 @@ class OpenThingsOnboardingManager:
             session.wifi_mac = normalize_mac(probe.get("mac") or session.wifi_mac)
             session.current_fw = probe.get("firmware_version")
             session.bootloader_version = probe.get("bootloader_version")
+            pid_raw = probe.get("pid")
+            if isinstance(pid_raw, int) and pid_raw > 0:
+                session.detected_model = pid_raw
+            if probe.get("mfg_id"):
+                session.mfg_id = str(probe["mfg_id"]).strip()
             if probe.get("secret"):
                 session.secret = str(probe["secret"])
 
@@ -693,7 +718,7 @@ class OpenThingsOnboardingManager:
                         last_emit_ts = now
                         self._emit_update(session)
 
-                reboot_sent_at = time.time()
+                reboot_sent_at = time.monotonic()
                 await async_flash_firmware(
                     self.hass,
                     session.ble_address,
@@ -708,7 +733,7 @@ class OpenThingsOnboardingManager:
                 session.flash_completed = True
                 session.flash_pct = 100.0
                 session.overall_pct = 68
-                reboot_sent_at = time.time() - 1.0
+                reboot_sent_at = time.monotonic() - 1.0
 
                 # ------------------------------------------------------------------
                 # Stage 3: Post-flash reboot (NOAUTH = automatic, kl_secret = replug)
@@ -731,12 +756,17 @@ class OpenThingsOnboardingManager:
                     await session.resume_event.wait()
                     if session.cancel_event.is_set():
                         raise asyncio.CancelledError
-                    reboot_sent_at = time.time() - 5.0
+                    reboot_sent_at = time.monotonic() - 5.0
 
                 stage = "waiting_reboot"
                 session.stage = "waiting_reboot"
                 session.status_label = "Waiting for mat to boot flashed firmware"
                 session.overall_pct = 72
+                session.set_check(
+                    "firmware_ready",
+                    "running",
+                    f"Flash streamed (100%); waiting for mat to boot v{session.target_fw}...",
+                )
                 self._emit_update(session)
 
                 post_probe = await async_probe_for_onboarding(
@@ -750,6 +780,12 @@ class OpenThingsOnboardingManager:
                     scan_wifi=False,
                 )
                 session.current_fw = post_probe.get("firmware_version")
+                if post_probe.get("bootloader_version") is not None:
+                    session.bootloader_version = post_probe.get("bootloader_version")
+                if isinstance(post_probe.get("pid"), int) and post_probe["pid"] > 0:
+                    session.detected_model = int(post_probe["pid"])
+                if post_probe.get("mfg_id"):
+                    session.mfg_id = str(post_probe["mfg_id"]).strip()
                 if post_probe.get("secret"):
                     session.secret = str(post_probe["secret"])
                 if not is_custom_firmware_ready(session.current_fw, session.target_fw):
@@ -822,7 +858,7 @@ class OpenThingsOnboardingManager:
                 CONF_MAC: session.wifi_mac,
                 CONF_BLE_MAC: normalize_mac(session.ble_address),
                 CONF_NAME: session.name,
-                CONF_MODEL: MODEL_WSM02,
+                CONF_MODEL: session.detected_model,
                 CONF_SECRET: session.secret,
                 CONF_KL_SECRET: session.kl_secret,
                 CONF_USER_ID: session.user_id,
@@ -875,6 +911,18 @@ class OpenThingsOnboardingManager:
                 if reg_dev is not None and reg_dev.area_id != target_area:
                     dev_reg.async_update_device(reg_dev.id, area_id=target_area)
                     session.area_id = target_area
+
+            new_hub, _ = _get_current_hub(self.hass)
+            if new_hub is not None and session.wifi_mac in new_hub.devices:
+                new_dev = new_hub.devices[session.wifi_mac]
+                new_dev.model = session.detected_model
+                if session.current_fw is not None:
+                    new_dev.firmware_version = int(session.current_fw)
+                if session.bootloader_version is not None:
+                    new_dev.bootloader_version = int(session.bootloader_version)
+                if session.mfg_id:
+                    new_dev.mfg_id = session.mfg_id
+                new_hub._schedule_save()
 
             session.set_check("hub_registered", "pass", f"Added '{session.name}' ({session.bed_name})")
 
@@ -931,10 +979,16 @@ class OpenThingsOnboardingManager:
                 session.set_check("wifi_provisioned", "fail", msg)
             elif code in {"auth_required", "auth_rejected"}:
                 session.set_check("auth_ready", "fail", msg)
-            elif stage == "flashing":
+            elif stage in {"flashing", "waiting_reboot", "waiting_replug"}:
                 session.set_check("firmware_ready", "fail", msg)
             else:
                 session.set_check("ble_reachable", "warn", msg)
+            for chk_key, chk_val in session.checks.items():
+                if chk_val.get("status") == "running":
+                    session.checks[chk_key] = {
+                        "status": "warn",
+                        "detail": "Interrupted before completion",
+                    }
             self._emit_update(session)
 
 

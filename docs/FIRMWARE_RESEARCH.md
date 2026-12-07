@@ -2,7 +2,7 @@
 
 This document captures the static analysis, dynamic BLE probing, ARM Cortex-M4 emulation, and live hardware telemetry studies behind OpenThings and the open-source **YOW v103** firmware patch set ([firmware/wsm02_v103/](../firmware/wsm02_v103/) and [wsm02_6201_map.json](../firmware/wsm02_v103/wsm02_6201_map.json)).
 
-> **Hardware notice:** This research applies to standalone Withings Sleep / Sleep Analyzer (`WSM02`) units on baseline firmware `v6201` (Bootloader 6) and shares architectural heritage with `WBS05` (`v1651`, BL6) and `SCT01` (`v1551`). Newer revisions that use Bootloader 8 (such as the 2022 `WBS05S`) are not compatible with BL6 patch recipes.
+> **Hardware & Testing Notice:** Live hardware verification in OpenThings covers **Withings Sleep / Sleep Analyzer (`WSM02`, model `63`, baseline `v6201`, Bootloader 6)** only. While `WSM02` shares architectural and BL6 heritage with `WBS05` (`v1651`) and `SCT01` (`v1551`), those sibling device handlers in OpenThings are protocol-parity implementations and have not yet been hardware-tested end-to-end. Newer hardware revisions that use Bootloader 8 (such as the 2022 `WBS05S`) are incompatible with BL6 patch recipes.
 
 ---
 

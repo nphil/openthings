@@ -58,10 +58,9 @@
 - **Built-in Withings Sleep Statistics Importer**:
   - Pull long-term sleep history from **Home Assistant's native Cloud `withings` integration** (`Cloud API + Recorder`), from **HA Recorder history**, or from an uploaded **Withings GDPR `.zip` / `sleep.csv` / `.json` export**.
   - Writes Home Assistant Long-Term Statistics strictly for live enabled OpenThings entities (zero orphaned statistics) and backfills the interactive 30-night Sleep Card.
-- **Multi-Device Support**:
-  - Withings Sleep / Sleep Analyzer (`WSM02`, model `63`) - full minute hypnogram, HR, RR, HRV RMSSD/SDNN, snoring, AHI, mat pressure/temperature, Sleep Score, Recovery Score, hardware controls.
-  - Withings Body+ Scale (`WBS05`, model `5`) - local weight, body fat, muscle mass, bone mass, hydration, temperature, pulse wave velocity.
-  - Withings Thermo (`SCT01`, model `70`) - local body and ambient temperature measurements.
+- **Tested Hardware & Compatibility**:
+  - **Verified End-to-End Hardware**: Withings Sleep / Sleep Analyzer (**`WSM02`**, model `63`, Bootloader 6) - end-to-end BLE onboarding, custom `v103` firmware flashing, dual-mat shared King bed pairing, and daily local HTTPS telemetry have been **tested only on `WSM02`** hardware.
+  - **Untested Protocol-Parity Models**: Withings Body+ Scale (**`WBS05`**, model `5`) and Withings Thermo (**`SCT01`**, model `70`) payload/entity handlers are included from shared WPP/HTTP protocol parity, but have **not yet been hardware-tested** inside OpenThings. Revisions using Bootloader 8 (such as newer `WBS05S`) are not supported by BL6 patches.
 - **Trivial Rebranding**: Core constants live in [const.py](custom_components/openthings/const.py) and [openthings-brand.js](custom_components/openthings/www/openthings-brand.js).
 
 ## Installation

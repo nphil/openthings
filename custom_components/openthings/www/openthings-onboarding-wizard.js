@@ -114,6 +114,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._unsubEvent = null;
     this._pollTimer = null;
     this._prefillContext = null;
+    this._lastScrolledStep = -1;
+    this._lastRenderedStep = -1;
     this._boundKeyDown = this._onKeyDown.bind(this);
   }
 
@@ -136,6 +138,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._probe = null;
     this._job = null;
     this._klSecret = "";
+    this._lastScrolledStep = -1;
+    this._lastRenderedStep = -1;
     this._prefillContext = prefill ? { ...prefill } : null;
     this._form = {
       name: prefill?.suggestedName || "",
@@ -159,6 +163,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   close() {
     this._open = false;
+    this._lastScrolledStep = -1;
+    this._lastRenderedStep = -1;
     window.removeEventListener("keydown", this._boundKeyDown);
     this._stopPolling();
     if (this._unsubEvent) {
@@ -434,14 +440,16 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     }
   }
 
-  _bindHandlers() {
-    const root = this.shadowRoot;
+  _bindShellHandlers(root) {
     if (!root) return;
-
     root.querySelector('[data-action="close"]')?.addEventListener("click", () => this.close());
     root.querySelector(".ot-backdrop")?.addEventListener("click", (ev) => {
       if (ev.target === ev.currentTarget) this.close();
     });
+  }
+
+  _bindBodyHandlers(root) {
+    if (!root) return;
 
     root.querySelector('[data-action="rescan"]')?.addEventListener("click", () => this._discover());
     root.querySelector("#ot-fw-upload")?.addEventListener("change", (ev) => {
@@ -692,6 +700,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     return `
       <div class="ot-summary-bar">
         <span>${svgIcon("check", 15)} MAC <strong class="num">${escHtml(p.wifi_mac || "")}</strong></span>
+        <span>Model <strong class="num">${escHtml(p.model_code || "WSM02")}${p.bootloader_version ? ` (BL${escHtml(p.bootloader_version)})` : ""}</strong></span>
         <span>${escHtml(authText)}</span>
         <span>${escHtml(needsFlashText)}</span>
       </div>
@@ -786,25 +795,92 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     `;
   }
 
-  _renderStepProgress() {
+  _checkIconHtml(status) {
+    if (status === "pass") return svgIcon("check", 16);
+    if (status === "running") return svgIcon("spin", 16);
+    if (status === "fail") return svgIcon("err", 16);
+    if (status === "warn") return svgIcon("warn", 16);
+    return `<span class="ot-dot"></span>`;
+  }
+
+  _formatCkptText(job) {
+    if (job.stage === "waiting_reboot") {
+      return `Checkpoint: v${job.target_fw || 103} streamed; verifying reboot...`;
+    }
+    if (job.flash_completed && job.stage !== "flashing") {
+      return `Checkpoint: custom v${job.target_fw || 103} firmware verified`;
+    }
+    return "";
+  }
+
+  _progressMeta(job) {
+    const uiMode =
+      job.stage === "action_needed" && job.action_needed
+        ? "action_needed"
+        : job.stage === "failed"
+        ? "failed"
+        : "running";
+    const flashVis =
+      job.stage === "flashing" || (job.bytes_total > 0 && !job.flash_completed) ? "1" : "0";
+    const errKey =
+      uiMode === "failed"
+        ? `${job.error_code || ""}:${job.error || ""}`
+        : uiMode === "action_needed"
+        ? `${job.action_needed?.kind || ""}:${job.action_needed?.title || ""}`
+        : "";
+    const runKey = job.running ? "1" : "0";
+    const gerrKey = this._error || "";
+    return { uiMode, flashVis, errKey, runKey, gerrKey };
+  }
+
+  _patchProgressInPlace(progView) {
     const job = this._job || {};
     const overall = Number(job.overall_pct || 0);
     const checks = job.checks || {};
 
+    const titleEl = progView.querySelector("#ot-prog-title");
+    if (titleEl) titleEl.textContent = job.status_label || "Setting up Sleep Mat";
+    const pctEl = progView.querySelector("#ot-prog-pct");
+    if (pctEl) pctEl.textContent = `${overall}%`;
+    const mainFill = progView.querySelector("#ot-prog-main-fill");
+    if (mainFill) mainFill.style.width = `${overall}%`;
+
+    const flashBytes = progView.querySelector("#ot-flash-bytes");
+    if (flashBytes) {
+      flashBytes.textContent = `${fmtBytes(job.bytes_sent)} / ${fmtBytes(job.bytes_total)} (${Number(job.flash_pct || 0).toFixed(1)}%)`;
+    }
+    const flashFill = progView.querySelector("#ot-flash-fill");
+    if (flashFill) flashFill.style.width = `${Number(job.flash_pct || 0)}%`;
+
+    CHECK_ORDER.forEach((item) => {
+      const row = progView.querySelector(`[data-check-key="${item.key}"]`);
+      if (!row) return;
+      const st = checks[item.key] || { status: "pending", detail: "Waiting" };
+      if (row.dataset.status !== st.status) {
+        row.dataset.status = st.status;
+        row.className = `ot-check-row st-${st.status}`;
+        const ico = row.querySelector(".ot-check-ico");
+        if (ico) ico.innerHTML = this._checkIconHtml(st.status);
+      }
+      const det = row.querySelector(".ot-check-detail");
+      if (det) det.textContent = st.detail || "";
+    });
+
+    const ckptEl = progView.querySelector("#ot-prog-ckpt");
+    if (ckptEl) ckptEl.textContent = this._formatCkptText(job);
+  }
+
+  _renderStepProgress() {
+    const job = this._job || {};
+    const overall = Number(job.overall_pct || 0);
+    const checks = job.checks || {};
+    const meta = this._progressMeta(job);
+
     const checksHtml = CHECK_ORDER.map((item) => {
       const st = checks[item.key] || { status: "pending", detail: "Waiting" };
-      const icon =
-        st.status === "pass"
-          ? svgIcon("check", 16)
-          : st.status === "running"
-          ? svgIcon("spin", 16)
-          : st.status === "fail"
-          ? svgIcon("err", 16)
-          : st.status === "warn"
-          ? svgIcon("warn", 16)
-          : `<span class="ot-dot"></span>`;
+      const icon = this._checkIconHtml(st.status);
       return `
-        <div class="ot-check-row st-${escHtml(st.status)}">
+        <div class="ot-check-row st-${escHtml(st.status)}" data-check-key="${escHtml(item.key)}" data-status="${escHtml(st.status)}">
           <span class="ot-check-ico">${icon}</span>
           <span class="ot-check-label">${escHtml(item.label)}</span>
           <span class="ot-check-detail">${escHtml(st.detail || "")}</span>
@@ -813,18 +889,18 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     }).join("");
 
     const flashBar =
-      job.stage === "flashing" || (job.bytes_total > 0 && !job.flash_completed)
-        ? `<div class="ot-flash-box">
+      meta.flashVis === "1"
+        ? `<div id="ot-flash-box" class="ot-flash-box">
              <div class="ot-bar-head">
                <span>Bluetooth Firmware Stream</span>
-               <span class="num">${fmtBytes(job.bytes_sent)} / ${fmtBytes(job.bytes_total)} (${Number(job.flash_pct || 0).toFixed(1)}%)</span>
+               <span id="ot-flash-bytes" class="num">${fmtBytes(job.bytes_sent)} / ${fmtBytes(job.bytes_total)} (${Number(job.flash_pct || 0).toFixed(1)}%)</span>
              </div>
-             <div class="ot-progress-track"><div class="ot-progress-fill" style="width:${Number(job.flash_pct || 0)}%"></div></div>
+             <div class="ot-progress-track"><div id="ot-flash-fill" class="ot-progress-fill" style="width:${Number(job.flash_pct || 0)}%"></div></div>
            </div>`
         : "";
 
     const actionCard =
-      job.stage === "action_needed" && job.action_needed
+      meta.uiMode === "action_needed"
         ? `<div class="ot-alert ot-alert-warn">
              <div class="ot-alert-head">${svgIcon("warn", 20)} <strong>${escHtml(job.action_needed.title)}</strong></div>
              <p>${escHtml(job.action_needed.detail)}</p>
@@ -833,7 +909,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         : "";
 
     const errorCard =
-      job.stage === "failed"
+      meta.uiMode === "failed"
         ? `<div class="ot-alert ot-alert-err">
              <div class="ot-alert-head">${svgIcon("err", 20)} <strong>${escHtml(job.error || "Setup failed")}</strong></div>
              <p>${escHtml(job.action_hint || "")}</p>
@@ -853,21 +929,31 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         : "";
 
     return `
-      <div class="ot-prog-header">
-        <div>
-          <h3>${escHtml(job.status_label || "Setting up Sleep Mat")}</h3>
-          <p class="ot-muted-text">${escHtml(this._form.name || this._selectedAddr)} · ${escHtml(this._form.bedMode === "shared" ? `${this._form.bedName} (${this._form.bedSide})` : this._form.bedName)}</p>
+      <div id="ot-prog-view" class="ot-prog-view"
+        data-ui-mode="${escHtml(meta.uiMode)}"
+        data-flash-vis="${escHtml(meta.flashVis)}"
+        data-err-key="${escHtml(meta.errKey)}"
+        data-run-key="${escHtml(meta.runKey)}"
+        data-gerr-key="${escHtml(meta.gerrKey)}">
+        <div class="ot-prog-header">
+          <div>
+            <h3 id="ot-prog-title">${escHtml(job.status_label || "Setting up Sleep Mat")}</h3>
+            <p id="ot-prog-sub" class="ot-muted-text">${escHtml(this._form.name || this._selectedAddr)} · ${escHtml(this._form.bedMode === "shared" ? `${this._form.bedName} (${this._form.bedSide})` : this._form.bedName)}</p>
+          </div>
+          <div class="ot-pct-stack">
+            <span id="ot-prog-pct" class="ot-pct-big num">${overall}%</span>
+            <span class="ot-pct-lbl">Overall setup</span>
+          </div>
         </div>
-        <span class="ot-pct-big num">${overall}%</span>
-      </div>
-      <div class="ot-progress-track ot-progress-main"><div class="ot-progress-fill" style="width:${overall}%"></div></div>
-      ${flashBar}
-      ${actionCard}
-      ${errorCard}
-      <div class="ot-checks-list">${checksHtml}</div>
-      <div class="ot-foot">
-        <span class="ot-muted-text num">${job.flash_completed ? "Checkpoint: custom v103 firmware verified" : ""}</span>
-        ${job.running ? `<button class="ot-btn ot-btn-ghost" data-action="cancel-setup">Cancel</button>` : ""}
+        <div class="ot-progress-track ot-progress-main"><div id="ot-prog-main-fill" class="ot-progress-fill" style="width:${overall}%"></div></div>
+        ${flashBar}
+        ${actionCard}
+        ${errorCard}
+        <div class="ot-checks-list">${checksHtml}</div>
+        <div class="ot-foot">
+          <span id="ot-prog-ckpt" class="ot-muted-text num">${escHtml(this._formatCkptText(job))}</span>
+          ${job.running ? `<button class="ot-btn ot-btn-ghost" data-action="cancel-setup">Cancel</button>` : ""}
+        </div>
       </div>
     `;
   }
@@ -895,32 +981,24 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     if (!this.shadowRoot) return;
     if (!this._open) {
       this.shadowRoot.innerHTML = "";
+      this._lastScrolledStep = -1;
+      this._lastRenderedStep = -1;
       return;
     }
 
     const steps = ["Find Mat", "Pre-flight", "Placement & Wi-Fi", "Install", "Done"];
-    const stepperHtml = steps
-      .map(
-        (label, i) => `
-          <div class="ot-step ${i === this._step ? "active" : i < this._step ? "done" : ""}">
-            <span class="ot-step-num num">${i + 1}</span>
-            <span>${label}</span>
-          </div>`
-      )
-      .join("");
+    if (!this.shadowRoot.querySelector(".ot-dialog")) {
+      const stepperHtml = steps
+        .map(
+          (label, i) => `
+            <div class="ot-step ${i === this._step ? "active" : i < this._step ? "done" : ""}" data-step-idx="${i}">
+              <span class="ot-step-num num">${i + 1}</span>
+              <span>${label}</span>
+            </div>`
+        )
+        .join("");
 
-    const bodyHtml =
-      this._step === 0
-        ? this._renderStepDiscover()
-        : this._step === 1
-        ? this._renderStepPreflight()
-        : this._step === 2
-        ? this._renderStepPlacement()
-        : this._step === 3
-        ? this._renderStepProgress()
-        : this._renderStepComplete();
-
-    this.shadowRoot.innerHTML = `
+      this.shadowRoot.innerHTML = `
       <style>
         :host {
           --ot-bg: var(--card-background-color, #ffffff);
@@ -958,6 +1036,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         .ot-dlg-head {
           display: flex; align-items: center; justify-content: space-between;
           padding: 16px 20px; border-bottom: 1px solid var(--ot-border);
+          flex-shrink: 0;
         }
         .ot-dlg-title { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
         .ot-icon-btn {
@@ -969,10 +1048,12 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         .ot-stepper {
           display: flex; gap: 6px; padding: 10px 20px;
           background: var(--ot-surface); border-bottom: 1px solid var(--ot-border);
-          overflow-x: auto;
+          overflow-x: auto; flex-shrink: 0;
+          -webkit-overflow-scrolling: touch; touch-action: pan-x; scrollbar-width: none;
         }
+        .ot-stepper::-webkit-scrollbar { display: none; }
         .ot-step {
-          display: inline-flex; align-items: center; gap: 6px;
+          display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
           font-size: 12px; font-weight: 600; color: var(--ot-muted);
           padding: 4px 10px; border-radius: 999px; white-space: nowrap;
         }
@@ -985,7 +1066,12 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         }
         .ot-step.active .ot-step-num { background: var(--ot-accent-solid); color: #fff; }
         .ot-step.done .ot-step-num { background: var(--ot-ok); color: #fff; }
-        .ot-dlg-body { padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+        .ot-dlg-body {
+          flex: 1 1 auto; min-height: 0;
+          padding: 20px; overflow-y: auto;
+          -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+          display: flex; flex-direction: column; gap: 16px;
+        }
         h3 { margin: 0 0 4px; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
         h4 { margin: 0 0 12px; font-size: 14px; font-weight: 700; }
         p { margin: 0; line-height: 1.5; font-size: 13px; }
@@ -1036,12 +1122,13 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         .ot-path-title { font-size: 13px; font-weight: 700; }
         .ot-alert {
           border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 8px;
-          border: 1px solid var(--ot-border); background: var(--ot-surface);
+          border: 1px solid var(--ot-border); background: var(--ot-surface); flex-shrink: 0;
         }
         .ot-alert-info { border-color: var(--ot-accent); }
         .ot-alert-warn { border-color: var(--ot-warn); }
         .ot-alert-err { border-color: var(--ot-err); }
         .ot-alert-head { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+        .ot-alert-head svg, .ot-check-ico svg, .ot-summary-bar svg { flex-shrink: 0; }
         .ot-summary-bar {
           display: flex; flex-wrap: wrap; gap: 12px; padding: 10px 14px;
           border-radius: 10px; background: var(--ot-surface); font-size: 12px;
@@ -1074,16 +1161,19 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
           background: var(--ot-bg); color: var(--ot-fg); font-weight: 600; font-size: 12px; cursor: pointer;
         }
         .ot-seg button.active { background: var(--ot-accent-solid); color: #fff; border-color: var(--ot-accent-solid); }
-        .ot-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 4px; }
+        .ot-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 4px; flex-shrink: 0; }
         .ot-foot-left { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
-        .ot-prog-header { display: flex; justify-content: space-between; align-items: center; }
+        .ot-prog-view { display: flex; flex-direction: column; gap: 16px; }
+        .ot-prog-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-shrink: 0; }
+        .ot-pct-stack { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.05; flex-shrink: 0; }
         .ot-pct-big { font-size: 24px; font-weight: 800; color: var(--ot-accent); }
-        .ot-progress-track { width: 100%; height: 8px; border-radius: 999px; background: var(--ot-surface); overflow: hidden; border: 1px solid var(--ot-border); }
+        .ot-pct-lbl { font-size: 11px; font-weight: 600; color: var(--ot-muted); margin-top: 2px; white-space: nowrap; }
+        .ot-progress-track { width: 100%; height: 8px; border-radius: 999px; background: var(--ot-surface); overflow: hidden; border: 1px solid var(--ot-border); flex-shrink: 0; }
         .ot-progress-main { height: 11px; }
         .ot-progress-fill { height: 100%; background: var(--ot-accent); transition: width 260ms ease-out; }
-        .ot-flash-box { padding: 10px 12px; border-radius: 10px; background: var(--ot-surface); display: flex; flex-direction: column; gap: 6px; }
-        .ot-bar-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
-        .ot-checks-list { display: flex; flex-direction: column; gap: 6px; }
+        .ot-flash-box { padding: 10px 12px; border-radius: 10px; background: var(--ot-surface); display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+        .ot-bar-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; gap: 8px; }
+        .ot-checks-list { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
         .ot-check-row {
           display: grid; grid-template-columns: 20px 1fr auto; align-items: center; gap: 10px;
           padding: 8px 10px; border-radius: 8px; background: var(--ot-surface); font-size: 12px;
@@ -1107,6 +1197,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         .ot-spin { animation: ot-rot 0.9s linear infinite; }
         @keyframes ot-rot { to { transform: rotate(360deg); } }
         @media (max-width: 560px) {
+          .ot-stepper { padding: 8px 12px; gap: 4px; }
+          .ot-step { padding: 4px 8px; font-size: 11px; }
           .ot-field-row, .ot-retry-wifi { grid-template-columns: 1fr; }
           .ot-check-row { grid-template-columns: 20px 1fr; }
           .ot-check-detail { grid-column: 2; text-align: left; }
@@ -1119,14 +1211,67 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
             <button class="ot-icon-btn" data-action="close" aria-label="Close">${svgIcon("close", 18)}</button>
           </div>
           <div class="ot-stepper">${stepperHtml}</div>
-          <div class="ot-dlg-body">
-            ${this._error ? `<div class="ot-alert ot-alert-err"><div class="ot-alert-head">${svgIcon("err", 18)} <strong>Error</strong></div><p>${escHtml(this._error)}</p></div>` : ""}
-            ${bodyHtml}
-          </div>
+          <div class="ot-dlg-body"></div>
         </div>
       </div>
+      `;
+      this._bindShellHandlers(this.shadowRoot);
+    }
+
+    // Update stepper active/done states in-place without destroying scroll position.
+    this.shadowRoot.querySelectorAll(".ot-stepper .ot-step").forEach((el) => {
+      const idx = Number(el.getAttribute("data-step-idx"));
+      el.classList.toggle("active", idx === this._step);
+      el.classList.toggle("done", idx < this._step);
+    });
+    if (this._step !== this._lastScrolledStep) {
+      this._lastScrolledStep = this._step;
+      const activeStep = this.shadowRoot.querySelector(".ot-stepper .ot-step.active");
+      if (activeStep?.scrollIntoView) {
+        activeStep.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      }
+    }
+
+    const bodyEl = this.shadowRoot.querySelector(".ot-dlg-body");
+    if (!bodyEl) return;
+
+    // Fast path during Step 3 live updates: mutate in-place so vertical scroll & touch swipes never reset.
+    if (this._step === 3) {
+      const existingProg = bodyEl.querySelector("#ot-prog-view");
+      const meta = this._progressMeta(this._job || {});
+      if (
+        existingProg &&
+        existingProg.dataset.uiMode === meta.uiMode &&
+        existingProg.dataset.flashVis === meta.flashVis &&
+        existingProg.dataset.errKey === meta.errKey &&
+        existingProg.dataset.runKey === meta.runKey &&
+        existingProg.dataset.gerrKey === meta.gerrKey
+      ) {
+        this._patchProgressInPlace(existingProg);
+        return;
+      }
+    }
+
+    const bodyHtml =
+      this._step === 0
+        ? this._renderStepDiscover()
+        : this._step === 1
+        ? this._renderStepPreflight()
+        : this._step === 2
+        ? this._renderStepPlacement()
+        : this._step === 3
+        ? this._renderStepProgress()
+        : this._renderStepComplete();
+
+    const prevScrollTop = bodyEl.scrollTop;
+    const sameStep = this._step === this._lastRenderedStep;
+    bodyEl.innerHTML = `
+      ${this._error ? `<div class="ot-alert ot-alert-err"><div class="ot-alert-head">${svgIcon("err", 18)} <strong>Error</strong></div><p>${escHtml(this._error)}</p></div>` : ""}
+      ${bodyHtml}
     `;
-    this._bindHandlers();
+    this._bindBodyHandlers(bodyEl);
+    this._lastRenderedStep = this._step;
+    bodyEl.scrollTop = sameStep ? prevScrollTop : 0;
   }
 }
 

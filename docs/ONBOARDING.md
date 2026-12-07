@@ -4,6 +4,8 @@ OpenThings provides a frictionless Bluetooth onboarding wizard directly inside t
 
 ## 1. Prerequisites
 
+> **Tested Hardware Scope:** End-to-end BLE onboarding, automated `v103` custom firmware flashing, and local HTTPS sync have been **tested and verified only on Withings Sleep / Sleep Analyzer (`WSM02`, model `63`, Bootloader 6)** hardware.
+
 - **Home Assistant Bluetooth Integration**: Built-in/USB Bluetooth adapter configured in Home Assistant, or an optional ESPHome Bluetooth Proxy (`active: true`) within room range of the mat.
 - **2.4 GHz Wi-Fi SSID**: Withings WSM02 hardware only supports 2.4 GHz 802.11b/g/n networks (do not select a 5 GHz-only SSID).
 - **Local Network Reachability**: Your Home Assistant LAN IP and ports `8445` (HTTPS) / `8085` (HTTP) must be reachable from the mat's Wi-Fi subnet (if using Home Assistant Container/Docker, use `network_mode: host` or publish both ports).

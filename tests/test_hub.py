@@ -13,7 +13,9 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from custom_components.openthings.const import MODEL_WBS05, MODEL_WSM02
+from custom_components.openthings.entity import OpenThingsEntity
 from custom_components.openthings.hub import OpenThingsHub
+from custom_components.openthings.websocket_api import _serialize_device_summary
 
 
 TEST_MAC = "aa:bb:cc:dd:ee:66"
@@ -474,3 +476,103 @@ def test_pending_command_and_wifi_onboarding_translations(tmp_path: Path) -> Non
     assert s_data == t_data
     assert "discover_ble" in s_data["options"]["step"]["init"]["menu_options"]
     assert "user" in s_data["config"]["step"]
+
+
+def test_model_metadata_storage_device_info_and_summary(tmp_path: Path) -> None:
+    async def _run() -> None:
+        hub = OpenThingsHub(
+            None,
+            lan_host="127.0.0.1",
+            tls_port=0,
+            http_port=0,
+            enable_http=True,
+            certs_dir=tmp_path / "certs",
+            device_configs=[
+                {
+                    "mac": TEST_MAC,
+                    "ble_mac": "AA:BB:CC:DD:EE:67",
+                    "name": "Bedroom Sleep Mat",
+                    "model": MODEL_WSM02,
+                    "secret": TEST_SECRET,
+                    "user_id": 42,
+                    "user_name": "Alex",
+                }
+            ],
+        )
+        await hub.async_start()
+        try:
+            async def _post_http(path: str, params: dict[str, object]) -> dict[str, object]:
+                body = urlencode(params).encode("ascii")
+                reader, writer = await asyncio.open_connection("127.0.0.1", hub.bound_http_port)
+                try:
+                    req = (
+                        f"POST {path} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1\r\n"
+                        f"Content-Type: application/x-www-form-urlencoded\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: keep-alive\r\n\r\n"
+                    ).encode("ascii") + body
+                    writer.write(req)
+                    await writer.drain()
+                    await reader.readline()
+                    headers: dict[str, str] = {}
+                    while True:
+                        line = await reader.readline()
+                        if line in (b"\r\n", b"\n", b""):
+                            break
+                        k, _, v = line.decode("ascii").partition(":")
+                        headers[k.strip().lower()] = v.strip()
+                    raw = await reader.readexactly(int(headers["content-length"]))
+                    return json.loads(raw.decode("utf-8"))
+                finally:
+                    writer.close()
+
+            r_once = await _post_http("/once", {"action": "get"})
+            once = r_once["body"]["once"]
+            digest = hashlib.sha256(f"{TEST_MAC}:{TEST_SECRET}:{once}".encode()).hexdigest()
+            r_sess = await _post_http(
+                "/session",
+                {
+                    "action": "new",
+                    "auth": TEST_MAC,
+                    "hash": digest,
+                    "currentfw": 103,
+                    "hashmethod": "sha256",
+                    "mfgid": "wsm02-mfg-001",
+                    "model": MODEL_WSM02,
+                },
+            )
+            sid = r_sess["body"]["sessionid"]
+            await _post_http(
+                "/v2/measure",
+                {
+                    "action": "storewamhf",
+                    "sessionid": sid,
+                    "measuregrps": json.dumps([{"model": MODEL_WSM02, "date": 1796605560, "measures": []}]),
+                },
+            )
+        finally:
+            await hub.async_stop()
+
+        dev = hub.devices[TEST_MAC]
+        dev.bootloader_version = 6
+        assert dev.model == MODEL_WSM02
+        assert dev.mfg_id == "wsm02-mfg-001"
+
+        stored = dev.to_storage_dict()
+        assert stored["model"] == MODEL_WSM02
+        assert stored["bootloader_version"] == 6
+        assert stored["mfg_id"] == "wsm02-mfg-001"
+
+        summary = _serialize_device_summary(dev)
+        assert summary["model"] == MODEL_WSM02
+        assert summary["model_code"] == "WSM02"
+        assert summary["bootloader_version"] == 6
+        assert summary["mfg_id"] == "wsm02-mfg-001"
+
+        ent = OpenThingsEntity(hub, TEST_MAC, "heart_rate")
+        info = ent.device_info
+        assert info["model_id"] == "WSM02"
+        assert info["hw_version"] == "BL6"
+
+    asyncio.run(_run())
