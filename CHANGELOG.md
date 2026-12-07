@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+### Fixes & Improvements
+- **Sculpted Vector Bed Hero & Chest Mats**: Replaced the rectangular bed strip with a dual-theme vector King/Single bed illustration showing 3D pillows, curved duvet folds, horizontal quilted `WSM02` chest mats with live bladder pressure fill and HR/RR/snore animations, clean side-selector pills, and removed uninformative MCU die temperature from the Bed Hero.
+- **Home Assistant Person Linking & Pillow Portraits**: Added optional `person.*` entity linking across the Onboarding Wizard, Sleep Card settings drawer (`Bed & Area`), integration Options Flow, and binary sensor attributes, rendering crisp circular profile portraits (or monogram fallback) directly on each bed pillow.
+- **Aligned Sleep Stages & Intuitive Trend View**: Added segmented bar spacing with a color-swatched 2x2 stage grid (Deep, REM, Light, Awake with %), formatted sleep-onset latency in hours/minutes, hid the Recent Nights box until at least 2 nights exist, and fixed trend bars to use tier colors, scores, averages, and tap-to-scroll selection.
+- **Telemetry Fallbacks & Hypnogram Outlier Filtering**: Added a reverse-scan fallback in `SleepEngine.current_snapshot()` so `storewamhf` updates preserve `mat_temperature`, `mic_rms`, and `bladder_pressure`, and gated `get_night_detail()` series through HR/RR/HRV validators to prevent corrupted `0` / `4241` vertical spikes.
+
 ## 0.2.1
 
 ### Fixes & Improvements

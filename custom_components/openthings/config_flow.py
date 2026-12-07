@@ -10,6 +10,7 @@ import voluptuous as vol
 from homeassistant.components.network import async_get_source_ip
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
+from homeassistant.helpers import selector
 
 from .ble_ota import (
     async_configure_wifi,
@@ -35,6 +36,7 @@ from .const import (
     CONF_MAC,
     CONF_MODEL,
     CONF_NAME,
+    CONF_PERSON_ENTITY_ID,
     CONF_SECRET,
     CONF_TLS_PORT,
     CONF_USER_ID,
@@ -46,6 +48,7 @@ from .const import (
     MODEL_LABELS,
     MODEL_WSM02,
     normalize_mac,
+    normalize_person_entity_id,
     slugify_bed_id,
 )
 
@@ -62,6 +65,18 @@ async def _detect_lan_host(hass: Any) -> str:
     return "homeassistant.local"
 
 
+def _person_friendly_name(hass: Any, person_eid: str) -> str:
+    """Resolve friendly_name for a linked person.* entity when present."""
+    if not person_eid:
+        return ""
+    states = getattr(hass, "states", None)
+    st = states.get(person_eid) if (states is not None and hasattr(states, "get")) else None
+    if st is None:
+        return ""
+    attrs = getattr(st, "attributes", None) or {}
+    return str(attrs.get("friendly_name") or "").strip()
+
+
 def _clean_devices_list(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
     cleaned: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -74,6 +89,9 @@ def _clean_devices_list(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
         row[CONF_MAC] = mac
         if row.get(CONF_BLE_MAC):
             row[CONF_BLE_MAC] = normalize_mac(row[CONF_BLE_MAC])
+        row[CONF_PERSON_ENTITY_ID] = normalize_person_entity_id(
+            row.get(CONF_PERSON_ENTITY_ID)
+        )
         bed_name = str(row.get(CONF_BED_NAME) or row.get(CONF_NAME) or f"Bed {mac[-5:]}").strip()
         row[CONF_BED_NAME] = bed_name
         row[CONF_BED_ID] = slugify_bed_id(row.get(CONF_BED_ID) or bed_name)
@@ -252,6 +270,10 @@ class OpenThingsOptionsFlow(OptionsFlow):
                 devices = list(self.config_entry.options.get(CONF_DEVICES, []))
                 devices = [d for d in devices if normalize_mac(d.get(CONF_MAC, "")) != mac]
                 bed_name = str(user_input.get(CONF_BED_NAME) or user_input[CONF_NAME]).strip()
+                person_eid = normalize_person_entity_id(user_input.get(CONF_PERSON_ENTITY_ID))
+                raw_user_name = str(user_input.get(CONF_USER_NAME, "")).strip()
+                if person_eid and (not raw_user_name or raw_user_name == "User"):
+                    raw_user_name = _person_friendly_name(self.hass, person_eid)
                 devices.append(
                     {
                         CONF_MAC: mac,
@@ -261,7 +283,8 @@ class OpenThingsOptionsFlow(OptionsFlow):
                         CONF_SECRET: str(user_input.get(CONF_SECRET, "")).strip(),
                         CONF_KL_SECRET: str(user_input.get(CONF_KL_SECRET, "")).strip(),
                         CONF_USER_ID: int(user_input.get(CONF_USER_ID, 1)),
-                        CONF_USER_NAME: str(user_input.get(CONF_USER_NAME, "User")).strip() or "User",
+                        CONF_USER_NAME: raw_user_name or "User",
+                        CONF_PERSON_ENTITY_ID: person_eid,
                         CONF_BED_NAME: bed_name,
                         CONF_BED_ID: slugify_bed_id(bed_name),
                         CONF_BED_SIDE: str(user_input.get(CONF_BED_SIDE, BED_SIDE_SINGLE)),
@@ -283,6 +306,9 @@ class OpenThingsOptionsFlow(OptionsFlow):
                 vol.Optional(CONF_KL_SECRET, default=""): str,
                 vol.Optional(CONF_USER_ID, default=1): vol.All(vol.Coerce(int), vol.Range(min=1)),
                 vol.Optional(CONF_USER_NAME, default="User"): str,
+                vol.Optional(CONF_PERSON_ENTITY_ID): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain="person")
+                ),
                 vol.Optional(CONF_BED_NAME, default=""): str,
                 vol.Optional(CONF_BED_SIDE, default=BED_SIDE_SINGLE): vol.In(
                     {
@@ -337,7 +363,12 @@ class OpenThingsOptionsFlow(OptionsFlow):
             if user_input.get(CONF_KL_SECRET):
                 current[CONF_KL_SECRET] = str(user_input[CONF_KL_SECRET]).strip()
             current[CONF_USER_ID] = int(user_input.get(CONF_USER_ID, current.get(CONF_USER_ID, 1)))
-            current[CONF_USER_NAME] = str(user_input.get(CONF_USER_NAME, "User")).strip() or "User"
+            person_eid = normalize_person_entity_id(user_input.get(CONF_PERSON_ENTITY_ID))
+            current[CONF_PERSON_ENTITY_ID] = person_eid
+            raw_user_name = str(user_input.get(CONF_USER_NAME, "")).strip()
+            if person_eid and (not raw_user_name or raw_user_name == "User"):
+                raw_user_name = _person_friendly_name(self.hass, person_eid)
+            current[CONF_USER_NAME] = raw_user_name or "User"
             bed_name = str(user_input.get(CONF_BED_NAME) or current[CONF_NAME]).strip()
             current[CONF_BED_NAME] = bed_name
             current[CONF_BED_ID] = slugify_bed_id(bed_name)
@@ -357,6 +388,12 @@ class OpenThingsOptionsFlow(OptionsFlow):
                     vol.Coerce(int), vol.Range(min=1)
                 ),
                 vol.Optional(CONF_USER_NAME, default=current.get(CONF_USER_NAME, "User")): str,
+                vol.Optional(
+                    CONF_PERSON_ENTITY_ID,
+                    description={"suggested_value": current.get(CONF_PERSON_ENTITY_ID) or None},
+                ): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain="person")
+                ),
                 vol.Optional(
                     CONF_BED_NAME,
                     default=current.get(CONF_BED_NAME, current.get(CONF_NAME, "")),
@@ -445,6 +482,8 @@ class OpenThingsOptionsFlow(OptionsFlow):
                     devices = list(self.config_entry.options.get(CONF_DEVICES, []))
                     devices = [d for d in devices if normalize_mac(d.get(CONF_MAC, "")) != wifi_mac]
                     name = str(user_input.get(CONF_NAME) or f"Sleep Mat {wifi_mac[-5:]}").strip()
+                    person_eid = normalize_person_entity_id(user_input.get(CONF_PERSON_ENTITY_ID))
+                    person_uname = _person_friendly_name(self.hass, person_eid)
                     devices.append(
                         {
                             CONF_MAC: wifi_mac,
@@ -454,7 +493,8 @@ class OpenThingsOptionsFlow(OptionsFlow):
                             CONF_SECRET: str(user_input.get(CONF_SECRET, "")).strip(),
                             CONF_KL_SECRET: self._ble_kl_secret,
                             CONF_USER_ID: 1,
-                            CONF_USER_NAME: name,
+                            CONF_USER_NAME: person_uname or name,
+                            CONF_PERSON_ENTITY_ID: person_eid,
                             CONF_BED_NAME: name,
                             CONF_BED_ID: slugify_bed_id(name),
                             CONF_BED_SIDE: BED_SIDE_SINGLE,
@@ -476,6 +516,9 @@ class OpenThingsOptionsFlow(OptionsFlow):
                     vol.Required("ssid"): ssid_field,
                     vol.Optional("password", default=""): str,
                     vol.Optional(CONF_NAME, default=f"Sleep Mat {self._ble_address[-5:]}"): str,
+                    vol.Optional(CONF_PERSON_ENTITY_ID): selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="person")
+                    ),
                     vol.Optional(CONF_SECRET, default=""): str,
                 }
             ),

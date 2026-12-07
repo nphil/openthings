@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 TARGET_YOW_FIRMWARE_VERSION = 103
 
 DEFAULT_TLS_PORT = 8445
@@ -38,6 +39,7 @@ CONF_SECRET = "secret"
 CONF_KL_SECRET = "kl_secret"
 CONF_USER_ID = "user_id"
 CONF_USER_NAME = "user_name"
+CONF_PERSON_ENTITY_ID = "person_entity_id"
 CONF_BED_ID = "bed_id"
 CONF_BED_NAME = "bed_name"
 CONF_BED_SIDE = "bed_side"
@@ -137,3 +139,11 @@ def slugify_bed_id(name: str) -> str:
     """Convert a human bed name into a clean underscore bed identifier (<= 40 chars)."""
     slug = re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
     return slug[:40].strip("_")
+
+
+def normalize_person_entity_id(raw: Any) -> str:
+    """Validate and normalize a Home Assistant person entity ID (person.<object_id>)."""
+    val = str(raw or "").strip().lower()
+    if re.fullmatch(r"person\.[a-z0-9_]+", val):
+        return val
+    return ""

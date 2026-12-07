@@ -39,8 +39,10 @@ from custom_components.openthings.const import (
     CONF_MAC,
     CONF_MODEL,
     CONF_NAME,
+    CONF_PERSON_ENTITY_ID,
     CONF_SECRET,
     CONF_TLS_PORT,
+    CONF_USER_NAME,
     DOMAIN,
     MODEL_WSM02,
 )
@@ -147,6 +149,18 @@ def test_config_flow_setup_single_instance_ports_and_reconfigure(monkeypatch: An
             return opt_entry
 
     opt = _FakeOptFlow()
+    st_alex = SimpleNamespace(
+        entity_id="person.alex",
+        state="home",
+        attributes={"friendly_name": "Alex"},
+    )
+    opt.hass = SimpleNamespace(  # type: ignore[assignment]
+        states=SimpleNamespace(get=lambda eid: st_alex if eid == "person.alex" else None)
+    )
+    add_form = asyncio.run(opt.async_step_add_device(None))
+    assert add_form["type"] == "form"
+    assert any(getattr(k, "schema", None) == CONF_PERSON_ENTITY_ID for k in add_form["data_schema"].schema)
+
     add_res = asyncio.run(
         opt.async_step_add_device(
             {
@@ -154,6 +168,7 @@ def test_config_flow_setup_single_instance_ports_and_reconfigure(monkeypatch: An
                 CONF_MAC: "aa:bb:cc:dd:ee:11",
                 CONF_MODEL: str(MODEL_WSM02),
                 CONF_SECRET: "sec1",
+                CONF_PERSON_ENTITY_ID: "person.alex",
                 CONF_BED_NAME: "Master Bed",
                 CONF_BED_SIDE: BED_SIDE_LEFT,
             }
@@ -161,9 +176,31 @@ def test_config_flow_setup_single_instance_ports_and_reconfigure(monkeypatch: An
     )
     assert add_res["type"] == "create_entry"
     assert len(add_res["data"][CONF_DEVICES]) == 1
+    assert add_res["data"][CONF_DEVICES][0][CONF_PERSON_ENTITY_ID] == "person.alex"
+    assert add_res["data"][CONF_DEVICES][0][CONF_USER_NAME] == "Alex"
 
     opt_entry.options = dict(add_res["data"])
     opt._selected_mac = "aa:bb:cc:dd:ee:11"
+    edit_form = asyncio.run(opt.async_step_edit_device(None))
+    assert edit_form["type"] == "form"
+    person_key = next(
+        k for k in edit_form["data_schema"].schema if getattr(k, "schema", None) == CONF_PERSON_ENTITY_ID
+    )
+    assert person_key.description == {"suggested_value": "person.alex"}
+
+    cleared_res = asyncio.run(
+        opt.async_step_edit_device(
+            {
+                CONF_NAME: "Bedroom Mat",
+                CONF_USER_NAME: "User",
+                CONF_BED_NAME: "Master Bed",
+                CONF_BED_SIDE: BED_SIDE_LEFT,
+            }
+        )
+    )
+    assert cleared_res["data"][CONF_DEVICES][0][CONF_PERSON_ENTITY_ID] == ""
+
+    opt_entry.options = dict(cleared_res["data"])
     rm_res = asyncio.run(opt.async_step_edit_device({"remove": True}))
     assert rm_res["type"] == "create_entry"
     assert rm_res["data"][CONF_DEVICES] == []

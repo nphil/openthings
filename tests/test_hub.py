@@ -12,10 +12,24 @@ from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from custom_components.openthings.const import MODEL_WBS05, MODEL_WSM02
+from custom_components.openthings.binary_sensor import (
+    BINARY_DESCRIPTIONS,
+    OpenThingsBinarySensor,
+    OpenThingsSharedBedBinarySensor,
+)
+from custom_components.openthings.const import (
+    CONF_PERSON_ENTITY_ID,
+    MODEL_WBS05,
+    MODEL_WSM02,
+    normalize_person_entity_id,
+)
 from custom_components.openthings.entity import OpenThingsEntity
 from custom_components.openthings.hub import OpenThingsHub
-from custom_components.openthings.websocket_api import _serialize_device_summary
+from custom_components.openthings.websocket_api import (
+    _enrich_beds_with_persons,
+    _list_ha_persons,
+    _serialize_device_summary,
+)
 
 
 TEST_MAC = "aa:bb:cc:dd:ee:66"
@@ -379,6 +393,109 @@ def test_tls13_keepalive_pipeline_and_hardware_switches(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
+def test_person_linking_persistence_and_serialization(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    assert normalize_person_entity_id(" Person.Alex_Rivera ") == "person.alex_rivera"
+    assert normalize_person_entity_id("light.kitchen") == ""
+    assert normalize_person_entity_id("person.invalid space") == ""
+    assert normalize_person_entity_id("") == ""
+
+    hub = OpenThingsHub(
+        None,
+        lan_host="127.0.0.1",
+        tls_port=0,
+        http_port=0,
+        certs_dir=tmp_path / "certs",
+        device_configs=[
+            {
+                "mac": TEST_MAC,
+                "name": "Alex's Sleep Mat",
+                "model": MODEL_WSM02,
+                "secret": TEST_SECRET,
+                "user_id": 42,
+                "user_name": "Alex",
+                CONF_PERSON_ENTITY_ID: "PERSON.Alex_Rivera",
+                "bed_name": "Main Bed",
+                "bed_side": "left",
+            }
+        ],
+    )
+    dev = hub.devices[TEST_MAC]
+    assert dev.person_entity_id == "person.alex_rivera"
+    assert dev.to_storage_dict()["person_entity_id"] == "person.alex_rivera"
+    beds = hub.list_beds()
+    assert beds[0]["members"][0]["person_entity_id"] == "person.alex_rivera"
+
+    # Simulated hass with two person.* states
+    st_alex = SimpleNamespace(
+        entity_id="person.alex_rivera",
+        state="home",
+        attributes={"friendly_name": "Alex Rivera", "entity_picture": "/local/alex.png"},
+    )
+    st_sam = SimpleNamespace(
+        entity_id="person.sam_lee",
+        state="away",
+        attributes={"friendly_name": "Sam Lee", "entity_picture": "/local/sam.png"},
+    )
+    state_map = {"person.alex_rivera": st_alex, "person.sam_lee": st_sam}
+    fake_hass: Any = SimpleNamespace(
+        states=SimpleNamespace(
+            get=lambda eid: state_map.get(eid),
+            async_all=lambda domain: [st_sam, st_alex] if domain == "person" else [],
+        )
+    )
+
+    listed = _list_ha_persons(fake_hass)
+    assert [p["entity_id"] for p in listed] == ["person.alex_rivera", "person.sam_lee"]
+
+    summary = _serialize_device_summary(dev, fake_hass)
+    assert summary["person_entity_id"] == "person.alex_rivera"
+    assert summary["person_name"] == "Alex Rivera"
+    assert summary["person_picture"] == "/local/alex.png"
+    assert summary["person_state"] == "home"
+
+    enriched = _enrich_beds_with_persons(fake_hass, beds)
+    assert enriched[0]["members"][0]["person_picture"] == "/local/alex.png"
+
+    bs = OpenThingsBinarySensor(hub, TEST_MAC, BINARY_DESCRIPTIONS[0])
+    assert bs.extra_state_attributes == {"person_entity_id": "person.alex_rivera"}
+    shared_bs = OpenThingsSharedBedBinarySensor(hub, "main_bed", "Main Bed", "anyone")
+    assert shared_bs.extra_state_attributes is None
+
+    # Storage round-trip restores person_entity_id into a fresh device without explicit cfg field
+    stored_payload = hub._build_storage_payload()
+
+    class _MemStore:
+        async def async_load(self) -> dict[str, Any]:
+            return stored_payload
+
+        async def async_save(self, _d: Any) -> None:
+            return None
+
+        def async_delay_save(self, *_a: Any) -> None:
+            return None
+
+    hub2 = OpenThingsHub(
+        None,
+        lan_host="127.0.0.1",
+        tls_port=0,
+        http_port=0,
+        certs_dir=tmp_path / "certs2",
+        device_configs=[{"mac": TEST_MAC, "name": "Alex's Sleep Mat", "model": MODEL_WSM02, "secret": TEST_SECRET}],
+    )
+    hub2._store = _MemStore()
+    asyncio.run(hub2.async_load_storage())
+    assert hub2.devices[TEST_MAC].person_entity_id == "person.alex_rivera"
+
+    # Explicit empty string clears person link and binary sensor attribute
+    hub.upsert_device({"mac": TEST_MAC, CONF_PERSON_ENTITY_ID: ""})
+    assert dev.person_entity_id == ""
+    assert bs.extra_state_attributes is None
+    assert _serialize_device_summary(dev, fake_hass)["person_picture"] == ""
+
+
+
 def test_pending_command_and_wifi_onboarding_translations(tmp_path: Path) -> None:
     from custom_components.openthings.binary_sensor import OpenThingsSharedBedBinarySensor
     from custom_components.openthings.const import MODEL_SCT01
@@ -576,3 +693,106 @@ def test_model_metadata_storage_device_info_and_summary(tmp_path: Path) -> None:
         assert info["hw_version"] == "BL6"
 
     asyncio.run(_run())
+
+
+def test_person_linking_persistence_and_serialization(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    assert normalize_person_entity_id(" Person.Alex_Rivera ") == "person.alex_rivera"
+    assert normalize_person_entity_id("light.kitchen") == ""
+    assert normalize_person_entity_id("person.invalid space") == ""
+    assert normalize_person_entity_id("") == ""
+
+    hub = OpenThingsHub(
+        None,
+        lan_host="127.0.0.1",
+        tls_port=0,
+        http_port=0,
+        certs_dir=tmp_path / "certs",
+        device_configs=[
+            {
+                "mac": TEST_MAC,
+                "name": "Alex's Sleep Mat",
+                "model": MODEL_WSM02,
+                "secret": TEST_SECRET,
+                "user_id": 42,
+                "user_name": "Alex",
+                CONF_PERSON_ENTITY_ID: "PERSON.Alex_Rivera",
+                "bed_name": "Main Bed",
+                "bed_side": "left",
+            }
+        ],
+    )
+    dev = hub.devices[TEST_MAC]
+    assert dev.person_entity_id == "person.alex_rivera"
+    assert dev.to_storage_dict()["person_entity_id"] == "person.alex_rivera"
+    beds = hub.list_beds()
+    assert beds[0]["members"][0]["person_entity_id"] == "person.alex_rivera"
+
+    # Simulated hass with two person.* states
+    st_alex = SimpleNamespace(
+        entity_id="person.alex_rivera",
+        state="home",
+        attributes={"friendly_name": "Alex Rivera", "entity_picture": "/local/alex.png"},
+    )
+    st_sam = SimpleNamespace(
+        entity_id="person.sam_lee",
+        state="away",
+        attributes={"friendly_name": "Sam Lee", "entity_picture": "/local/sam.png"},
+    )
+    state_map = {"person.alex_rivera": st_alex, "person.sam_lee": st_sam}
+    fake_hass: Any = SimpleNamespace(
+        states=SimpleNamespace(
+            get=lambda eid: state_map.get(eid),
+            async_all=lambda domain: [st_sam, st_alex] if domain == "person" else [],
+        )
+    )
+
+    listed = _list_ha_persons(fake_hass)
+    assert [p["entity_id"] for p in listed] == ["person.alex_rivera", "person.sam_lee"]
+
+    summary = _serialize_device_summary(dev, fake_hass)
+    assert summary["person_entity_id"] == "person.alex_rivera"
+    assert summary["person_name"] == "Alex Rivera"
+    assert summary["person_picture"] == "/local/alex.png"
+    assert summary["person_state"] == "home"
+
+    enriched = _enrich_beds_with_persons(fake_hass, beds)
+    assert enriched[0]["members"][0]["person_picture"] == "/local/alex.png"
+
+    bs = OpenThingsBinarySensor(hub, TEST_MAC, BINARY_DESCRIPTIONS[0])
+    assert bs.extra_state_attributes == {"person_entity_id": "person.alex_rivera"}
+    shared_bs = OpenThingsSharedBedBinarySensor(hub, "main_bed", "Main Bed", "anyone")
+    assert shared_bs.extra_state_attributes is None
+
+    # Storage round-trip restores person_entity_id into a fresh device without explicit cfg field
+    stored_payload = hub._build_storage_payload()
+
+    class _MemStore:
+        async def async_load(self) -> dict[str, Any]:
+            return stored_payload
+
+        async def async_save(self, _d: Any) -> None:
+            return None
+
+        def async_delay_save(self, *_a: Any) -> None:
+            return None
+
+    hub2 = OpenThingsHub(
+        None,
+        lan_host="127.0.0.1",
+        tls_port=0,
+        http_port=0,
+        certs_dir=tmp_path / "certs2",
+        device_configs=[{"mac": TEST_MAC, "name": "Alex's Sleep Mat", "model": MODEL_WSM02, "secret": TEST_SECRET}],
+    )
+    hub2._store = _MemStore()
+    asyncio.run(hub2.async_load_storage())
+    assert hub2.devices[TEST_MAC].person_entity_id == "person.alex_rivera"
+
+    # Explicit empty string clears person link and binary sensor attribute
+    hub.upsert_device({"mac": TEST_MAC, CONF_PERSON_ENTITY_ID: ""})
+    assert dev.person_entity_id == ""
+    assert bs.extra_state_attributes is None
+    assert _serialize_device_summary(dev, fake_hass)["person_picture"] == ""
+

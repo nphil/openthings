@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -67,6 +68,13 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
     ) -> None:
         super().__init__(hub, mac, description.key)
         self.entity_description = description
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        dev = self.hub.devices.get(self.mac)
+        if dev is not None and dev.person_entity_id:
+            return {"person_entity_id": dev.person_entity_id}
+        return None
 
     @property
     def is_on(self) -> bool | None:
