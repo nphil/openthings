@@ -30,12 +30,15 @@ from .const import (
     CONF_KL_SECRET,
     CONF_MAC,
     CONF_NAME,
+    CONF_PERSON_ENTITY_ID,
+    CONF_USER_NAME,
     DOMAIN,
     FIRMWARE_DIR_NAME,
     MODEL_CODES,
     MODEL_LABELS,
     MODEL_WSM02,
     normalize_mac,
+    normalize_person_entity_id,
     slugify_bed_id,
 )
 from .importers import (
@@ -94,8 +97,78 @@ def _resolve_kl_secret(hub: Any, address: str, provided: str = "") -> str:
     return ""
 
 
-def _serialize_device_summary(dev: Any) -> dict[str, Any]:
+def _list_ha_persons(hass: HomeAssistant | None) -> list[dict[str, Any]]:
+    """Return configured Home Assistant person.* states sorted by friendly name."""
+    states = getattr(hass, "states", None)
+    if states is None or not hasattr(states, "async_all"):
+        return []
+    persons: list[dict[str, Any]] = []
+    for st in states.async_all("person"):
+        eid = getattr(st, "entity_id", "")
+        if not eid:
+            continue
+        attrs = getattr(st, "attributes", None) or {}
+        persons.append(
+            {
+                "entity_id": eid,
+                "name": str(attrs.get("friendly_name") or eid.removeprefix("person.")),
+                "entity_picture": str(attrs.get("entity_picture") or ""),
+                "state": str(getattr(st, "state", "") or ""),
+            }
+        )
+    persons.sort(key=lambda p: (p["name"].lower(), p["entity_id"]))
+    return persons
+
+
+def _resolve_person_info(
+    hass: HomeAssistant | None,
+    person_entity_id: str,
+) -> dict[str, str]:
+    """Resolve friendly name, portrait URL, and presence state for a linked person."""
+    eid = normalize_person_entity_id(person_entity_id)
+    if not eid:
+        return {
+            "person_entity_id": "",
+            "person_name": "",
+            "person_picture": "",
+            "person_state": "",
+        }
+    states = getattr(hass, "states", None)
+    st = states.get(eid) if (states is not None and hasattr(states, "get")) else None
+    if st is None:
+        return {
+            "person_entity_id": eid,
+            "person_name": "",
+            "person_picture": "",
+            "person_state": "",
+        }
+    attrs = getattr(st, "attributes", None) or {}
+    return {
+        "person_entity_id": eid,
+        "person_name": str(attrs.get("friendly_name") or eid.removeprefix("person.")),
+        "person_picture": str(attrs.get("entity_picture") or ""),
+        "person_state": str(getattr(st, "state", "") or ""),
+    }
+
+
+def _enrich_beds_with_persons(
+    hass: HomeAssistant | None,
+    beds: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return copied bed records with live HA person metadata attached to each member."""
+    out: list[dict[str, Any]] = []
+    for bed in beds:
+        members = []
+        for member in bed.get("members") or []:
+            info = _resolve_person_info(hass, member.get("person_entity_id", ""))
+            members.append({**member, **info})
+        out.append({**bed, "members": members})
+    return out
+
+
+def _serialize_device_summary(dev: Any, hass: HomeAssistant | None = None) -> dict[str, Any]:
     snap = dev.engine.current_snapshot() if dev.model == MODEL_WSM02 else {}
+    person_info = _resolve_person_info(hass, getattr(dev, "person_entity_id", ""))
     return {
         "mac": dev.mac,
         "ble_mac": dev.ble_mac,
@@ -107,6 +180,7 @@ def _serialize_device_summary(dev: Any) -> dict[str, Any]:
         "mfg_id": dev.mfg_id,
         "user_id": dev.user_id,
         "user_name": dev.user_name,
+        **person_info,
         "bed_id": dev.bed_id,
         "bed_name": dev.bed_name,
         "bed_side": dev.bed_side,
@@ -158,7 +232,7 @@ async def ws_get_sleep_data(
         connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
         return
 
-    beds = hub.list_beds()
+    beds = _enrich_beds_with_persons(hass, hub.list_beds())
     req_mac = msg.get("mac")
     req_bed_id = str(msg.get("bed_id") or "").strip().lower()
     if not req_mac and req_bed_id:
@@ -173,7 +247,7 @@ async def ws_get_sleep_data(
             msg["id"],
             {
                 "configured": False,
-                "devices": [_serialize_device_summary(d) for d in hub.devices.values()],
+                "devices": [_serialize_device_summary(d, hass) for d in hub.devices.values()],
                 "beds": beds,
             },
         )
@@ -198,7 +272,7 @@ async def ws_get_sleep_data(
                 pdev = hub.devices.get(m["mac"])
                 if pdev is not None:
                     partner = {
-                        **_serialize_device_summary(pdev),
+                        **_serialize_device_summary(pdev, hass),
                         "current": pdev.engine.current_snapshot(),
                     }
                     break
@@ -207,14 +281,14 @@ async def ws_get_sleep_data(
         msg["id"],
         {
             "configured": True,
-            "device": _serialize_device_summary(dev),
+            "device": _serialize_device_summary(dev, hass),
             "partner": partner,
             "bed": active_bed,
             "beds": beds,
             "current": current,
             "night_detail": detail,
             "overview": overview,
-            "devices": [_serialize_device_summary(d) for d in hub.devices.values()],
+            "devices": [_serialize_device_summary(d, hass) for d in hub.devices.values()],
         },
     )
 
@@ -282,7 +356,7 @@ async def ws_list_devices(
     dev_reg = dr.async_get(hass)
     devices_out = []
     for dev in hub.devices.values():
-        item = _serialize_device_summary(dev)
+        item = _serialize_device_summary(dev, hass)
         reg_dev = dev_reg.async_get_device(identifiers={(DOMAIN, dev.mac)})
         item["area_id"] = reg_dev.area_id if reg_dev else None
         area_obj = area_reg.async_get_area(reg_dev.area_id) if reg_dev and reg_dev.area_id else None
@@ -293,7 +367,8 @@ async def ws_list_devices(
         msg["id"],
         {
             "devices": devices_out,
-            "beds": hub.list_beds(),
+            "beds": _enrich_beds_with_persons(hass, hub.list_beds()),
+            "persons": _list_ha_persons(hass),
             "areas": [{"id": a.id, "name": a.name} for a in area_reg.async_list_areas()],
             "hub": {
                 "lan_host": hub.lan_host,
@@ -574,6 +649,8 @@ async def ws_onboarding_discover(
 ) -> None:
     mgr = _get_onboarding_manager(hass)
     res = await mgr.async_discover_candidates(include_all=msg["include_all"])
+    res["beds"] = _enrich_beds_with_persons(hass, res.get("beds") or [])
+    res["persons"] = _list_ha_persons(hass)
     res["areas"] = [
         {"id": a.id, "name": a.name} for a in ar.async_get(hass).async_list_areas()
     ]
@@ -617,6 +694,7 @@ async def ws_onboarding_probe(
         vol.Optional("name", default=""): str,
         vol.Optional("user_id", default=1): vol.Coerce(int),
         vol.Optional("user_name", default="User"): str,
+        vol.Optional("person_entity_id", default=""): str,
         vol.Optional("bed_mode", default="separate"): vol.In(["shared", "separate"]),
         vol.Optional("bed_id", default=""): str,
         vol.Optional("bed_name", default=""): str,
@@ -734,6 +812,7 @@ async def ws_onboarding_cancel(
         vol.Optional("bed_name"): str,
         vol.Optional("bed_id"): str,
         vol.Optional("bed_side"): vol.In([BED_SIDE_SINGLE, BED_SIDE_LEFT, BED_SIDE_RIGHT]),
+        vol.Optional("person_entity_id"): str,
         vol.Optional("area_id"): str,
     }
 )
@@ -783,6 +862,17 @@ async def ws_update_bed_assignment(
         if reg_dev is not None:
             dev_reg.async_update_device(reg_dev.id, area_id=msg["area_id"] or None)
 
+    if "person_entity_id" in msg:
+        norm_person = normalize_person_entity_id(msg.get("person_entity_id"))
+        target_cfg[CONF_PERSON_ENTITY_ID] = norm_person
+        if norm_person:
+            pinfo = _resolve_person_info(hass, norm_person)
+            if pinfo["person_name"]:
+                target_cfg[CONF_USER_NAME] = pinfo["person_name"]
+
+    hub.upsert_device(target_cfg)
+    hub._schedule_save()
+
     hass.config_entries.async_update_entry(
         config_entry,
         options={**config_entry.options, CONF_DEVICES: devices},
@@ -796,6 +886,7 @@ async def ws_update_bed_assignment(
             "bed_id": target_cfg.get(CONF_BED_ID),
             "bed_name": target_cfg.get(CONF_BED_NAME),
             "bed_side": target_cfg.get(CONF_BED_SIDE),
+            "person_entity_id": target_cfg.get(CONF_PERSON_ENTITY_ID, ""),
         },
     )
 

@@ -36,6 +36,12 @@ function escHtml(v) {
     .replace(/'/g, "&#39;");
 }
 
+function safeImgUrl(url) {
+  const s = String(url ?? "").trim();
+  if (/^(\/|https?:\/\/|data:image\/)/i.test(s)) return s;
+  return "";
+}
+
 function fmtBytes(n) {
   const v = Number(n || 0);
   if (v < 1024) return `${v} B`;
@@ -85,6 +91,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._candidates = [];
     this._beds = [];
     this._areas = [];
+    this._persons = [];
     this._firmwareInfo = null;
     this._firmwareReady = false;
     this._fwUploading = false;
@@ -98,6 +105,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._form = {
       name: "",
       userName: "",
+      personEntityId: "",
       userId: 1,
       bedMode: "separate", // "shared" | "separate"
       partnerMac: "",
@@ -144,6 +152,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._form = {
       name: prefill?.suggestedName || "",
       userName: prefill?.userName || "",
+      personEntityId: prefill?.personEntityId || "",
       userId: Number(prefill?.userId || 2),
       bedMode: prefill?.bedMode || "separate",
       partnerMac: prefill?.partnerMac || "",
@@ -296,6 +305,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       this._candidates = res?.candidates || [];
       this._beds = res?.beds || [];
       this._areas = res?.areas || [];
+      this._persons = res?.persons || [];
       this._firmwareReady = Boolean(res?.firmware_ready);
       this._firmwareInfo = res?.firmware || null;
 
@@ -347,8 +357,11 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         } else if (!this._form.ssid && res.aps?.length) {
           this._form.ssid = res.aps[0].ssid;
         }
+        const cand = this._candidates.find((c) => c.ble_address === this._selectedAddr);
+        if (!this._form.personEntityId && cand?.configured_person_entity_id) {
+          this._form.personEntityId = cand.configured_person_entity_id;
+        }
         if (!this._form.name) {
-          const cand = this._candidates.find((c) => c.ble_address === this._selectedAddr);
           this._form.name = cand?.configured_name || `Sleep Mat ${this._selectedAddr.slice(-5)}`;
         }
         this._step = 2;
@@ -384,6 +397,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         name: this._form.name.trim(),
         user_id: Number(this._form.userId || 1),
         user_name: (this._form.userName || this._form.name || "User").trim(),
+        person_entity_id: this._form.personEntityId || "",
         bed_mode: isShared ? "shared" : "separate",
         bed_id: isShared ? this._form.bedId : "",
         bed_name: bedName,
@@ -531,6 +545,30 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     bindInput("#ot-wifi-pass", "password");
     bindInput("#ot-transport", "transport");
 
+    root.querySelector("#ot-person")?.addEventListener("change", (ev) => {
+      const eid = String(ev.target.value || "").trim();
+      this._form.personEntityId = eid;
+      const picked = this._listPersons().find((p) => p.entity_id === eid) || null;
+      if (picked?.name) {
+        this._form.userName = picked.name;
+        const firstWord = picked.name.trim().split(/\s+/)[0];
+        if (
+          firstWord &&
+          (!this._form.name.trim() || /^Sleep Mat [0-9a-f:]{5}$/i.test(this._form.name.trim()))
+        ) {
+          this._form.name = `${firstWord}'s Sleep Mat`;
+          const nameInput = root.querySelector("#ot-mat-name");
+          if (nameInput) nameInput.value = this._form.name;
+        }
+      } else {
+        this._form.userName = "";
+      }
+      const prevEl = root.querySelector("#ot-wizard-person-preview");
+      if (prevEl) {
+        prevEl.innerHTML = this._renderPersonAvatarHtml(picked, this._form.userName || this._form.name);
+      }
+    });
+
     root.querySelector("#ot-wifi-pick")?.addEventListener("change", (ev) => {
       if (ev.target.value) {
         this._form.ssid = ev.target.value;
@@ -673,6 +711,42 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     return `<div class="ot-empty"><span>Ready for placement...</span></div>`;
   }
 
+  _listPersons() {
+    const byId = new Map();
+    for (const p of this._persons || []) {
+      if (p?.entity_id) {
+        byId.set(p.entity_id, {
+          entity_id: p.entity_id,
+          name: String(p.name || p.entity_id.replace(/^person\./, "")),
+          entity_picture: safeImgUrl(p.entity_picture || ""),
+          state: String(p.state || ""),
+        });
+      }
+    }
+    for (const [eid, st] of Object.entries(this._hass?.states || {})) {
+      if (!eid.startsWith("person.")) continue;
+      byId.set(eid, {
+        entity_id: eid,
+        name: String(st?.attributes?.friendly_name || eid.replace(/^person\./, "")),
+        entity_picture: safeImgUrl(st?.attributes?.entity_picture || ""),
+        state: String(st?.state || ""),
+      });
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.entity_id.localeCompare(b.entity_id)
+    );
+  }
+
+  _renderPersonAvatarHtml(person, fallbackName) {
+    const pic = safeImgUrl(person?.entity_picture || "");
+    if (pic) {
+      return `<span class="ot-avatar-mini"><img src="${escHtml(pic)}" alt="" /></span>`;
+    }
+    const label = String(person?.name || fallbackName || "").trim();
+    const initial = label ? label.charAt(0).toUpperCase() : "?";
+    return `<span class="ot-avatar-mini is-mono">${escHtml(initial)}</span>`;
+  }
+
   _renderStepPlacement() {
     const p = this._probe || {};
     const aps = p.aps || [];
@@ -688,6 +762,13 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     const areaOptions = [
       `<option value="">Default / Inherit from partner</option>`,
       ...this._areas.map((a) => `<option value="${escHtml(a.id)}" ${this._form.areaId === a.id ? "selected" : ""}>${escHtml(a.name)}</option>`),
+    ].join("");
+
+    const persons = this._listPersons();
+    const selPerson = persons.find((item) => item.entity_id === this._form.personEntityId) || null;
+    const personOptions = [
+      `<option value="">Not linked</option>`,
+      ...persons.map((item) => `<option value="${escHtml(item.entity_id)}" ${this._form.personEntityId === item.entity_id ? "selected" : ""}>${escHtml(item.name)}</option>`),
     ].join("");
 
     const apOptions = aps.length
@@ -747,6 +828,14 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
               <input id="ot-bed-name" class="ot-input" placeholder="Guest Bed" value="${escHtml(this._form.bedName)}" />
             </div>`
           }
+
+          <div class="ot-field">
+            <label>Linked Home Assistant Person (optional)</label>
+            <div class="ot-person-row">
+              <span id="ot-wizard-person-preview">${this._renderPersonAvatarHtml(selPerson, this._form.userName || this._form.name)}</span>
+              <select id="ot-person" class="ot-input">${personOptions}</select>
+            </div>
+          </div>
 
           <div class="ot-field-row">
             <div class="ot-field">
@@ -1149,6 +1238,15 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         .ot-field { display: flex; flex-direction: column; gap: 4px; }
         .ot-field label { font-size: 12px; font-weight: 600; color: var(--ot-muted); }
         .ot-field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .ot-person-row { display: flex; align-items: center; gap: 9px; }
+        .ot-avatar-mini {
+          width: 28px; height: 28px; border-radius: 999px; overflow: hidden; flex-shrink: 0;
+          display: inline-flex; align-items: center; justify-content: center;
+          background: color-mix(in srgb, var(--ot-accent) 16%, var(--ot-bg));
+          border: 1px solid var(--ot-border); color: var(--ot-fg);
+          font-size: 12px; font-weight: 700;
+        }
+        .ot-avatar-mini img { width: 100%; height: 100%; object-fit: cover; display: block; }
         .ot-input {
           width: 100%; padding: 8px 10px; border-radius: 8px;
           border: 1px solid var(--ot-border); background: var(--ot-bg); color: var(--ot-fg);

@@ -1166,27 +1166,65 @@ class SleepEngine:
                     else latest_sample.rr
                 )
 
+        ordered_keys: list[int] | None = None
+
+        def _latest_attr(attr_name: str) -> Any:
+            nonlocal ordered_keys
+            if not night.samples:
+                return None
+            if ordered_keys is None:
+                ordered_keys = sorted(night.samples, reverse=True)
+            for ts_key in ordered_keys:
+                val = getattr(night.samples[ts_key], attr_name, None)
+                if val is not None:
+                    return val
+            return None
+
         use_idle = self.last_idle_ts > (latest_sample.t if latest_sample is not None else 0)
         mic_level = (
             self.last_idle_mic
             if use_idle and self.last_idle_mic is not None
-            else (latest_sample.mic_rms if latest_sample is not None else m["mic_avg"])
+            else (
+                latest_sample.mic_rms
+                if (latest_sample is not None and latest_sample.mic_rms is not None)
+                else _latest_attr("mic_rms")
+            )
         )
+        if mic_level is None:
+            mic_level = self.last_idle_mic if self.last_idle_mic is not None else m["mic_avg"]
+
         mvt_level = (
             self.last_idle_mvt
             if use_idle and self.last_idle_mvt is not None
-            else (latest_sample.mvt_score if latest_sample is not None else m["mvt_avg"])
+            else (
+                latest_sample.mvt_score
+                if (latest_sample is not None and latest_sample.mvt_score is not None)
+                else m["mvt_avg"]
+            )
         )
         press_level = (
             self.last_idle_press
             if use_idle and self.last_idle_press is not None
-            else (latest_sample.press_mean if latest_sample is not None else None)
+            else (
+                latest_sample.press_mean
+                if (latest_sample is not None and latest_sample.press_mean is not None)
+                else _latest_attr("press_mean")
+            )
         )
+        if press_level is None:
+            press_level = self.last_idle_press
+
         temp_level = (
             self.last_idle_temp
             if use_idle and self.last_idle_temp is not None
-            else (latest_sample.mcu_temp if latest_sample is not None else None)
+            else (
+                latest_sample.mcu_temp
+                if (latest_sample is not None and latest_sample.mcu_temp is not None)
+                else _latest_attr("mcu_temp")
+            )
         )
+        if temp_level is None:
+            temp_level = self.last_idle_temp
 
         snap = {
             "night_id": night.night_id,
@@ -1300,10 +1338,26 @@ class SleepEngine:
             "series": {
                 "t": [s.t for s in ordered],
                 "stage": [s.stage for s in ordered],
-                "hr": [s.hr_filtered if s.hr_filtered is not None else s.hr for s in ordered],
-                "rr": [s.rr_filtered if s.rr_filtered is not None else s.rr for s in ordered],
-                "hrv_rmssd": [s.hrv_rmssd for s in ordered],
-                "hrv_sdnn": [s.hrv_sdnn for s in ordered],
+                "hr": [
+                    s.hr_filtered
+                    if s.hr_filtered is not None
+                    else (s.hr if _valid_hr(s.hr, s.hrrr_gain, s.stage) else None)
+                    for s in ordered
+                ],
+                "rr": [
+                    s.rr_filtered
+                    if s.rr_filtered is not None
+                    else (s.rr if _valid_rr(s.rr, s.hrrr_gain, s.stage) else None)
+                    for s in ordered
+                ],
+                "hrv_rmssd": [
+                    s.hrv_rmssd if _valid_hrv(s.hrv_rmssd, s.hrv_quality, s.stage) else None
+                    for s in ordered
+                ],
+                "hrv_sdnn": [
+                    s.hrv_sdnn if _valid_hrv(s.hrv_sdnn, s.hrv_quality, s.stage) else None
+                    for s in ordered
+                ],
                 "snoring": [s.snoring for s in ordered],
                 "mic_rms": [s.mic_rms for s in ordered],
                 "breathing_prob": [s.breathing_prob for s in ordered],

@@ -26,7 +26,9 @@ from custom_components.openthings.const import (
     CONF_DEVICES,
     CONF_KL_SECRET,
     CONF_MAC,
+    CONF_PERSON_ENTITY_ID,
     CONF_SECRET,
+    CONF_USER_NAME,
     DOMAIN,
     MODEL_WSM02,
 )
@@ -509,3 +511,95 @@ def test_probe_metadata_wait_monotonic_guard_and_unload_preserves_running_mgr(tm
     uh2 = _UnloadHass(entry, mgr)
     asyncio.run(async_unload_entry(uh2, entry))  # type: ignore[arg-type]
     assert ONBOARDING_MANAGER_KEY not in uh2.data
+
+
+def test_onboarding_links_person_entity_and_defaults_user_name(tmp_path: Path) -> None:
+    _write_fake_firmware(tmp_path, 103)
+    hub = OpenThingsHub(
+        None,
+        lan_host="192.0.2.10",
+        tls_port=8445,
+        http_port=8085,
+        certs_dir=tmp_path / "certs",
+    )
+    entry = SimpleNamespace(entry_id="e1", options={CONF_DEVICES: []}, runtime_data=hub)
+    hass = _FakeHass(tmp_path, entry)
+    st_alex = SimpleNamespace(
+        entity_id="person.alex_rivera",
+        state="home",
+        attributes={"friendly_name": "Alex Rivera", "entity_picture": "/local/alex.png"},
+    )
+    hass.states = SimpleNamespace(  # type: ignore[attr-defined]
+        get=lambda eid: st_alex if eid == "person.alex_rivera" else None,
+        async_all=lambda domain: [st_alex] if domain == "person" else [],
+    )
+    mgr = OpenThingsOnboardingManager(hass)  # type: ignore[arg-type]
+
+    async def _fake_probe(_h: Any, _addr: str, **kw: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mac": "00:24:e4:aa:bb:50",
+            "firmware_version": 103,
+            "bootloader_version": 6,
+            "secret": "sec50",
+            "auth_mode": "noauth",
+            "source": "bt0",
+            "rssi": -50,
+        }
+
+    async def _fake_prov(_h: Any, _addr: str, **kw: Any) -> dict[str, Any]:
+        return {"ok": True, "saved": True, "status": 0}
+
+    orig_probe = onb_mod.async_probe_for_onboarding
+    orig_prov = onb_mod.async_provision_v103_on_ble
+    orig_discover = onb_mod.discover_ble_mats
+    orig_dr_get = onb_mod.dr.async_get
+    fake_dr = _FakeDevReg({})
+    onb_mod.async_probe_for_onboarding = _fake_probe  # type: ignore[assignment]
+    onb_mod.async_provision_v103_on_ble = _fake_prov  # type: ignore[assignment]
+    onb_mod.dr.async_get = lambda _h: fake_dr  # type: ignore[assignment]
+    onb_mod.discover_ble_mats = lambda _h, _devs=None, *, include_all=False: {  # type: ignore[assignment]
+        "devices": [
+            {
+                "address": "00:24:E4:AA:BB:51",
+                "name": "Sleep 50",
+                "rssi": -50,
+                "source": "bt0",
+                "proxy_name": "bt0",
+            }
+        ],
+        "proxies": [],
+        "recommended_source": "bt0",
+    }
+    try:
+        async def _run() -> OnboardingSession:
+            await mgr.async_start_job(
+                {
+                    "ble_address": "00:24:E4:AA:BB:51",
+                    "name": "Alex's Sleep Mat",
+                    "user_name": "User",
+                    "person_entity_id": "person.alex_rivera",
+                    "ssid": "Home24",
+                    "password": "pw",
+                }
+            )
+            sess = mgr.get_session("00:24:E4:AA:BB:51")
+            assert sess is not None and sess.task is not None
+            await sess.task
+            return sess
+
+        sess = asyncio.run(_run())
+        disc = asyncio.run(mgr.async_discover_candidates())
+    finally:
+        onb_mod.async_probe_for_onboarding = orig_probe
+        onb_mod.async_provision_v103_on_ble = orig_prov
+        onb_mod.discover_ble_mats = orig_discover
+        onb_mod.dr.async_get = orig_dr_get
+
+    assert sess.stage == "complete", sess.error
+    assert sess.person_entity_id == "person.alex_rivera"
+    assert sess.user_name == "Alex Rivera"
+    saved = entry.options[CONF_DEVICES][0]
+    assert saved[CONF_PERSON_ENTITY_ID] == "person.alex_rivera"
+    assert saved[CONF_USER_NAME] == "Alex Rivera"
+    assert disc["candidates"][0]["configured_person_entity_id"] == "person.alex_rivera"

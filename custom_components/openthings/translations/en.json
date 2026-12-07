@@ -63,6 +63,7 @@
           "kl_secret": "Local BLE key (kl_secret hex, optional)",
           "user_id": "Withings User ID",
           "user_name": "Household member name",
+          "person_entity_id": "Linked Home Assistant person (optional)",
           "bed_name": "Bed name (matches partner mat for shared beds)",
           "bed_side": "Bed placement"
         }
@@ -82,6 +83,7 @@
           "kl_secret": "Replace kl_secret (leave blank to keep existing)",
           "user_id": "Withings User ID",
           "user_name": "Household member name",
+          "person_entity_id": "Linked Home Assistant person (optional)",
           "bed_name": "Bed name",
           "bed_side": "Bed placement",
           "remove": "Remove this device"
@@ -101,6 +103,7 @@
           "ssid": "2.4 GHz Wi-Fi SSID",
           "password": "Wi-Fi password",
           "name": "Device name",
+          "person_entity_id": "Linked Home Assistant person (optional)",
           "secret": "Device secret (optional)"
         }
       }

@@ -310,3 +310,48 @@ def test_stage_15_idle_does_not_create_phantom_zero_night() -> None:
     restored = SleepEngine.from_storage_dict(phantom_raw)
     assert "2026-12-07_0944" not in restored.nights
     assert restored.current_snapshot()["sleep_score"] == real_score
+
+
+def test_snapshot_temp_fallback_and_series_outlier_gating() -> None:
+    eng = SleepEngine()
+    t0 = 1796600000
+    eng.ingest_event(74, t0)
+    rows = [
+        HEADER,
+        _sample_row(t0 + 60, 1, 60.0, 15.0, pm=4100, mt=31.7, mic=458, rm=42),
+        _sample_row(t0 + 120, 2, 58.0, 14.0, pm=4120, mt=31.7, mic=458, rm=44),
+        # Corrupt raw HR spike & out-of-range HRV that must be gated out of detail series
+        _sample_row(t0 + 180, 1, 4241.0, 14.5, pm=4110, mt=31.7, mic=458, rm=0),
+    ]
+    eng.ingest_maint_csv("\n".join(rows))
+    # Subsequent storewamhf frames omit mcu_temp and mic_rms and include a stage=15 0.0 HR sample
+    eng.ingest_storewamhf(
+        [
+            {
+                "model": 63,
+                "format": "byvasistas",
+                "types": [44, 11, 57, 66],
+                "dates": [t0 + 240, t0 + 300],
+                "vasistas": [
+                    [2, 57.0, 14.0, 4130],
+                    [15, 0.0, 0.0, 3700],
+                ],
+            }
+        ]
+    )
+    eng.ingest_event(75, t0 + 300)
+
+    # Even if in-memory last_idle_temp is cleared across reload, latest non-None night sample is recovered
+    saved = eng.to_storage_dict()
+    saved["last_idle_temp"] = None
+    saved["last_idle_mic"] = None
+    reloaded = SleepEngine.from_storage_dict(saved)
+    snap = reloaded.current_snapshot()
+    assert snap["mat_temperature"] == 31.7
+    assert snap["mic_sound_level"] == 458
+
+    detail = reloaded.get_night_detail()
+    assert detail is not None
+    hr_series = detail["series"]["hr"]
+    assert all(v is None or (35.0 <= v <= 150.0) for v in hr_series), hr_series
+    assert detail["series"]["hrv_rmssd"][2] is None

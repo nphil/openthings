@@ -26,6 +26,7 @@ from .const import (
     CONF_BED_ID,
     CONF_BED_NAME,
     CONF_BED_SIDE,
+    CONF_PERSON_ENTITY_ID,
     DEFAULT_ENABLE_HTTP,
     DEFAULT_HTTP_PORT,
     DEFAULT_TLS_PORT,
@@ -44,6 +45,7 @@ from .const import (
     THERMO_MEASURE_TYPES,
     VALID_BED_SIDES,
     normalize_mac,
+    normalize_person_entity_id,
     slugify_bed_id,
 )
 from .sleep_engine import SleepEngine, _opt_float, _opt_int
@@ -86,6 +88,7 @@ class OpenThingsDevice:
     ble_mac: str = ""
     user_id: int = 1
     user_name: str = "User"
+    person_entity_id: str = ""
     bed_id: str = ""
     bed_name: str = ""
     bed_side: str = BED_SIDE_SINGLE
@@ -112,6 +115,7 @@ class OpenThingsDevice:
             "ble_mac": self.ble_mac,
             "user_id": self.user_id,
             "user_name": self.user_name,
+            "person_entity_id": self.person_entity_id,
             "bed_id": self.bed_id,
             "bed_name": self.bed_name,
             "bed_side": self.bed_side,
@@ -254,6 +258,10 @@ class OpenThingsHub:
                 existing.user_id = int(cfg["user_id"])
             if cfg.get("user_name"):
                 existing.user_name = str(cfg["user_name"]).strip()
+            if CONF_PERSON_ENTITY_ID in cfg:
+                existing.person_entity_id = normalize_person_entity_id(
+                    cfg.get(CONF_PERSON_ENTITY_ID)
+                )
             if CONF_BED_ID in cfg or CONF_BED_NAME in cfg:
                 existing.bed_id = bed_id
                 existing.bed_name = bed_name
@@ -270,6 +278,7 @@ class OpenThingsHub:
             ble_mac=str(cfg.get("ble_mac") or "").strip().upper(),
             user_id=int(cfg.get("user_id") or 1),
             user_name=str(cfg.get("user_name") or "User").strip(),
+            person_entity_id=normalize_person_entity_id(cfg.get(CONF_PERSON_ENTITY_ID)),
             bed_id=bed_id,
             bed_name=bed_name,
             bed_side=bed_side or BED_SIDE_SINGLE,
@@ -332,6 +341,7 @@ class OpenThingsHub:
                             "name": d.name,
                             "bed_side": d.bed_side,
                             "user_name": d.user_name,
+                            "person_entity_id": d.person_entity_id,
                             "in_bed": bool(d.engine.in_bed),
                         }
                         for d in devs
@@ -508,6 +518,10 @@ class OpenThingsHub:
                 dev.bed_name = str(state["bed_name"])
             if dev.bed_side == BED_SIDE_SINGLE and state.get("bed_side"):
                 dev.bed_side = _clean_bed_side(state["bed_side"])
+            if not dev.person_entity_id and state.get("person_entity_id"):
+                dev.person_entity_id = normalize_person_entity_id(
+                    state["person_entity_id"]
+                )
             dev.last_seen = float(state.get("last_seen", 0.0))
             dev.last_ip = str(state.get("last_ip", ""))
             dev.last_sync_latency_ms = float(state.get("last_sync_latency_ms", 0.0))

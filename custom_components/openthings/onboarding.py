@@ -39,6 +39,7 @@ from .const import (
     CONF_MAC,
     CONF_MODEL,
     CONF_NAME,
+    CONF_PERSON_ENTITY_ID,
     CONF_SECRET,
     CONF_USER_ID,
     CONF_USER_NAME,
@@ -50,6 +51,7 @@ from .const import (
     MODEL_WSM02,
     TARGET_YOW_FIRMWARE_VERSION,
     normalize_mac,
+    normalize_person_entity_id,
     slugify_bed_id,
 )
 
@@ -243,6 +245,7 @@ class OnboardingSession:
     kl_secret: str = ""
     user_id: int = 1
     user_name: str = "User"
+    person_entity_id: str = ""
     bed_mode: str = "separate"  # "shared" | "separate"
     bed_id: str = ""
     bed_name: str = ""
@@ -302,6 +305,7 @@ class OnboardingSession:
             "name": self.name,
             "user_id": self.user_id,
             "user_name": self.user_name,
+            "person_entity_id": self.person_entity_id,
             "bed_mode": self.bed_mode,
             "bed_id": self.bed_id,
             "bed_name": self.bed_name,
@@ -400,6 +404,7 @@ class OpenThingsOnboardingManager:
                 row["configured_bed_id"] = existing.bed_id
                 row["configured_bed_name"] = existing.bed_name
                 row["configured_bed_side"] = existing.bed_side
+                row["configured_person_entity_id"] = existing.person_entity_id
             active = self.sessions.get(ble_addr)
             if active is not None:
                 row["onboarding_stage"] = active.stage
@@ -517,7 +522,16 @@ class OpenThingsOnboardingManager:
 
         name = str(params.get("name") or "").strip() or f"Sleep Mat {addr[-5:]}"
         user_id = int(params.get("user_id") or (existing.user_id if existing else 1))
-        user_name = str(params.get("user_name") or name).strip() or "User"
+        person_entity_id = normalize_person_entity_id(params.get("person_entity_id"))
+        raw_user_name = str(params.get("user_name") or "").strip()
+        if person_entity_id and (not raw_user_name or raw_user_name == "User"):
+            states = getattr(self.hass, "states", None)
+            st = states.get(person_entity_id) if (states is not None and hasattr(states, "get")) else None
+            attrs = getattr(st, "attributes", None) or {}
+            resolved_name = str(attrs.get("friendly_name") or "").strip() if st is not None else ""
+            user_name = resolved_name or name
+        else:
+            user_name = raw_user_name or name
         bed_mode = str(params.get("bed_mode") or "separate").strip().lower()
         if bed_mode not in {"shared", "separate"}:
             bed_mode = "separate"
@@ -541,6 +555,7 @@ class OpenThingsOnboardingManager:
             kl_secret=str(params.get("kl_secret") or (existing.kl_secret if existing else "")).strip(),
             user_id=user_id,
             user_name=user_name,
+            person_entity_id=person_entity_id,
             bed_mode=bed_mode,
             bed_id=bed_id,
             bed_name=bed_name,
@@ -584,6 +599,7 @@ class OpenThingsOnboardingManager:
                 "kl_secret": session.kl_secret,
                 "user_id": session.user_id,
                 "user_name": session.user_name,
+                "person_entity_id": session.person_entity_id,
                 "bed_mode": session.bed_mode,
                 "bed_id": session.bed_id,
                 "bed_name": session.bed_name,
@@ -863,6 +879,7 @@ class OpenThingsOnboardingManager:
                 CONF_KL_SECRET: session.kl_secret,
                 CONF_USER_ID: session.user_id,
                 CONF_USER_NAME: session.user_name,
+                CONF_PERSON_ENTITY_ID: session.person_entity_id,
                 CONF_BED_ID: session.bed_id,
                 CONF_BED_NAME: session.bed_name,
                 CONF_BED_SIDE: session.bed_side,
