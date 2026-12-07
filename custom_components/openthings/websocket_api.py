@@ -9,7 +9,7 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
@@ -190,6 +190,8 @@ def _serialize_device_summary(dev: Any, hass: HomeAssistant | None = None) -> di
         "bed_name": dev.bed_name,
         "bed_side": dev.bed_side,
         "firmware_version": dev.firmware_version,
+        "supports_live_calibration": dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104,
+        "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
         "last_seen": dev.last_seen,
         "last_ip": dev.last_ip,
         "last_sync_latency_ms": dev.last_sync_latency_ms,
@@ -410,6 +412,8 @@ async def ws_ping_device(
         {
             "mac": dev.mac,
             "last_seen": dev.last_seen,
+            "supports_live_calibration": dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104,
+            "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
             "last_sync_latency_ms": dev.last_sync_latency_ms,
             "firmware_version": dev.firmware_version,
             "last_ip": dev.last_ip,
@@ -1058,6 +1062,121 @@ async def ws_remove_withings_entry(
     )
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/subscribe_calibration",
+        vol.Required("mac"): str,
+        vol.Optional("rate_hz", default=5): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
+    }
+)
+@websocket_api.async_response
+async def ws_subscribe_calibration(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    norm_mac = normalize_mac(msg["mac"])
+    dev = hub.devices.get(norm_mac)
+    if dev is None or dev.model != MODEL_WSM02:
+        connection.send_error(msg["id"], "not_found", f"Unknown Sleep Mat: {norm_mac}")
+        return
+
+    msg_id = msg["id"]
+
+    @callback
+    def _on_frame(frame: dict[str, Any]) -> None:
+        connection.send_message(
+            websocket_api.event_message(msg_id, {"event": "frame", "frame": frame})
+        )
+
+    sub_id = hub.subscribe_calibration(norm_mac, _on_frame, rate_hz=msg["rate_hz"])
+    connection.subscriptions[msg_id] = lambda: hub.unsubscribe_calibration(norm_mac, sub_id)
+    status = {
+        **hub.get_calibration_status(norm_mac),
+        "subscription_id": sub_id,
+    }
+    connection.send_result(msg_id, status)
+    connection.send_message(
+        websocket_api.event_message(msg_id, {"event": "status", **status})
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/calibration_command",
+        vol.Required("mac"): str,
+        vol.Required("action"): vol.In(
+            [
+                "capture_baseline",
+                "save_profile",
+                "reset_defaults",
+                "set_rate",
+                "evaluate_spot",
+                "rearm_http",
+                "ping",
+            ]
+        ),
+        vol.Optional("subscription_id", default=0): vol.Coerce(int),
+        vol.Optional("rate_hz", default=5): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
+        vol.Optional("dp_enter_min", default=0): vol.Coerce(int),
+        vol.Optional("p_forest_enter", default=0): vol.Coerce(int),
+        vol.Optional("exit_empty_ticks", default=0): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=30)
+        ),
+        vol.Optional("cal_enabled", default=True): bool,
+        vol.Optional("spot_label"): str,
+        vol.Optional("fit_grade"): str,
+        vol.Optional("empty_mmhg"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("occupied_mmhg"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("delta_mmhg"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("bcg_amp"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("ml_pct"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("samples"): list,
+    }
+)
+@websocket_api.async_response
+async def ws_calibration_command(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    norm_mac = normalize_mac(msg["mac"])
+    dev = hub.devices.get(norm_mac)
+    if dev is None or dev.model != MODEL_WSM02:
+        connection.send_error(msg["id"], "not_found", f"Unknown Sleep Mat: {norm_mac}")
+        return
+
+    action = str(msg["action"])
+    if action == "set_rate":
+        eff_rate = hub.set_calibration_rate(
+            norm_mac, int(msg.get("subscription_id") or 0), int(msg["rate_hz"])
+        )
+        connection.send_result(
+            msg["id"],
+            {"ok": True, "mac": norm_mac, "action": "set_rate", "rate_hz": eff_rate},
+        )
+        return
+
+    res = await hub.async_calibration_command(norm_mac, action, msg)
+    if res.get("ok"):
+        connection.send_result(msg["id"], res)
+    else:
+        connection.send_error(
+            msg["id"],
+            str(res.get("error") or "calibration_failed"),
+            f"Calibration command {action} failed ({res.get('error') or 'unknown'})",
+        )
+
+
 def async_register_websocket_api(hass: HomeAssistant) -> None:
     """Register all OpenThings WebSocket commands once per Home Assistant instance."""
     if hass.data.get(WS_REGISTERED_KEY):
@@ -1088,5 +1207,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_import_sources,
         ws_import_from_ha_withings,
         ws_remove_withings_entry,
+        ws_subscribe_calibration,
+        ws_calibration_command,
     ):
         websocket_api.async_register_command(hass, cmd)

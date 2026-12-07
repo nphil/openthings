@@ -1,0 +1,97 @@
+{
+  "model": "WSM02",
+  "version": 104,
+  "status": "candidate",
+  "sourceSha256": "d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3",
+  "outputSha256": "c19a5491be32b097e7937ed3981d8e4d01bc1474cd3f16e83a8a4c1a7f4ac9b9",
+  "size": 923576,
+  "applicationEnd": 523860,
+  "reservedFlashStart": 524280,
+  "extensionUsedBeforeTail": 8576,
+  "extensionFreeBeforeTail": 636,
+  "regions": [
+    {
+      "name": "command_table",
+      "address": 514644,
+      "length": 108
+    },
+    {
+      "name": "owner_code",
+      "address": 514752,
+      "length": 1852
+    },
+    {
+      "name": "url_wrapper",
+      "address": 516604,
+      "length": 24
+    },
+    {
+      "name": "receive_helper",
+      "address": 516628,
+      "length": 1253
+    },
+    {
+      "name": "receive_wrapper",
+      "address": 517882,
+      "length": 38
+    },
+    {
+      "name": "signature_schemes",
+      "address": 517920,
+      "length": 26
+    },
+    {
+      "name": "v101_code",
+      "address": 517948,
+      "length": 5164
+    },
+    {
+      "name": "presence_step_wrapper",
+      "address": 523112,
+      "length": 10
+    },
+    {
+      "name": "wifim_req_wrapper",
+      "address": 523122,
+      "length": 12
+    },
+    {
+      "name": "wifim_cleanup_wrapper",
+      "address": 523134,
+      "length": 86
+    }
+  ],
+  "table_va": 514644,
+  "url_va": 514752,
+  "handler_va": 515008,
+  "wrapper_va": 516604,
+  "helper_va": 516628,
+  "receive_wrapper_va": 517882,
+  "v101_va": 517948,
+  "v101_symbols": {
+    "$t": 517948,
+    "v104_send_one_telemetry": 518092,
+    "v104_read_snap": 519612,
+    "v104_siphash24": 519162,
+    "v104_sipround": 522840,
+    "v104_nv_load_if_needed": 521342,
+    "v104_apply_pending_key": 521590,
+    "v104_nv_flush_if_dirty": 521682,
+    "v104_fnv32": 523074,
+    "v104_live_timer_cb": 517948,
+    "v104_arm_timer_cb": 518518,
+    "v104_udp_recv_cb": 518544,
+    "v104_udp_init_cb": 519764,
+    "yow_presence_hook": 519848,
+    "yow_presence_get": 521848,
+    "yow_wifim_request": 521884,
+    "yow_wifim_connect": 521976,
+    "yow_get_saved_sync_flags": 522094,
+    "yow_wifim_cleanup": 522106,
+    "yow_ble_prestart": 522568,
+    "yow_mic_block": 522666
+  },
+  "schemes_va": 517920,
+  "transport": "http+https",
+  "hostLimit": 48
+}

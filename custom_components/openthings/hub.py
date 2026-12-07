@@ -2,22 +2,36 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import secrets
+import socket
 import ssl
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs
 
 from aiohttp import web
 
+from .calibration import (
+    OP_CAPTURE_BASELINE,
+    OP_RESET_CALIB,
+    OP_SET_CALIB,
+    OP_START,
+    OP_STOP,
+    compute_spot_recommendation,
+    decode_telemetry_packet,
+    derive_live_key,
+    encode_control_packet,
+)
 from .certs import ensure_tls_certificates
 from .const import (
     BED_SIDE_LEFT,
@@ -30,6 +44,7 @@ from .const import (
     DEFAULT_ENABLE_HTTP,
     DEFAULT_HTTP_PORT,
     DEFAULT_TLS_PORT,
+    DEFAULT_UDP_PORT,
     DOMAIN,
     EVENT_IN_BED,
     EVENT_OUT_OF_BED,
@@ -107,6 +122,8 @@ class OpenThingsDevice:
     session_count: int = 0
     active_activity_id: int | None = None
 
+    calibration_profile: dict[str, Any] = field(default_factory=dict)
+
     def to_storage_dict(self) -> dict[str, Any]:
         return {
             "mac": self.mac,
@@ -120,6 +137,7 @@ class OpenThingsDevice:
             "bed_name": self.bed_name,
             "bed_side": self.bed_side,
             "hardware_settings": dict(self.hardware_settings),
+            "calibration_profile": dict(self.calibration_profile),
             "engine": self.engine.to_storage_dict(),
             "scale_state": dict(self.scale_state),
             "thermo_state": dict(self.thermo_state),
@@ -173,6 +191,22 @@ def _build_tls_context(certs_dir: Path, lan_host: str) -> ssl.SSLContext:
     return ssl_ctx
 
 
+class _OpenThingsUdpProtocol(asyncio.DatagramProtocol):
+    """Receive-only UDP telemetry and ACK dispatcher."""
+
+    def __init__(self, hub: OpenThingsHub) -> None:
+        self._hub = hub
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        try:
+            self._hub._on_udp_datagram(data, addr)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Unhandled calibration UDP datagram error", exc_info=True)
+
+    def error_received(self, exc: Exception) -> None:
+        _LOGGER.debug("Calibration UDP socket error: %s", exc)
+
+
 class OpenThingsHub:
     """In-process TLS 1.3 and HTTP ingestion hub for Withings hardware."""
 
@@ -183,6 +217,7 @@ class OpenThingsHub:
         lan_host: str = "127.0.0.1",
         tls_port: int = DEFAULT_TLS_PORT,
         http_port: int = DEFAULT_HTTP_PORT,
+        udp_port: int = DEFAULT_UDP_PORT,
         enable_http: bool = DEFAULT_ENABLE_HTTP,
         certs_dir: Path | None = None,
         device_configs: list[dict[str, Any]] | None = None,
@@ -191,6 +226,7 @@ class OpenThingsHub:
         self.lan_host = lan_host.strip() or "127.0.0.1"
         self.tls_port = int(tls_port)
         self.http_port = int(http_port)
+        self.udp_port = int(udp_port)
         self.enable_http = bool(enable_http)
         if certs_dir is not None:
             self.certs_dir = certs_dir
@@ -209,6 +245,18 @@ class OpenThingsHub:
         self._runner: web.AppRunner | None = None
         self._tls_site: web.TCPSite | None = None
         self._http_site: web.TCPSite | None = None
+        self._udp_transport: Any = None
+        self._udp_protocol: Any = None
+        self._resolved_lan_ipv4: str = ""
+        self._calib_subs: dict[str, dict[int, tuple[Any, int]]] = {}
+        self._calib_keepalive_tasks: dict[str, Any] = {}
+        self._calib_last_frame: dict[str, dict[str, Any]] = {}
+        self._calib_history: dict[str, deque[dict[str, Any]]] = {}
+        self._calib_tx_seq: dict[str, int] = {}
+        self._calib_sent_ts: dict[tuple[str, int], float] = {}
+        self._calib_rx_meta: dict[str, dict[str, Any]] = {}
+        self._calib_ack_waiters: dict[tuple[str, int], Any] = {}
+        self._calib_next_sub_id: int = 1
         self._storage_loaded: bool = False
         self._store: Any = (
             Store(hass, STORAGE_VERSION, STORAGE_KEY)
@@ -230,6 +278,17 @@ class OpenThingsHub:
         if self._http_site and self._http_site._server and self._http_site._server.sockets:
             return int(self._http_site._server.sockets[0].getsockname()[1])
         return self.http_port
+
+    @property
+    def bound_udp_port(self) -> int:
+        if self._udp_transport is not None:
+            try:
+                sockname = self._udp_transport.get_extra_info("sockname")
+                if sockname and len(sockname) >= 2:
+                    return int(sockname[1])
+            except Exception:  # noqa: BLE001
+                pass
+        return self.udp_port
 
     def upsert_device(self, cfg: dict[str, Any]) -> OpenThingsDevice:
         """Register or update a configured device while preserving live state."""
@@ -362,7 +421,7 @@ class OpenThingsHub:
 
     def queue_device_command(self, mac: str, cmd: str) -> None:
         """Queue a one-shot remote command delivered via X-Yow-Cmd on next sync."""
-        if cmd not in ("reboot", "ble"):
+        if cmd not in ("reboot", "ble", "live"):
             raise ValueError(f"Unsupported remote device command: {cmd}")
         norm = normalize_mac(mac)
         self._pending_cmds[norm] = cmd
@@ -371,6 +430,426 @@ class OpenThingsHub:
     def get_pending_command(self, mac: str) -> str | None:
         """Return any pending one-shot X-Yow-Cmd for mac."""
         return self._pending_cmds.get(normalize_mac(mac))
+
+    def _next_calib_seq(self, mac: str) -> int:
+        norm = normalize_mac(mac)
+        prev = self._calib_tx_seq.get(norm, 0)
+        if prev <= 0:
+            base = max(1, (int(time.time()) - 1700000000) * 8) & 0x7FFFFFFF
+            seq = base or 1
+        else:
+            seq = (prev + 1) & 0x7FFFFFFF
+            if seq == 0:
+                seq = 1
+        self._calib_tx_seq[norm] = seq
+        return seq
+
+    def _calib_target_port(self, mac: str) -> int:
+        overrides = getattr(self, "_calib_device_udp_ports", None)
+        if isinstance(overrides, dict):
+            custom = overrides.get(normalize_mac(mac))
+            if custom:
+                return int(custom)
+        return DEFAULT_UDP_PORT
+
+    def _send_udp_control(
+        self,
+        mac: str,
+        *,
+        op: int,
+        rate_hz: int = 5,
+        ttl_s: int = 12,
+        flags: int = 0,
+        dp_enter_min: int = 0,
+        p_forest_enter: int = 0,
+        exit_empty_ticks: int = 0,
+        calib_flags: int = 0,
+    ) -> tuple[int, bool]:
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or not dev.secret or self._udp_transport is None:
+            return 0, False
+        meta = self._calib_rx_meta.get(norm) or {}
+        dst_ip = (dev.last_ip or str(meta.get("source_ip") or "")).strip()
+        if not dst_ip:
+            return 0, False
+        key = derive_live_key(dev.mac, dev.secret)
+        seq = self._next_calib_seq(norm)
+        pkt = encode_control_packet(
+            key,
+            op=op,
+            seq=seq,
+            rate_hz=rate_hz,
+            ttl_s=ttl_s,
+            flags=flags,
+            dp_enter_min=dp_enter_min,
+            p_forest_enter=p_forest_enter,
+            exit_empty_ticks=exit_empty_ticks,
+            calib_flags=calib_flags,
+            reply_port=self.bound_udp_port,
+        )
+        self._calib_sent_ts[(norm, seq)] = time.monotonic()
+        while len(self._calib_sent_ts) > 256:
+            oldest = next(iter(self._calib_sent_ts))
+            self._calib_sent_ts.pop(oldest, None)
+        try:
+            self._udp_transport.sendto(pkt, (dst_ip, self._calib_target_port(norm)))
+            return seq, True
+        except OSError as err:
+            _LOGGER.debug("Failed calibration UDP send mac=%s dst=%s: %s", norm, dst_ip, err)
+            return seq, False
+
+    def _on_udp_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        if len(data) < 64:
+            return
+        src_ip = addr[0] if addr else ""
+        candidates = [
+            d
+            for d in self.devices.values()
+            if d.model == MODEL_WSM02 and d.secret
+        ]
+        if src_ip:
+            candidates.sort(key=lambda d: 0 if d.last_ip == src_ip else 1)
+
+        matched_dev: OpenThingsDevice | None = None
+        frame: dict[str, Any] | None = None
+        for cand in candidates:
+            parsed = decode_telemetry_packet(data, derive_live_key(cand.mac, cand.secret))
+            if parsed is not None:
+                matched_dev = cand
+                frame = parsed
+                break
+        if matched_dev is None or frame is None:
+            return
+
+        mac = matched_dev.mac
+        meta = self._calib_rx_meta.setdefault(
+            mac,
+            {
+                "rx_frames": 0,
+                "dropped_frames": 0,
+                "last_tx_seq": 0,
+                "last_uptime_ms": 0,
+                "source_ip": "",
+                "last_rx_monotonic": 0.0,
+                "last_rtt_ms": None,
+            },
+        )
+        tx_seq = int(frame["tx_seq"])
+        uptime_ms = int(frame["uptime_ms"])
+        prev_seq = int(meta["last_tx_seq"])
+        prev_up = int(meta["last_uptime_ms"])
+        if prev_seq > 0 and tx_seq <= prev_seq:
+            if uptime_ms >= prev_up:
+                return
+            meta["last_tx_seq"] = 0
+        elif prev_seq > 0 and tx_seq > prev_seq + 1:
+            meta["dropped_frames"] = int(meta["dropped_frames"]) + (tx_seq - prev_seq - 1)
+
+        now = time.monotonic()
+        if src_ip and matched_dev.last_ip != src_ip:
+            matched_dev.last_ip = src_ip
+        echo_seq = int(frame["echo_seq"])
+        if echo_seq > 0:
+            sent_ts = self._calib_sent_ts.pop((mac, echo_seq), None)
+            if sent_ts is not None:
+                meta["last_rtt_ms"] = round(max(0.0, (now - sent_ts) * 1000.0), 2)
+
+        meta["last_tx_seq"] = tx_seq
+        meta["last_uptime_ms"] = uptime_ms
+        meta["rx_frames"] = int(meta["rx_frames"]) + 1
+        meta["last_rx_monotonic"] = now
+        if src_ip:
+            meta["source_ip"] = src_ip
+
+        # Keep live telemetry isolated in memory (no SleepEngine/Recorder/HA state writes).
+        payload: dict[str, Any] = {
+            **frame,
+            "mac": mac,
+            "received_at": time.time(),
+            "rtt_ms": meta["last_rtt_ms"],
+            "rx_frames": meta["rx_frames"],
+            "dropped_frames": meta["dropped_frames"],
+        }
+        self._calib_last_frame[mac] = payload
+        hist = self._calib_history.setdefault(mac, deque(maxlen=300))
+        hist.append(payload)
+
+        if echo_seq > 0:
+            waiter = self._calib_ack_waiters.pop((mac, echo_seq), None)
+            if waiter is not None and not waiter.done():
+                waiter.set_result(payload)
+
+        for sub_cb, _ in list((self._calib_subs.get(mac) or {}).values()):
+            try:
+                sub_cb(payload)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Calibration subscriber callback failed mac=%s", mac, exc_info=True)
+
+    async def _calib_keepalive_loop(self, mac: str) -> None:
+        norm = normalize_mac(mac)
+        try:
+            while self._calib_subs.get(norm):
+                await asyncio.sleep(4.0)
+                subs = self._calib_subs.get(norm)
+                if not subs:
+                    break
+                rate = max(1, min(10, max(r for _, r in subs.values())))
+                self._send_udp_control(norm, op=OP_START, rate_hz=rate, ttl_s=12, flags=0)
+        except asyncio.CancelledError:
+            return
+        finally:
+            cur = self._calib_keepalive_tasks.get(norm)
+            if cur is asyncio.current_task():
+                self._calib_keepalive_tasks.pop(norm, None)
+
+    def _effective_calib_rate(self, mac: str) -> int:
+        subs = self._calib_subs.get(normalize_mac(mac)) or {}
+        if not subs:
+            return 5
+        return max(1, min(10, max(r for _, r in subs.values())))
+
+    def get_calibration_status(self, mac: str) -> dict[str, Any]:
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        meta = dict(self._calib_rx_meta.get(norm) or {})
+        last_rx = float(meta.get("last_rx_monotonic") or 0.0)
+        active = bool(last_rx and (time.monotonic() - last_rx) < 3.0)
+        return {
+            "mac": norm,
+            "supports_live_calibration": bool(
+                dev and dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104
+            ),
+            "firmware_version": dev.firmware_version if dev else None,
+            "udp_port": self.bound_udp_port,
+            "has_key": bool(dev and dev.secret),
+            "has_ip": bool(dev and (dev.last_ip or meta.get("source_ip"))),
+            "stream_active": active,
+            "rate_hz": self._effective_calib_rate(norm),
+            "rx_frames": int(meta.get("rx_frames") or 0),
+            "dropped_frames": int(meta.get("dropped_frames") or 0),
+            "rtt_ms": meta.get("last_rtt_ms"),
+            "last_frame": dict(self._calib_last_frame.get(norm) or {}),
+            "history": list(self._calib_history.get(norm) or []),
+            "calibration_profile": dict(dev.calibration_profile) if dev else {},
+            "pending_cmd": self._pending_cmds.get(norm),
+        }
+
+    def subscribe_calibration(
+        self,
+        mac: str,
+        cb: Callable[[dict[str, Any]], None],
+        *,
+        rate_hz: int = 5,
+    ) -> int:
+        norm = normalize_mac(mac)
+        rate = max(1, min(10, int(rate_hz)))
+        sub_id = self._calib_next_sub_id
+        self._calib_next_sub_id += 1
+        subs = self._calib_subs.setdefault(norm, {})
+        subs[sub_id] = (cb, rate)
+        eff_rate = self._effective_calib_rate(norm)
+        self._send_udp_control(norm, op=OP_START, rate_hz=eff_rate, ttl_s=12, flags=1)
+        existing = self._calib_keepalive_tasks.get(norm)
+        if existing is None or existing.done():
+            try:
+                loop = asyncio.get_running_loop()
+                self._calib_keepalive_tasks[norm] = loop.create_task(
+                    self._calib_keepalive_loop(norm)
+                )
+            except RuntimeError:
+                pass
+        return sub_id
+
+    def set_calibration_rate(self, mac: str, sub_id: int, rate_hz: int) -> int:
+        norm = normalize_mac(mac)
+        rate = max(1, min(10, int(rate_hz)))
+        subs = self._calib_subs.get(norm)
+        if subs:
+            if sub_id in subs:
+                cb, _ = subs[sub_id]
+                subs[sub_id] = (cb, rate)
+            elif sub_id <= 0:
+                for sid, (cb, _old) in list(subs.items()):
+                    subs[sid] = (cb, rate)
+        eff_rate = self._effective_calib_rate(norm)
+        self._send_udp_control(norm, op=OP_START, rate_hz=eff_rate, ttl_s=12, flags=1)
+        return eff_rate
+
+    def unsubscribe_calibration(self, mac: str, sub_id: int) -> None:
+        norm = normalize_mac(mac)
+        subs = self._calib_subs.get(norm)
+        if not subs:
+            return
+        subs.pop(sub_id, None)
+        if not subs:
+            self._calib_subs.pop(norm, None)
+            task = self._calib_keepalive_tasks.pop(norm, None)
+            if task is not None and not task.done():
+                task.cancel()
+            if self._pending_cmds.get(norm) == "live":
+                self._pending_cmds.pop(norm, None)
+            self._send_udp_control(norm, op=OP_STOP, rate_hz=0, ttl_s=0)
+        else:
+            eff_rate = self._effective_calib_rate(norm)
+            self._send_udp_control(norm, op=OP_START, rate_hz=eff_rate, ttl_s=12, flags=0)
+
+    async def async_calibration_command(
+        self,
+        mac: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 2.5,
+    ) -> dict[str, Any]:
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None:
+            return {"ok": False, "error": "not_found", "mac": norm}
+        opts = dict(params or {})
+
+        if action == "evaluate_spot":
+            empty_mmhg = opts.get("empty_mmhg")
+            if empty_mmhg is not None:
+                empty_mmhg = float(empty_mmhg)
+            occ_samples = list(opts.get("samples") or [])
+            return {
+                "ok": True,
+                "mac": norm,
+                "recommendation": compute_spot_recommendation(empty_mmhg, occ_samples),
+            }
+
+        if action == "rearm_http":
+            self.queue_device_command(norm, "live")
+            return {"ok": True, "mac": norm, "queued": "live"}
+
+        if action in ("ping", "capture_baseline", "save_profile", "reset_defaults"):
+            if dev.firmware_version is not None and dev.firmware_version < 104:
+                return {
+                    "ok": False,
+                    "error": "firmware_upgrade_required",
+                    "mac": norm,
+                    "firmware_version": dev.firmware_version,
+                    "required_firmware_version": 104,
+                }
+
+        if action == "ping":
+            op = OP_START
+            kwargs: dict[str, Any] = {
+                "op": OP_START,
+                "rate_hz": self._effective_calib_rate(norm),
+                "ttl_s": 12,
+                "flags": 1,
+            }
+        elif action == "capture_baseline":
+            op = OP_CAPTURE_BASELINE
+            kwargs = {"op": op}
+        elif action == "save_profile":
+            op = OP_SET_CALIB
+            raw_dp = int(opts.get("dp_enter_min") or 0)
+            raw_pf = int(opts.get("p_forest_enter") or 0)
+            raw_exit = int(opts.get("exit_empty_ticks") or 0)
+            cal_enabled = bool(opts.get("cal_enabled", True))
+            dp_enter = max(120, min(800, raw_dp)) if raw_dp > 0 else 0
+            pf_enter = max(450, min(800, raw_pf)) if raw_pf > 0 else 0
+            exit_ticks = max(8, min(30, raw_exit)) if raw_exit > 0 else 0
+            kwargs = {
+                "op": op,
+                "dp_enter_min": dp_enter,
+                "p_forest_enter": pf_enter,
+                "exit_empty_ticks": exit_ticks,
+                "calib_flags": 1 if cal_enabled else 0,
+            }
+        elif action == "reset_defaults":
+            op = OP_RESET_CALIB
+            kwargs = {"op": op}
+        else:
+            return {"ok": False, "error": f"unknown_action:{action}", "mac": norm}
+
+        loop = asyncio.get_running_loop()
+        seq, sent = self._send_udp_control(norm, **kwargs)
+        if not sent or seq <= 0:
+            return {
+                "ok": False,
+                "error": "device_unreachable",
+                "mac": norm,
+                "has_ip": bool(dev.last_ip),
+                "has_key": bool(dev.secret),
+            }
+
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._calib_ack_waiters[(norm, seq)] = fut
+        try:
+            ack = await asyncio.wait_for(fut, timeout=max(0.2, float(timeout)))
+        except TimeoutError:
+            return {"ok": False, "error": "ack_timeout", "mac": norm, "seq": seq}
+        finally:
+            self._calib_ack_waiters.pop((norm, seq), None)
+
+        if action == "capture_baseline":
+            dev.calibration_profile = {
+                **dev.calibration_profile,
+                "cal_anchor_active": bool(ack.get("cal_anchor_active", True)),
+                "base_p_dc": int(ack.get("base_p") or 0),
+                "base_mmhg": round(float(ack.get("base_mmhg") or 0.0), 2),
+                "calib_rev": int(ack.get("calib_rev") or 0),
+                "baseline_captured_at": time.time(),
+            }
+            self._schedule_save()
+        elif action == "save_profile":
+            echoed_dp = (
+                int(ack["dp_enter_min"])
+                if "dp_enter_min" in ack and ack["dp_enter_min"] is not None
+                else kwargs["dp_enter_min"]
+            )
+            echoed_pf = (
+                int(ack["p_forest_enter"])
+                if "p_forest_enter" in ack and ack["p_forest_enter"] is not None
+                else kwargs["p_forest_enter"]
+            )
+            echoed_exit = (
+                int(ack["exit_empty_ticks"])
+                if "exit_empty_ticks" in ack and ack["exit_empty_ticks"] is not None
+                else kwargs["exit_empty_ticks"]
+            )
+            profile = {
+                **dev.calibration_profile,
+                "cal_enabled": bool(ack.get("cal_enabled", kwargs["calib_flags"] & 1)),
+                "cal_anchor_active": bool(
+                    ack.get("cal_anchor_active", dev.calibration_profile.get("cal_anchor_active", False))
+                ),
+                "dp_enter_min": echoed_dp,
+                "dp_enter_min_mmhg": round(echoed_dp / 100.0, 2),
+                "p_forest_enter": echoed_pf,
+                "exit_empty_ticks": echoed_exit,
+                "calib_rev": int(ack.get("calib_rev") or 0),
+                "saved_at": time.time(),
+            }
+            for meta_k in ("spot_label", "fit_grade", "empty_mmhg", "occupied_mmhg", "delta_mmhg", "bcg_amp", "ml_pct"):
+                if meta_k in opts and opts[meta_k] is not None:
+                    profile[meta_k] = opts[meta_k]
+            dev.calibration_profile = profile
+            self._schedule_save()
+        elif action == "reset_defaults":
+            dev.calibration_profile = {
+                "cal_enabled": False,
+                "cal_anchor_active": False,
+                "dp_enter_min": 0,
+                "p_forest_enter": 0,
+                "exit_empty_ticks": 0,
+                "calib_rev": int(ack.get("calib_rev") or 0),
+                "reset_at": time.time(),
+            }
+            self._schedule_save()
+
+        return {
+            "ok": True,
+            "mac": norm,
+            "action": action,
+            "seq": seq,
+            "ack": ack,
+            "calibration_profile": dict(dev.calibration_profile),
+        }
 
     def stage_wifi_ota(
         self,
@@ -415,6 +894,8 @@ class OpenThingsHub:
             "image": image,
             "offers": 0,
             "max_offers": 3,
+            "reopen_nudges": 0,
+            "close_nudges": 0,
             "bytes_served": 0,
             "completed": False,
             "staged_at": time.time(),
@@ -440,6 +921,37 @@ class OpenThingsHub:
         self._wifi_ota_by_token.pop(staged["token"], None)
         return True
 
+    def _wifi_ota_session_nudge_status(self, dev: OpenThingsDevice) -> int:
+        """Return status=2555 once per stage/offer so WSM02 closes session and runs OTA."""
+        staged = self._wifi_ota.get(dev.mac)
+        if staged is None:
+            return 0
+        if (
+            staged.get("completed")
+            or int(staged.get("bytes_served") or 0) > 0
+            or (
+                dev.firmware_version is not None
+                and dev.firmware_version == staged["target_version"]
+            )
+        ):
+            return 0
+        offers = int(staged.get("offers") or 0)
+        if offers == 0:
+            if int(staged.get("reopen_nudges") or 0) < 1:
+                staged["reopen_nudges"] = 1
+                _LOGGER.info("Nudging WSM02 session reopen for staged Wi-Fi OTA mac=%s", dev.mac)
+                return 2555
+            return 0
+        if int(staged.get("close_nudges") or 0) < offers:
+            staged["close_nudges"] = offers
+            _LOGGER.info(
+                "Nudging WSM02 session close to trigger chunked OTA download mac=%s offer=%d",
+                dev.mac,
+                offers,
+            )
+            return 2555
+        return 0
+
     def get_wifi_ota_status(self, mac: str) -> dict[str, Any] | None:
         """Return metadata for any currently staged Wi-Fi OTA payload."""
         staged = self._wifi_ota.get(normalize_mac(mac))
@@ -447,14 +959,53 @@ class OpenThingsHub:
             return None
         return {k: v for k, v in staged.items() if k != "image"}
 
-    def _cmd_headers(self, dev: OpenThingsDevice | None) -> dict[str, str] | None:
+    def _resolve_target_ipv4(self, request: web.Request | None = None) -> str:
+        """Resolve HA LAN IPv4 address reachable by LAN devices."""
+        if request is not None and request.transport is not None:
+            try:
+                sockname = request.transport.get_extra_info("sockname")
+                if sockname and sockname[0]:
+                    raw_ip = str(sockname[0]).split("%", 1)[0]
+                    ip_obj = ipaddress.ip_address(raw_ip)
+                    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+                        ip_obj = ip_obj.ipv4_mapped
+                    if isinstance(ip_obj, ipaddress.IPv4Address) and str(ip_obj) != "0.0.0.0":
+                        return str(ip_obj)
+            except (ValueError, IndexError, OSError):
+                pass
+        try:
+            ip_obj = ipaddress.ip_address(self.lan_host)
+            if isinstance(ip_obj, ipaddress.IPv4Address):
+                return str(ip_obj)
+        except ValueError:
+            pass
+        return self._resolved_lan_ipv4
+
+    def _cmd_headers(
+        self,
+        dev: OpenThingsDevice | None,
+        request: web.Request | None = None,
+        *,
+        include_live_config: bool = False,
+    ) -> dict[str, str] | None:
         if dev is None:
             return None
+        headers: dict[str, str] = {}
         cmd = self._pending_cmds.pop(dev.mac, None)
-        if not cmd:
-            return None
-        _LOGGER.info("Dispatched remote command mac=%s cmd=%s", dev.mac, cmd)
-        return {"X-Yow-Cmd": cmd}
+        if not cmd and self._calib_subs.get(dev.mac):
+            meta = self._calib_rx_meta.get(dev.mac) or {}
+            last_rx = float(meta.get("last_rx_monotonic", 0.0))
+            if (time.monotonic() - last_rx) > 2.5:
+                cmd = "live"
+        if cmd:
+            headers["X-Yow-Cmd"] = cmd
+            _LOGGER.info("Dispatched remote command mac=%s cmd=%s", dev.mac, cmd)
+        if (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
+            target_ip = self._resolve_target_ipv4(request)
+            if target_ip:
+                headers["X-Yow-Live-Key"] = derive_live_key(dev.mac, dev.secret).hex()
+                headers["X-Yow-Live-Target"] = f"{target_ip}:{self.bound_udp_port}"
+        return headers or None
 
     def _schedule_save(self) -> None:
         if self._store is not None:
@@ -534,6 +1085,8 @@ class OpenThingsHub:
                 dev.model = saved_model
             dev.session_count = int(state.get("session_count", 0))
             dev.active_activity_id = _opt_int(state.get("active_activity_id"))
+            if isinstance(state.get("calibration_profile"), dict):
+                dev.calibration_profile = dict(state["calibration_profile"])
 
         if migrated_from:
             _LOGGER.info("Migrated device history from %s into %s", migrated_from, STORAGE_KEY)
@@ -628,14 +1181,59 @@ class OpenThingsHub:
             await self.async_stop()
             raise
 
+        loop = asyncio.get_running_loop()
+        try:
+            ip_obj = ipaddress.ip_address(self.lan_host)
+            self._resolved_lan_ipv4 = str(ip_obj) if isinstance(ip_obj, ipaddress.IPv4Address) else ""
+        except ValueError:
+            try:
+                infos = await loop.getaddrinfo(self.lan_host, None, family=socket.AF_INET)
+                if infos:
+                    self._resolved_lan_ipv4 = str(infos[0][4][0])
+            except OSError:
+                self._resolved_lan_ipv4 = ""
+
+        try:
+            transport, protocol = await loop.create_datagram_endpoint(
+                lambda: _OpenThingsUdpProtocol(self),
+                local_addr=("0.0.0.0", self.udp_port),
+            )
+            self._udp_transport = transport
+            self._udp_protocol = protocol
+        except OSError as err:
+            _LOGGER.warning(
+                "Could not bind live calibration UDP port %d (%s); live UDP telemetry disabled",
+                self.udp_port,
+                err,
+            )
+
         _LOGGER.info(
-            "OpenThings hub listening on TLS 1.3 :%d%s (host=%s)",
+            "OpenThings hub listening on TLS 1.3 :%d%s, UDP :%d (host=%s)",
             self.bound_tls_port,
             f" and HTTP :{self.bound_http_port}" if self.enable_http else "",
+            self.bound_udp_port,
             self.lan_host,
         )
 
     async def async_stop(self) -> None:
+        for mac in list(self._calib_keepalive_tasks):
+            task = self._calib_keepalive_tasks.pop(mac, None)
+            if task is not None and not task.done():
+                task.cancel()
+        for mac in list(self._calib_subs):
+            self._send_udp_control(mac, op=OP_STOP, rate_hz=0, ttl_s=0)
+        self._calib_subs.clear()
+        for key in list(self._calib_ack_waiters):
+            fut = self._calib_ack_waiters.pop(key, None)
+            if fut is not None and not fut.done():
+                fut.cancel()
+        if self._udp_transport is not None:
+            try:
+                self._udp_transport.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._udp_transport = None
+            self._udp_protocol = None
         if self._store is not None:
             try:
                 await self._store.async_save(self._build_storage_payload())
@@ -833,7 +1431,10 @@ class OpenThingsHub:
             )
             self._notify_update(dev.mac)
             self._schedule_save()
-            return _json_keepalive_response(resp, extra_headers=self._cmd_headers(dev))
+            return _json_keepalive_response(
+                resp,
+                extra_headers=self._cmd_headers(dev, request, include_live_config=True),
+            )
 
         if action == "delete":
             sid = params.get("sessionid", "").strip()
@@ -882,8 +1483,9 @@ class OpenThingsHub:
         )
         self._notify_update(dev.mac)
         self._schedule_save()
+        nudge = self._wifi_ota_session_nudge_status(dev)
         return _json_keepalive_response(
-            {"status": 0, "body": {}},
+            {"status": nudge} if nudge else {"status": 0, "body": {}},
             extra_headers=self._cmd_headers(dev),
         )
 
@@ -911,8 +1513,9 @@ class OpenThingsHub:
         )
         self._notify_update(dev.mac)
         self._schedule_save()
+        nudge = self._wifi_ota_session_nudge_status(dev)
         return _json_keepalive_response(
-            {"status": 0, "body": {}},
+            {"status": nudge} if nudge else {"status": 0, "body": {}},
             extra_headers=self._cmd_headers(dev),
         )
 
@@ -939,8 +1542,9 @@ class OpenThingsHub:
         )
         self._notify_update(dev.mac)
         self._schedule_save()
+        nudge = self._wifi_ota_session_nudge_status(dev)
         return _json_keepalive_response(
-            {"status": 0, "body": {"id": aid}},
+            {"status": nudge} if nudge else {"status": 0, "body": {"id": aid}},
             extra_headers=self._cmd_headers(dev),
         )
 
@@ -975,8 +1579,9 @@ class OpenThingsHub:
         self._touch_device(dev, request, t0)
         self._notify_update(dev.mac)
         self._schedule_save()
+        nudge = self._wifi_ota_session_nudge_status(dev)
         return _json_keepalive_response(
-            {"status": 0, "body": {}},
+            {"status": nudge} if nudge else {"status": 0, "body": {}},
             extra_headers=self._cmd_headers(dev),
         )
 

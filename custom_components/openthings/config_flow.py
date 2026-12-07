@@ -44,6 +44,8 @@ from .const import (
     DEFAULT_ENABLE_HTTP,
     DEFAULT_HTTP_PORT,
     DEFAULT_TLS_PORT,
+    DEFAULT_UDP_PORT,
+    CONF_UDP_PORT,
     DOMAIN,
     MODEL_LABELS,
     MODEL_WSM02,
@@ -117,6 +119,7 @@ class OpenThingsConfigFlow(ConfigFlow, domain=DOMAIN):
             lan_host = str(user_input[CONF_LAN_HOST]).strip().lower()
             tls_port = int(user_input[CONF_TLS_PORT])
             http_port = int(user_input[CONF_HTTP_PORT])
+            udp_port = int(user_input.get(CONF_UDP_PORT, DEFAULT_UDP_PORT))
             enable_http = bool(user_input[CONF_ENABLE_HTTP])
 
             if not lan_host:
@@ -130,6 +133,7 @@ class OpenThingsConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_LAN_HOST: lan_host,
                         CONF_TLS_PORT: tls_port,
                         CONF_HTTP_PORT: http_port,
+                        CONF_UDP_PORT: udp_port,
                         CONF_ENABLE_HTTP: enable_http,
                     },
                     options={CONF_DEVICES: []},
@@ -142,6 +146,9 @@ class OpenThingsConfigFlow(ConfigFlow, domain=DOMAIN):
                     vol.Coerce(int), vol.Range(min=1024, max=65535)
                 ),
                 vol.Required(CONF_HTTP_PORT, default=DEFAULT_HTTP_PORT): vol.All(
+                    vol.Coerce(int), vol.Range(min=1024, max=65535)
+                ),
+                vol.Optional(CONF_UDP_PORT, default=DEFAULT_UDP_PORT): vol.All(
                     vol.Coerce(int), vol.Range(min=1024, max=65535)
                 ),
                 vol.Required(CONF_ENABLE_HTTP, default=DEFAULT_ENABLE_HTTP): bool,
@@ -161,6 +168,7 @@ class OpenThingsConfigFlow(ConfigFlow, domain=DOMAIN):
             lan_host = str(user_input[CONF_LAN_HOST]).strip().lower()
             tls_port = int(user_input[CONF_TLS_PORT])
             http_port = int(user_input[CONF_HTTP_PORT])
+            udp_port = int(user_input.get(CONF_UDP_PORT, cur.get(CONF_UDP_PORT, DEFAULT_UDP_PORT)))
             enable_http = bool(user_input[CONF_ENABLE_HTTP])
 
             if not lan_host:
@@ -174,6 +182,7 @@ class OpenThingsConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_LAN_HOST: lan_host,
                         CONF_TLS_PORT: tls_port,
                         CONF_HTTP_PORT: http_port,
+                        CONF_UDP_PORT: udp_port,
                         CONF_ENABLE_HTTP: enable_http,
                     },
                 )
@@ -186,6 +195,9 @@ class OpenThingsConfigFlow(ConfigFlow, domain=DOMAIN):
                 ): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
                 vol.Required(
                     CONF_HTTP_PORT, default=int(cur.get(CONF_HTTP_PORT, DEFAULT_HTTP_PORT))
+                ): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
+                vol.Optional(
+                    CONF_UDP_PORT, default=int(cur.get(CONF_UDP_PORT, DEFAULT_UDP_PORT))
                 ): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
                 vol.Required(
                     CONF_ENABLE_HTTP, default=bool(cur.get(CONF_ENABLE_HTTP, DEFAULT_ENABLE_HTTP))
@@ -226,6 +238,7 @@ class OpenThingsOptionsFlow(OptionsFlow):
             lan_host = str(user_input[CONF_LAN_HOST]).strip().lower()
             tls_port = int(user_input[CONF_TLS_PORT])
             http_port = int(user_input[CONF_HTTP_PORT])
+            udp_port = int(user_input.get(CONF_UDP_PORT, cur_data.get(CONF_UDP_PORT, DEFAULT_UDP_PORT)))
             enable_http = bool(user_input[CONF_ENABLE_HTTP])
             if not lan_host:
                 errors[CONF_LAN_HOST] = "invalid_host"
@@ -239,6 +252,7 @@ class OpenThingsOptionsFlow(OptionsFlow):
                         CONF_LAN_HOST: lan_host,
                         CONF_TLS_PORT: tls_port,
                         CONF_HTTP_PORT: http_port,
+                        CONF_UDP_PORT: udp_port,
                         CONF_ENABLE_HTTP: enable_http,
                     },
                 )
@@ -252,6 +266,9 @@ class OpenThingsOptionsFlow(OptionsFlow):
                 ): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
                 vol.Required(
                     CONF_HTTP_PORT, default=int(cur_data.get(CONF_HTTP_PORT, DEFAULT_HTTP_PORT))
+                ): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
+                vol.Optional(
+                    CONF_UDP_PORT, default=int(cur_data.get(CONF_UDP_PORT, DEFAULT_UDP_PORT))
                 ): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
                 vol.Required(
                     CONF_ENABLE_HTTP, default=bool(cur_data.get(CONF_ENABLE_HTTP, DEFAULT_ENABLE_HTTP))

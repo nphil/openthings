@@ -47,9 +47,12 @@
 
 ## Highlights
 
-- **100% Local Operation**: Local self-signed HTTPS (`8445`) and HTTP (`8085`) ingestion server with session HMAC verification, zero cloud round-trips, and non-blocking event-loop architecture.
+- **100% Local Operation**: Local self-signed HTTPS (`8445`), HTTP (`8085`), and authenticated live calibration UDP (`8446`) hub with session HMAC + SipHash-2-4 verification, zero cloud round-trips, and non-blocking event-loop architecture.
+- **Live Placement & Calibration Studio (`wsm02_v104`)**:
+  - Real-time `5 Hz` / `10 Hz` Wi-Fi UDP telemetry (`OTT1` / `OTL1`) streamed straight into Home Assistant WebSockets with zero Recorder history pollution.
+  - Material and Z-height-agnostic placement scoring (`delta_mmHg`, BCG coupling, compression headroom `< 110 mmHg`, ML lock), in-session spot comparison, and non-volatile per-bed sensitivity calibration in mat NVRAM (`0x1F2`).
 - **Guided Sleep Mat Onboarding Wizard**:
-  - **Factory-New or Reset Mats (`NOAUTH`)**: Hold the side pinhole for 5 seconds and OpenThings discovers the mat, extracts its hardware secret over BLE, flashes `v103` custom firmware, configures Wi-Fi and local sync, provisions a fresh `kl_secret`, clears factory mode, and reboots with **zero USB replugging**.
+  - **Factory-New or Reset Mats (`NOAUTH`)**: Hold the side pinhole for 5 seconds and OpenThings discovers the mat, extracts its hardware secret over BLE, flashes `v104` custom firmware, configures Wi-Fi and local sync, provisions a fresh `kl_secret`, clears factory mode, and reboots with **zero USB replugging**.
   - **Already-Paired Mats**: Keep an existing pairing by authenticating with `kl_secret` and following the guided replug checkpoint.
   - **Resumable Checkpoints**: Firmware flashing completion (`flash_completed`) is latched so fixing a Wi-Fi typo never re-flashes the mat.
 - **Shared King Bed & Separate Bed Topologies**:
@@ -59,14 +62,14 @@
   - Pull long-term sleep history from **Home Assistant's native Cloud `withings` integration** (`Cloud API + Recorder`), from **HA Recorder history**, or from an uploaded **Withings GDPR `.zip` / `sleep.csv` / `.json` export**.
   - Writes Home Assistant Long-Term Statistics strictly for live enabled OpenThings entities (zero orphaned statistics) and backfills the interactive 30-night Sleep Card.
 - **Tested Hardware & Compatibility**:
-  - **Verified End-to-End Hardware**: Withings Sleep / Sleep Analyzer (**`WSM02`**, model `63`, Bootloader 6) - end-to-end BLE onboarding, custom `v103` firmware flashing, dual-mat shared King bed pairing, and daily local HTTPS telemetry have been **tested only on `WSM02`** hardware.
+  - **Verified End-to-End Hardware**: Withings Sleep / Sleep Analyzer (**`WSM02`**, model `63`, Bootloader 6) - end-to-end BLE onboarding, custom `v104` firmware flashing, dual-mat shared King bed pairing, daily local HTTPS telemetry, and `UDP 8446` live calibration have been **tested only on `WSM02`** hardware.
   - **Untested Protocol-Parity Models**: Withings Body+ Scale (**`WBS05`**, model `5`) and Withings Thermo (**`SCT01`**, model `70`) payload/entity handlers are included from shared WPP/HTTP protocol parity, but have **not yet been hardware-tested** inside OpenThings. Revisions using Bootloader 8 (such as newer `WBS05S`) are not supported by BL6 patches.
 - **Trivial Rebranding**: Core constants live in [const.py](custom_components/openthings/const.py) and [openthings-brand.js](custom_components/openthings/www/openthings-brand.js).
 
 ## Installation
 
 ### Option 1: HACS / Home Assistant Marketplace (Recommended)
-1. Ensure Home Assistant's built-in **Bluetooth** integration is active (via a local adapter, USB dongle, or any optional active ESPHome Bluetooth Proxy) and that ports `8445` (HTTPS) and `8085` (HTTP) on your Home Assistant host are reachable from your Wi-Fi LAN.
+1. Ensure Home Assistant's built-in **Bluetooth** integration is active (via a local adapter, USB dongle, or any optional active ESPHome Bluetooth Proxy) and that ports `8445` (HTTPS), `8085` (HTTP), and `8446` (UDP, live calibration) on your Home Assistant host are reachable from your Wi-Fi LAN.
 2. Click the **Open in HACS** badge above, or manually add `https://github.com/nphil/openthings` as a custom **Integration** repository in HACS (or Home Assistant 2026.11+ Marketplace).
 3. Download **OpenThings** and restart Home Assistant.
 4. Add the **OpenThings** integration via **Settings > Devices & Services > Add Integration**, entering your Home Assistant LAN IP or hostname.

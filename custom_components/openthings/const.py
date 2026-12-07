@@ -8,11 +8,12 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.2.3"
-TARGET_YOW_FIRMWARE_VERSION = 103
+VERSION = "0.3.0"
+TARGET_YOW_FIRMWARE_VERSION = 104
 
 DEFAULT_TLS_PORT = 8445
 DEFAULT_HTTP_PORT = 8085
+DEFAULT_UDP_PORT = 8446
 DEFAULT_ENABLE_HTTP = True
 
 CARD_ASSET_BASE = f"/{DOMAIN}"
@@ -27,6 +28,7 @@ FIRMWARE_DIR_NAME = f"{DOMAIN}_firmware"
 
 CONF_TLS_PORT = "tls_port"
 CONF_HTTP_PORT = "http_port"
+CONF_UDP_PORT = "udp_port"
 CONF_ENABLE_HTTP = "enable_http"
 CONF_LAN_HOST = "lan_host"
 CONF_DEVICES = "devices"

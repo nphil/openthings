@@ -1,0 +1,104 @@
+/* Shared reserved-RAM state and calibration NVRAM ABI for WSM02 v104. */
+#ifndef YOW_STATE_H
+#define YOW_STATE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { Y101_MAGIC = 0x31303159u };       /* 'Y','1','0','1' */
+enum { YOW_CALIB_MAGIC = 0x32414359u };  /* 'Y','C','A','2' */
+enum { YOW_CALIB_ITEM = 0x1F2u };
+enum { YOW_LIVE_UDP_PORT = 8446u };
+
+typedef struct {
+    /* Offsets 0..39 preserve exact v101-v103 binary layout (pending_cmd at 35). */
+    uint32_t magic;
+    uint8_t fast_in_bed;
+    uint8_t stock_seen_in_bed;
+    uint8_t used_standby;
+    uint8_t standby_retried;
+    uint8_t sensitive_cached;
+    uint8_t mic_tail_blocks;
+    uint8_t forest_in_cnt;
+    uint8_t empty_ticks;
+    uint16_t enter_high_cnt;
+    uint16_t enter_drop_cnt;
+    uint16_t exit_ema;
+    uint16_t last_quiet_amp;
+    uint32_t last_rms_sum;
+    int32_t last_delta_p;
+    uint32_t saved_sync_flags;
+    uint8_t dead_ticks;
+    uint8_t prev_stock_pres;
+    uint8_t boot_warmed;
+    uint8_t pending_cmd;
+    int32_t prev_bcg_amp;
+
+    /* v104 live telemetry snapshot (seqlock protected by snap_seq). */
+    uint32_t snap_seq;
+    int32_t snap_press;
+    int32_t snap_p_dc;
+    int32_t snap_base_p;
+    int32_t snap_delta_p;
+    int32_t snap_bcg_amp;
+    int32_t snap_hr2;
+    int32_t snap_dp_norm;
+    int16_t snap_p_forest;
+    uint8_t snap_flags;
+    uint8_t nv_loaded;
+
+    /* v104 UDP & calibration runtime state. */
+    uint32_t udp_pcb_ptr;
+    uint32_t live_until_ms;
+    uint32_t live_cap_ms;
+    uint32_t live_dst_ip;
+    uint32_t fallback_dst_ip;
+    uint32_t rx_last_seq;
+    uint32_t tx_seq;
+    uint32_t echo_seq;
+    int32_t cal_empty_p_dc;
+    uint16_t live_dst_port;
+    uint16_t fallback_dst_port;
+    uint16_t live_period_ms;
+    uint16_t dp_enter_min;
+    uint16_t p_forest_enter;
+    uint8_t exit_empty_ticks;
+    uint8_t cal_enabled;
+    uint8_t cal_anchor_active;
+    uint8_t has_live_key;
+    uint8_t pending_key_dirty;
+    uint8_t nv_dirty;
+    uint8_t calib_rev;
+    uint8_t live_active;
+    uint8_t timer_armed;
+    uint8_t arm_pending;
+    uint8_t live_key[16];
+    uint8_t pending_key[16];
+    uint16_t mic_rms_snap;
+    uint16_t reserved_pad;
+} yow_state_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t dp_enter_min;
+    uint16_t p_forest_enter;
+    uint8_t exit_empty_ticks;
+    uint8_t flags; /* bit0: cal_enabled, bit1: has_live_key, bit2: anchor_active */
+    uint16_t reserved;
+    int32_t cal_empty_p_dc;
+    uint8_t live_key[16];
+    uint32_t checksum;
+} yow_calib_nv_t;
+
+_Static_assert(sizeof(yow_state_t) <= 0xC0, "yow_state_t exceeds 192-byte slot");
+_Static_assert(offsetof(yow_state_t, pending_cmd) == 35, "pending_cmd offset mismatch");
+_Static_assert(sizeof(yow_calib_nv_t) == 36, "yow_calib_nv_t size mismatch");
+
+#ifdef HOST_TEST
+extern yow_state_t host_yow_state;
+#define YOW_STATE (&host_yow_state)
+#else
+#define YOW_STATE ((volatile yow_state_t *)0x1fff5c68u)
+#endif
+
+#endif

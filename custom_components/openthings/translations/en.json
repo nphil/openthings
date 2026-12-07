@@ -8,6 +8,7 @@
           "lan_host": "Home Assistant LAN IP or hostname",
           "tls_port": "Local HTTPS/TLS port",
           "http_port": "Local HTTP port (for Wi-Fi firmware download / maintenance)",
+          "udp_port": "Local UDP port (for live calibration telemetry)",
           "enable_http": "Enable plain HTTP listener for Wi-Fi OTA & /once fallback"
         }
       },
@@ -18,6 +19,7 @@
           "lan_host": "Home Assistant LAN IP or hostname",
           "tls_port": "Local HTTPS/TLS port",
           "http_port": "Local HTTP port (for Wi-Fi firmware download / maintenance)",
+          "udp_port": "Local UDP port (for live calibration telemetry)",
           "enable_http": "Enable plain HTTP listener for Wi-Fi OTA & /once fallback"
         }
       }
@@ -49,6 +51,7 @@
           "lan_host": "Home Assistant LAN IP or hostname",
           "tls_port": "Local HTTPS/TLS port",
           "http_port": "Local HTTP port",
+          "udp_port": "Local UDP port (live calibration)",
           "enable_http": "Enable plain HTTP listener"
         }
       },

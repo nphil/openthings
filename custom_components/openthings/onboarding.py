@@ -58,6 +58,7 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 FIRMWARE_CANDIDATE_FILENAMES = (
+    "wsm02_yow_104.bin",
     "wsm02_yow_103.bin",
     "wsm02_yow_latest.bin",
 )
@@ -1017,8 +1018,9 @@ def _save_validated_firmware_sync(dest_dir: Path, raw: bytes) -> dict[str, Any]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     ver = int.from_bytes(raw[8:12], "little")
     sha256 = hashlib.sha256(raw).hexdigest()
-    target = dest_dir / FIRMWARE_CANDIDATE_FILENAMES[0]
-    tmp_path = dest_dir / f".{FIRMWARE_CANDIDATE_FILENAMES[0]}.{secrets.token_hex(6)}.tmp"
+    filename = f"wsm02_yow_{ver}.bin" if 100 <= ver < 1000 else FIRMWARE_CANDIDATE_FILENAMES[0]
+    target = dest_dir / filename
+    tmp_path = dest_dir / f".{filename}.{secrets.token_hex(6)}.tmp"
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
         with os.fdopen(fd, "wb") as handle:

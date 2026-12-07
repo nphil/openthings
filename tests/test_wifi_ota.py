@@ -213,6 +213,131 @@ def test_wifi_ota_stage_offer_range_serve_and_verify(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
+def test_wifi_ota_session_close_nudge_triggers_reopen_and_delete(tmp_path: Path) -> None:
+    image = _fake_wsm2_image(version=104, size=10000)
+
+    async def _run() -> None:
+        hub = OpenThingsHub(
+            None,
+            lan_host="127.0.0.1",
+            tls_port=0,
+            http_port=0,
+            enable_http=False,
+            certs_dir=tmp_path / "certs",
+            device_configs=[
+                {
+                    "mac": TEST_MAC,
+                    "name": "Sleep 10",
+                    "model": MODEL_WSM02,
+                    "secret": TEST_SECRET,
+                    "user_id": 42,
+                    "user_name": "Alex",
+                }
+            ],
+        )
+        await hub.async_start()
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", hub.bound_tls_port, ssl=ctx
+            )
+            try:
+                _, r_once = await _raw_http_exchange(reader, writer, "/once", {"action": "get"})
+                nonce = r_once["body"]["once"]
+                digest = hashlib.sha256(f"{TEST_MAC}:{TEST_SECRET}:{nonce}".encode()).hexdigest()
+                _, r_sess = await _raw_http_exchange(
+                    reader,
+                    writer,
+                    "/session",
+                    {
+                        "action": "new",
+                        "auth": TEST_MAC,
+                        "hash": digest,
+                        "currentfw": 103,
+                        "hashmethod": "sha256",
+                    },
+                )
+                sid = r_sess["body"]["sessionid"]
+
+                hub.stage_wifi_ota(TEST_MAC, image, transport="https")
+
+                # 1. With offers=0, first /v2/measure nudges 2555 once to reopen session
+                _, r_m1 = await _raw_http_exchange(
+                    reader,
+                    writer,
+                    "/v2/measure",
+                    {"action": "store", "sessionid": sid, "measuregrps": "[]"},
+                )
+                assert r_m1["status"] == 2555
+                assert hub.get_wifi_ota_status(TEST_MAC)["reopen_nudges"] == 1
+
+                # Retry without intervening session new returns normal status=0
+                _, r_m2 = await _raw_http_exchange(
+                    reader,
+                    writer,
+                    "/v2/measure",
+                    {"action": "store", "sessionid": sid, "measuregrps": "[]"},
+                )
+                assert r_m2["status"] == 0
+
+                # 2. After session new (offers=1), next sub-request returns 2555 once to trigger /session?action=delete
+                _, r_once2 = await _raw_http_exchange(reader, writer, "/once", {"action": "get"})
+                n2 = r_once2["body"]["once"]
+                d2 = hashlib.sha256(f"{TEST_MAC}:{TEST_SECRET}:{n2}".encode()).hexdigest()
+                _, r_sess2 = await _raw_http_exchange(
+                    reader,
+                    writer,
+                    "/session",
+                    {
+                        "action": "new",
+                        "auth": TEST_MAC,
+                        "hash": d2,
+                        "currentfw": 103,
+                        "hashmethod": "sha256",
+                    },
+                )
+                sid2 = r_sess2["body"]["sessionid"]
+                assert "blc" in r_sess2["body"]["syp"]
+
+                _, r_m3 = await _raw_http_exchange(
+                    reader,
+                    writer,
+                    "/v2/measure",
+                    {"action": "store", "sessionid": sid2, "measuregrps": "[]"},
+                )
+                assert r_m3["status"] == 2555
+                assert hub.get_wifi_ota_status(TEST_MAC)["close_nudges"] == 1
+
+                # No repeat nudge for the same offer
+                _, r_m4 = await _raw_http_exchange(
+                    reader,
+                    writer,
+                    "/v2/measure",
+                    {"action": "store", "sessionid": sid2, "measuregrps": "[]"},
+                )
+                assert r_m4["status"] == 0
+
+                # Simulate download progress; never nudges once bytes_served > 0
+                hub._wifi_ota[TEST_MAC]["bytes_served"] = 4096
+                hub._wifi_ota[TEST_MAC]["close_nudges"] = 0
+                _, r_m5 = await _raw_http_exchange(
+                    reader,
+                    writer,
+                    "/v2/measure",
+                    {"action": "store", "sessionid": sid2, "measuregrps": "[]"},
+                )
+                assert r_m5["status"] == 0
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            await hub.async_stop()
+
+    asyncio.run(_run())
+
+
 def test_ble_exclude_sources_skips_failed_proxy() -> None:
     addr = "00:24:E4:AA:BB:67"
 
