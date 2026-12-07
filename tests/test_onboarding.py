@@ -32,6 +32,7 @@ from custom_components.openthings.onboarding import (
     OnboardingSession,
     OpenThingsOnboardingManager,
     classify_onboarding_error,
+    is_custom_firmware_ready,
 )
 
 
@@ -173,6 +174,10 @@ def test_discover_candidates_unpacks_dict_and_error_classification(tmp_path: Pat
     assert classify_onboarding_error(RuntimeError("wrong password"))[0] == "wifi_failed"
     assert classify_onboarding_error(RuntimeError("SSID not found"))[0] == "ap_not_found"
     assert classify_onboarding_error(asyncio.CancelledError())[0] == "cancelled"
+    assert is_custom_firmware_ready(6201, 103) is False
+    assert is_custom_firmware_ready(100, 103) is False
+    assert is_custom_firmware_ready(103, 103) is True
+    assert is_custom_firmware_ready(None, 103) is False
 
 
 def test_noauth_zero_replug_and_shared_bed_partner_update(tmp_path: Path) -> None:
@@ -213,7 +218,7 @@ def test_noauth_zero_replug_and_shared_bed_partner_update(tmp_path: Path) -> Non
             return {
                 "ok": True,
                 "mac": "00:24:e4:aa:bb:20",
-                "firmware_version": 6201 - 6101,  # e.g. 100 < 103 -> needs flash
+                "firmware_version": 6201,  # stock 4-digit build must trigger v103 flash
                 "bootloader_version": 6,
                 "secret": "extracted_factory_secret",
                 "auth_mode": "noauth",
@@ -258,6 +263,10 @@ def test_noauth_zero_replug_and_shared_bed_partner_update(tmp_path: Path) -> Non
     onb_mod.dr.async_get = lambda _h: fake_dr  # type: ignore[assignment]
 
     async def _run() -> OnboardingSession:
+        probe_res = await mgr.async_probe_candidate("00:24:E4:AA:BB:21")
+        assert probe_res["ok"] is True
+        assert probe_res["needs_flash"] is True
+        probe_calls.clear()
         await mgr.async_start_job(
             {
                 "ble_address": "00:24:E4:AA:BB:21",

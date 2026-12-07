@@ -59,6 +59,18 @@ FIRMWARE_CANDIDATE_FILENAMES = (
 )
 
 
+def is_custom_firmware_ready(current_fw: int | None, target_fw: int) -> bool:
+    """Return True only when running custom YOW firmware (100..999) >= target_fw.
+
+    Stock Withings firmware uses 4-digit build numbers (e.g. 6201), which are
+    numerically >= 103 and must never skip flashing.
+    """
+    if current_fw is None:
+        return False
+    fw = int(current_fw)
+    return int(target_fw) <= fw < 1000
+
+
 @dataclass(frozen=True)
 class FirmwareArtifact:
     """Validated local firmware binary ready for BLE OTA."""
@@ -453,7 +465,7 @@ class OpenThingsOnboardingManager:
 
         fw_ver = probe.get("firmware_version")
         target_ver = firmware.version if firmware else TARGET_YOW_FIRMWARE_VERSION
-        needs_flash = fw_ver is None or int(fw_ver) < target_ver
+        needs_flash = not is_custom_firmware_ready(fw_ver, target_ver)
 
         wifi_mac = normalize_mac(probe.get("mac") or derive_wifi_mac_from_ble(addr))
         return {
@@ -639,14 +651,15 @@ class OpenThingsOnboardingManager:
             else:
                 session.set_check("firmware_file", "warn", "Local YOW binary not found")
 
-            needs_flash = (
-                session.current_fw is None or int(session.current_fw) < session.target_fw
-            ) and not session.flash_completed
+            already_custom = is_custom_firmware_ready(session.current_fw, session.target_fw)
+            if not already_custom:
+                session.flash_completed = False
+            needs_flash = not already_custom
             session.needs_flash = needs_flash
 
-            if not needs_flash and session.current_fw is not None and int(session.current_fw) >= session.target_fw:
+            if already_custom:
                 session.flash_completed = True
-                session.set_check("firmware_ready", "pass", f"Already running fw={session.current_fw}")
+                session.set_check("firmware_ready", "pass", f"Already running custom fw={session.current_fw}")
 
             # ------------------------------------------------------------------
             # Stage 2: BLE OTA Flash (skipped if already on >= v103 or checkpointed)
@@ -695,6 +708,7 @@ class OpenThingsOnboardingManager:
                 session.flash_completed = True
                 session.flash_pct = 100.0
                 session.overall_pct = 68
+                reboot_sent_at = time.time() - 1.0
 
                 # ------------------------------------------------------------------
                 # Stage 3: Post-flash reboot (NOAUTH = automatic, kl_secret = replug)
@@ -738,6 +752,11 @@ class OpenThingsOnboardingManager:
                 session.current_fw = post_probe.get("firmware_version")
                 if post_probe.get("secret"):
                     session.secret = str(post_probe["secret"])
+                if not is_custom_firmware_ready(session.current_fw, session.target_fw):
+                    session.flash_completed = False
+                    raise RuntimeError(
+                        f"Mat rebooted on fw={session.current_fw} instead of custom fw v{session.target_fw}; retry flashing."
+                    )
                 session.set_check("firmware_ready", "pass", f"Booted fw={session.current_fw}")
 
             # ------------------------------------------------------------------
