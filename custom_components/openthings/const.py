@@ -7,7 +7,7 @@ import re
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 TARGET_YOW_FIRMWARE_VERSION = 103
 
 DEFAULT_TLS_PORT = 8445
@@ -50,6 +50,12 @@ VALID_BED_SIDES: tuple[str, ...] = (BED_SIDE_SINGLE, BED_SIDE_LEFT, BED_SIDE_RIG
 MODEL_WSM02 = 63
 MODEL_WBS05 = 5
 MODEL_SCT01 = 70
+
+MODEL_CODES: dict[int, str] = {
+    MODEL_WSM02: "WSM02",
+    MODEL_WBS05: "WBS05",
+    MODEL_SCT01: "SCT01",
+}
 
 MODEL_LABELS: dict[int, str] = {
     MODEL_WSM02: "Sleep / Sleep Analyzer (WSM02)",

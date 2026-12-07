@@ -37,6 +37,7 @@ from .const import (
     DEFAULT_TLS_PORT,
     DOMAIN,
     FIRMWARE_DIR_NAME,
+    VERSION,
     normalize_mac,
 )
 from .hub import OpenThingsHub
@@ -124,15 +125,24 @@ async def _async_register_frontend_assets(hass: HomeAssistant) -> None:
             [StaticPathConfig(CARD_ASSET_BASE, str(www_dir), cache_headers=False)]
         )
 
-    # Register the Sleep Card module in Lovelace storage resources if writable.
+    # Register or cache-bust the Sleep Card module in Lovelace storage resources if writable.
     lovelace = hass.data.get("lovelace")
     resources = getattr(lovelace, "resources", None) if lovelace is not None else None
     if resources is None or not hasattr(resources, "async_items"):
         return
+    card_res_url = f"{CARD_URL}?v={VERSION}"
     try:
         existing = list(resources.async_items())
-        if not any(item.get("url") == CARD_URL for item in existing):
-            await resources.async_create_item({"res_type": "module", "url": CARD_URL})
+        matched = next(
+            (item for item in existing if str(item.get("url") or "").split("?", 1)[0] == CARD_URL),
+            None,
+        )
+        if matched is None:
+            await resources.async_create_item({"res_type": "module", "url": card_res_url})
+        elif matched.get("url") != card_res_url and hasattr(resources, "async_update_item"):
+            await resources.async_update_item(
+                matched["id"], {"res_type": "module", "url": card_res_url}
+            )
     except Exception as exc:  # noqa: BLE001
         _LOGGER.debug("Skipping automatic Lovelace resource registration: %s", exc)
 
@@ -461,7 +471,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: OpenThingsConfigEntry) 
         domain_data.pop(entry.entry_id, None)
         if not domain_data:
             hass.data.pop(DOMAIN, None)
-            hass.data.pop(ONBOARDING_MANAGER_KEY, None)
+            mgr = hass.data.get(ONBOARDING_MANAGER_KEY)
+            if not (mgr and any(s.running for s in mgr.sessions.values())):
+                hass.data.pop(ONBOARDING_MANAGER_KEY, None)
     return unload_ok
 
 

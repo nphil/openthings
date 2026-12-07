@@ -12,7 +12,7 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN, MODEL_LABELS, SIGNAL_DEVICE_NEW, SIGNAL_DEVICE_UPDATE
+from .const import DOMAIN, MODEL_CODES, MODEL_LABELS, SIGNAL_DEVICE_NEW, SIGNAL_DEVICE_UPDATE
 from .hub import OpenThingsDevice, OpenThingsHub
 
 
@@ -42,13 +42,20 @@ class OpenThingsEntity(RestoreEntity):
         dev = self.hub.devices.get(self.mac)
         model_id = dev.model if dev else 0
         fw = f"v{dev.firmware_version}" if (dev and dev.firmware_version) else None
+        hw_ver = (
+            f"BL{dev.bootloader_version}"
+            if (dev and dev.bootloader_version is not None)
+            else None
+        )
         return DeviceInfo(
             identifiers={(DOMAIN, self.mac)},
             connections={(CONNECTION_NETWORK_MAC, self.mac)},
             manufacturer="Withings",
             name=dev.name if dev else f"Withings {self.mac[-5:]}",
             model=MODEL_LABELS.get(model_id, f"Withings ({model_id})"),
+            model_id=MODEL_CODES.get(model_id),
             sw_version=fw,
+            hw_version=hw_ver,
         )
 
     async def async_added_to_hass(self) -> None:

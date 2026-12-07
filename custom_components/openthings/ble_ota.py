@@ -638,7 +638,16 @@ async def _wait_for_ble_device(
 ) -> tuple[Any, dict[str, Any]]:
     if bluetooth is None:
         raise RuntimeError("Home Assistant bluetooth component unavailable")
-    eff_min = min_seen_time if min_seen_time > 0.0 else max(0.0, time.monotonic() - 25.0)
+    now_mono = time.monotonic()
+    if min_seen_time > now_mono + 3600.0:
+        _LOGGER.warning(
+            "Ignoring non-monotonic min_seen_time=%.1f (now_mono=%.1f)",
+            min_seen_time,
+            now_mono,
+        )
+        eff_min = max(0.0, now_mono - 1.0)
+    else:
+        eff_min = min_seen_time if min_seen_time > 0.0 else max(0.0, now_mono - 25.0)
     deadline = time.monotonic() + max(0, wait_seconds)
     fallback_deadline: float | None = None
 
@@ -1046,6 +1055,8 @@ async def async_probe_for_onboarding(
                 "ok": True,
                 "address": addr,
                 "mac": normalize_mac(probe.get("mac") or ""),
+                "pid": probe.get("pid"),
+                "mfg_id": probe.get("mfg_id") or "",
                 "firmware_version": probe.get("firmware_version"),
                 "bootloader_version": probe.get("bootloader_version"),
                 "secret": probe.get("secret"),

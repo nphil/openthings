@@ -99,6 +99,8 @@ class OpenThingsDevice:
     last_ip: str = ""
     last_sync_latency_ms: float = 0.0
     firmware_version: int | None = None
+    bootloader_version: int | None = None
+    mfg_id: str = ""
     session_count: int = 0
     active_activity_id: int | None = None
 
@@ -121,6 +123,8 @@ class OpenThingsDevice:
             "last_ip": self.last_ip,
             "last_sync_latency_ms": self.last_sync_latency_ms,
             "firmware_version": self.firmware_version,
+            "bootloader_version": self.bootloader_version,
+            "mfg_id": self.mfg_id,
             "session_count": self.session_count,
             "active_activity_id": self.active_activity_id,
         }
@@ -508,6 +512,12 @@ class OpenThingsHub:
             dev.last_ip = str(state.get("last_ip", ""))
             dev.last_sync_latency_ms = float(state.get("last_sync_latency_ms", 0.0))
             dev.firmware_version = _opt_int(state.get("firmware_version"))
+            dev.bootloader_version = _opt_int(state.get("bootloader_version"))
+            if state.get("mfg_id"):
+                dev.mfg_id = str(state["mfg_id"]).strip()
+            saved_model = _opt_int(state.get("model"))
+            if saved_model is not None and saved_model > 0:
+                dev.model = saved_model
             dev.session_count = int(state.get("session_count", 0))
             dev.active_activity_id = _opt_int(state.get("active_activity_id"))
 
@@ -730,6 +740,11 @@ class OpenThingsHub:
             fw = _opt_int(params.get("currentfw"))
             if fw is not None:
                 dev.firmware_version = fw
+            if params.get("mfgid"):
+                dev.mfg_id = str(params["mfgid"]).strip()
+            sess_model = _opt_int(params.get("model"))
+            if sess_model is not None and sess_model > 0:
+                dev.model = sess_model
             dev.session_count += 1
             self._touch_device(dev, request, t0)
 
@@ -829,6 +844,9 @@ class OpenThingsHub:
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
+        ev_model = _opt_int(params.get("model"))
+        if ev_model is not None and ev_model > 0:
+            dev.model = ev_model
         ev_type = _opt_int(params.get("type"))
         epoch = _opt_int(params.get("epoch")) or int(time.time())
         if ev_type is not None:
@@ -891,6 +909,9 @@ class OpenThingsHub:
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
+        act_model = _opt_int(params.get("model"))
+        if act_model is not None and act_model > 0:
+            dev.model = act_model
         action = params.get("action", "store")
         aid = dev.engine.ingest_activity(action, params)
         dev.active_activity_id = aid
@@ -918,7 +939,22 @@ class OpenThingsHub:
 
         action = params.get("action", "")
         if action == "storewamhf":
-            dev.engine.ingest_storewamhf(params.get("measuregrps", "[]"))
+            raw_grps = params.get("measuregrps", "[]")
+            if isinstance(raw_grps, str):
+                try:
+                    parsed_grps = json.loads(raw_grps)
+                except ValueError:
+                    parsed_grps = []
+            else:
+                parsed_grps = raw_grps
+            if isinstance(parsed_grps, list):
+                for grp in parsed_grps:
+                    if isinstance(grp, dict):
+                        grp_model = _opt_int(grp.get("model"))
+                        if grp_model is not None and grp_model > 0:
+                            dev.model = grp_model
+                            break
+            dev.engine.ingest_storewamhf(parsed_grps)
         elif action == "store":
             self._ingest_device_measures(dev, params)
 
