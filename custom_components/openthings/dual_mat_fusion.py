@@ -442,9 +442,10 @@ def fuse_night_session(
     # Adjust firmware summary/event overrides only for categories actually fused.
     if snore_reassigned_ts:
         delta_snore_s = len(snore_reassigned_ts) * 60
-        raw_ev_snore = _opt_int(cloned_events.get("snoring"))
-        if raw_ev_snore is not None:
-            cloned_events["snoring"] = max(0, raw_ev_snore - delta_snore_s)
+        for src in (cloned_events, cloned_summary):
+            raw_snore = _opt_int(src.get("snoring"))
+            if raw_snore is not None:
+                src["snoring"] = max(0, raw_snore - delta_snore_s)
         cloned_summary.pop("snoring_episodes", None)
         cloned_events.pop("snoringepisodecount", None)
 
@@ -469,17 +470,20 @@ def fuse_night_session(
                 cloned_summary[sum_key] = int(cloned_summary[sum_key]) + add_s
             if _opt_int(cloned_events.get(ev_key)) is not None:
                 cloned_events[ev_key] = int(cloned_events[ev_key]) + add_s
-        if _opt_int(cloned_events.get("wakeupcount")) is not None:
-            cloned_events["wakeupcount"] = max(
-                0, int(cloned_events["wakeupcount"]) - len(motion_stage_smoothed_ts)
-            )
+        for src in (cloned_events, cloned_summary):
+            if _opt_int(src.get("wakeupcount")) is not None:
+                src["wakeupcount"] = max(
+                    0, int(src["wakeupcount"]) - len(motion_stage_smoothed_ts)
+                )
 
     if motion_hr_filtered_ts or ghost_hr_ts:
         for k in ("hr_average", "hr_min", "hr_max"):
             cloned_events.pop(k, None)
+            cloned_summary.pop(k, None)
     if motion_rr_filtered_ts or ghost_hr_ts:
         for k in ("rr_average", "rr_min", "rr_max"):
             cloned_events.pop(k, None)
+            cloned_summary.pop(k, None)
 
     fused_night = NightSession(
         night_id=night.night_id,

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+### Fixes
+- **Accurate WSM02 Morning Summary & AHI Scaling**: Unified `_derive_night_metrics()` lookups across both `night_events` and `activity_summary` (populated by `maint?action=store&type=1`), respected `-1` insufficient-data sentinels for `apnea_hypopnea_index` and `breathing_event_probability`, fixed the per-minute asleep AHI fallback scale (`1/60`-event units matching `apnea_medical_result`), synced `completed`/`in_progress` on `maint` summaries, and mirrored summary adjustments in `dual_mat_fusion.py`.
+
 ## 0.3.2
 
 ### Fixes
