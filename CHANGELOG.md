@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+### Fixes
+- **Stuck `In Bed` Occupancy on `storewamhf` Exit**: Fixed `SleepEngine.ingest_storewamhf` failing to clear `in_bed = False` when a trailing `stage=15` (out-of-bed) row matched an existing night session, plus automatic load-time reconciliation for any stuck session.
+- **Stop Idle `stage=15` Session Creep**: Bounded trailing `stage=15` attachment to `300s` after the last real occupied epoch so empty daytime/evening frames stop stretching prior brief sessions indefinitely.
+- **No Stale HR/RR Fallback While In Bed**: Prevented `current_snapshot()` and dual-mat fusion snapshots from leaking an earlier session's average HR/RR into live `heart_rate` / `respiratory_rate` before fresh in-bed vitals arrive.
+
 ## 0.3.1
 
 ### Highlights

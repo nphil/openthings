@@ -650,12 +650,22 @@ class SleepEngine:
                 continue
             self.nights.pop(drop_id, None)
 
+    def _last_occupied_ts(self, night: NightSession) -> int | None:
+        occ = [t for t, s in night.samples.items() if s.stage != 15]
+        return max(occ) if occ else None
+
     def _find_existing_real_night_for_ts(
-        self, epoch: int, max_gap_s: int = 1800
+        self, epoch: int, max_gap_s: int = 300
     ) -> NightSession | None:
         for nid in reversed(self._ordered_night_ids()):
             n = self.nights[nid]
-            if n.start_ts - max_gap_s <= epoch <= n.end_ts + max_gap_s:
+            ref_end = self._last_occupied_ts(n)
+            if ref_end is None:
+                if n.night_id == self._active_night_id and self.in_bed:
+                    ref_end = n.start_ts
+                else:
+                    continue
+            if n.start_ts - max_gap_s <= epoch <= ref_end + max_gap_s:
                 return n
         return None
 
@@ -802,9 +812,10 @@ class SleepEngine:
                 latest_in_bed = sample.stage != 15
 
             if sample.stage == 15:
-                existing_night = self._find_existing_real_night_for_ts(ts, max_gap_s=1800)
+                existing_night = self._find_existing_real_night_for_ts(ts, max_gap_s=300)
                 if existing_night is not None:
-                    if ts > existing_night.end_ts:
+                    ref_end = self._last_occupied_ts(existing_night) or existing_night.start_ts
+                    if ts > existing_night.end_ts and ts <= ref_end + 300:
                         existing_night.end_ts = ts
                     existing_night.samples[ts] = sample
                     touched.add(existing_night.night_id)
@@ -887,7 +898,7 @@ class SleepEngine:
                 has_vitals = any((parsed_fields.get(k) or 0) > 0 for k in ("hr", "rr", "hrv_rmssd", "hrv_sdnn"))
                 is_idle_row = parsed_fields.get("stage") in (None, 15) and not has_vitals
                 if is_idle_row:
-                    night = self._find_existing_real_night_for_ts(ts, max_gap_s=1800)
+                    night = self._find_existing_real_night_for_ts(ts, max_gap_s=300)
                     if night is None:
                         if parsed_fields.get("stage") == 15 and ts >= self.last_presence_ts:
                             self.last_presence_ts = ts
@@ -906,6 +917,21 @@ class SleepEngine:
                     setattr(sample, attr, parsed)
 
                 night.samples[ts] = sample
+                if parsed_fields.get("stage") in (0, 1, 2, 3) and ts >= self.last_presence_ts:
+                    self.last_presence_ts = ts
+                    self.in_bed = True
+                elif (
+                    is_idle_row
+                    and parsed_fields.get("stage") == 15
+                    and ts >= self.last_presence_ts
+                ):
+                    had_occupied_since_event = any(
+                        t >= self.last_presence_ts and t < ts and s.stage != 15
+                        for t, s in night.samples.items()
+                    )
+                    if had_occupied_since_event or ts >= self.last_presence_ts + 180:
+                        self.last_presence_ts = ts
+                        self.in_bed = False
                 touched.add(night.night_id)
                 rows_added += 1
 
@@ -1152,7 +1178,7 @@ class SleepEngine:
 
         cur_hr: float | None = None
         cur_rr: float | None = None
-        if latest_sample is not None:
+        if latest_sample is not None and (not self.in_bed or sample_is_fresh):
             if _valid_hr(
                 latest_sample.hr_filtered or latest_sample.hr,
                 latest_sample.hrrr_gain,
@@ -1259,11 +1285,11 @@ class SleepEngine:
             "time_to_wakeup_minutes": round(m["duration_to_wakeup_s"] / 60.0, 1)
             if m["duration_to_wakeup_s"] is not None
             else None,
-            "heart_rate": cur_hr if cur_hr is not None else m["hr_avg"],
+            "heart_rate": cur_hr if self.in_bed else (cur_hr if cur_hr is not None else m["hr_avg"]),
             "average_heart_rate": m["hr_avg"],
             "minimum_heart_rate": m["hr_min"],
             "maximum_heart_rate": m["hr_max"],
-            "respiratory_rate": cur_rr if cur_rr is not None else m["rr_avg"],
+            "respiratory_rate": cur_rr if self.in_bed else (cur_rr if cur_rr is not None else m["rr_avg"]),
             "average_respiratory_rate": m["rr_avg"],
             "hrv_rmssd": m["hrv_rmssd"],
             "hrv_sdnn": m["hrv_sdnn"],
@@ -1399,6 +1425,36 @@ class SleepEngine:
             "nights": [self.nights[nid].to_dict() for nid in self._ordered_night_ids()],
         }
 
+    def _reconcile_trailing_idle(self) -> None:
+        """Trim trailing empty stage=15 creep and reconcile stale in_bed state on load."""
+        latest_night = self._latest_night()
+        if self.in_bed and latest_night is not None and latest_night.samples:
+            max_ts = max(latest_night.samples)
+            max_s = latest_night.samples[max_ts]
+            if max_s.stage == 15 and max_ts >= self.last_presence_ts:
+                had_occ = any(
+                    t >= self.last_presence_ts and t < max_ts and s.stage != 15
+                    for t, s in latest_night.samples.items()
+                )
+                if had_occ or max_ts >= self.last_presence_ts + 180:
+                    self.in_bed = False
+                    self.last_presence_ts = max_ts
+
+        for night in self.nights.values():
+            last_occ = self._last_occupied_ts(night)
+            if last_occ is None:
+                continue
+            stale_ts = [
+                t for t, s in night.samples.items()
+                if s.stage == 15 and t > last_occ + 300
+            ]
+            if stale_ts:
+                for t in stale_ts:
+                    night.samples.pop(t, None)
+                if not night.completed and night.end_ts > last_occ + 300:
+                    night.end_ts = max(night.start_ts, last_occ)
+                self._recompute_night(night)
+
     @classmethod
     def from_storage_dict(cls, raw: dict[str, Any] | None) -> SleepEngine:
         eng = cls()
@@ -1418,6 +1474,7 @@ class SleepEngine:
             night = NightSession.from_dict(item)
             eng.nights[night.night_id] = night
         eng._drop_phantom_nights()
+        eng._reconcile_trailing_idle()
         eng._prune_nights()
         eng._bump_rev()
         return eng

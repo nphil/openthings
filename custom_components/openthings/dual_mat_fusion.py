@@ -603,8 +603,16 @@ def build_fused_snapshot(
         and (latest_sample.snoring or 0) > 0
     )
 
-    cur_hr = _effective_hr(latest_sample) if latest_sample is not None else None
-    cur_rr = _effective_rr(latest_sample) if latest_sample is not None else None
+    cur_hr = (
+        _effective_hr(latest_sample)
+        if (latest_sample is not None and (not self_engine.in_bed or sample_is_fresh))
+        else None
+    )
+    cur_rr = (
+        _effective_rr(latest_sample)
+        if (latest_sample is not None and (not self_engine.in_bed or sample_is_fresh))
+        else None
+    )
 
     base_snap.update(
         {
@@ -624,11 +632,11 @@ def build_fused_snapshot(
             "rem_sleep_minutes": round(m["rem_s"] / 60.0, 1),
             "awake_minutes": round(m["awake_s"] / 60.0, 1),
             "wakeup_count": m["wakeup_count"],
-            "heart_rate": cur_hr if cur_hr is not None else m["hr_avg"],
+            "heart_rate": cur_hr if self_engine.in_bed else (cur_hr if cur_hr is not None else m["hr_avg"]),
             "average_heart_rate": m["hr_avg"],
             "minimum_heart_rate": m["hr_min"],
             "maximum_heart_rate": m["hr_max"],
-            "respiratory_rate": cur_rr if cur_rr is not None else m["rr_avg"],
+            "respiratory_rate": cur_rr if self_engine.in_bed else (cur_rr if cur_rr is not None else m["rr_avg"]),
             "average_respiratory_rate": m["rr_avg"],
             "snoring_minutes": round(m["snoring_s"] / 60.0, 1),
             "snoring_episodes": m["snoring_episodes"],
