@@ -8,7 +8,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .const import BRAND_NAME, DOMAIN, VERSION
+from .const import BRAND_NAME, DOMAIN, MODEL_WSM02, VERSION
 from .hub import OpenThingsHub
 
 TO_REDACT = {
@@ -46,6 +46,7 @@ async def async_get_config_entry_diagnostics(
         beds_info = hub.list_beds()
         for mac, dev in hub.devices.items():
             ota = hub.get_wifi_ota_status(mac)
+            snap = hub.get_sleep_snapshot(mac) if dev.model == MODEL_WSM02 else {}
             devices_info.append(
                 {
                     "mac": mac,
@@ -67,6 +68,7 @@ async def async_get_config_entry_diagnostics(
                     "night_count": len(dev.engine.nights),
                     "in_bed": dev.engine.in_bed,
                     "hardware_settings": dict(dev.hardware_settings),
+                    "dual_mat_fusion": snap.get("crosstalk") if dev.model == MODEL_WSM02 else None,
                     "wifi_ota": {k: v for k, v in ota.items() if k != "token"}
                     if ota
                     else None,
