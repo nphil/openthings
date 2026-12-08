@@ -72,9 +72,18 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         dev = self.hub.devices.get(self.mac)
-        if dev is not None and dev.person_entity_id:
-            return {"person_entity_id": dev.person_entity_id}
-        return None
+        if dev is None:
+            return None
+        attrs: dict[str, Any] = {}
+        if dev.person_entity_id:
+            attrs["person_entity_id"] = dev.person_entity_id
+        if self.entity_description.snapshot_key == "snoring_active":
+            snap = self.hub.get_sleep_snapshot(self.mac)
+            ct = snap.get("crosstalk")
+            if isinstance(ct, dict):
+                attrs["dual_mat_fusion"] = True
+                attrs["live_snore_reassigned"] = bool(ct.get("live_snore_reassigned", False))
+        return attrs or None
 
     @property
     def is_on(self) -> bool | None:
@@ -89,7 +98,7 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
                 if self.entity_description.snapshot_key in ("in_bed", "asleep", "snoring_active")
                 else None
             )
-        snap = dev.engine.current_snapshot()
+        snap = self.hub.get_sleep_snapshot(self.mac)
         return bool(snap.get(self.entity_description.snapshot_key, False))
 
 

@@ -12,6 +12,7 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
   OpenThingsHub (hub.py)
    ├── Nonce/HMAC session validation (constant-time hmac.compare_digest)
    ├── Per-device SleepEngine (sleep_engine.py) with mutation _rev snapshot cache
+   ├── Dual-Mat Cross-Correlation Fusion (dual_mat_fusion.py) for shared Left/Right beds
    ├── Isolated UDP Calibration Buffer (zero SleepEngine / HA state / Recorder writes)
    ├── Shared-bed grouping (list_beds -> left/right/single)
    └── Chunked Wi-Fi OTA endpoint (/fw/<token>)

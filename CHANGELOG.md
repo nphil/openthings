@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+### Highlights
+- **Hub-Side Non-Destructive Dual-Mat Cross-Correlation Fusion**:
+  - Automatically pairs `Left` + `Right` `WSM02` sleep mats sharing a `bed_id` in `OpenThingsHub` (`dual_mat_fusion.py`), applying three read-only cross-correlation filters without altering stored raw `MinuteSample` data or requiring a firmware flash:
+    - **Snoring Attribution**: Compares acoustic energy (`mic_rms`) plus breathing/coupling tie-breakers across both mats during overlapping snoring minutes so snoring is attributed to the primary snorer rather than penalizing both sleepers (`snoring_active`, `snoring_duration`, `snoring_episodes`, and `breathing_acoustics`).
+    - **Partner-Motion Crosstalk Dampening**: Smooths isolated 1-minute `awake` interruptions and suppresses single-epoch HR/RR glitch spikes on a calm sleeper when the partner mat registers a sharp movement burst (`mvt_score`), preserving genuine mutual motion and sustained wakeups.
+    - **Ghost Heartbeat / Bleed-Through Rejection**: Filters consecutive off-axis / weak-coupling (`hrrr_gain >= 240`) epochs whose HR (`+-1.5 bpm`) and RR (`+-1.0 br/m`) mirror a strongly coupled partner.
+  - Exposes quantified per-night and live `crosstalk` counters (`partner_motion_epochs`, `shared_snore_reassigned_min`, `ghost_hr_epochs`, `raw_snoring_s` vs `fused_snoring_s`, `raw_wakeup_count` vs `fused_wakeup_count`, `raw_hr_avg` vs `fused_hr_avg`) in `openthings/get_sleep_data`, `openthings/get_night_detail`, `openthings/get_sleep_history`, sensor attributes (`recovery_score`, `snoring_duration`, `snoring_active`), diagnostics, and Recovery insights.
+
 ## 0.3.0
 
 ### Highlights

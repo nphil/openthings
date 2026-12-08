@@ -171,8 +171,13 @@ def _enrich_beds_with_persons(
     return out
 
 
-def _serialize_device_summary(dev: Any, hass: HomeAssistant | None = None) -> dict[str, Any]:
-    snap = dev.engine.current_snapshot() if dev.model == MODEL_WSM02 else {}
+def _serialize_device_summary(
+    dev: Any, hass: HomeAssistant | None = None, hub: Any | None = None
+) -> dict[str, Any]:
+    if dev.model == MODEL_WSM02:
+        snap = hub.get_sleep_snapshot(dev.mac) if hub is not None else dev.engine.current_snapshot()
+    else:
+        snap = {}
     person_info = _resolve_person_info(hass, getattr(dev, "person_entity_id", ""))
     return {
         "mac": dev.mac,
@@ -254,16 +259,16 @@ async def ws_get_sleep_data(
             msg["id"],
             {
                 "configured": False,
-                "devices": [_serialize_device_summary(d, hass) for d in hub.devices.values()],
+                "devices": [_serialize_device_summary(d, hass, hub) for d in hub.devices.values()],
                 "beds": beds,
             },
         )
         return
 
     night_id = msg.get("night_id")
-    current = dev.engine.current_snapshot()
-    detail = dev.engine.get_night_detail(night_id)
-    overview = dev.engine.get_overview(nights=14)
+    current = hub.get_sleep_snapshot(dev.mac)
+    detail = hub.get_night_detail(dev.mac, night_id)
+    overview = hub.get_sleep_overview(dev.mac, nights=14)
 
     # Find matching bed record (so UI renders shared King Left/Right or "+ Add mat")
     active_bed = None
@@ -279,8 +284,8 @@ async def ws_get_sleep_data(
                 pdev = hub.devices.get(m["mac"])
                 if pdev is not None:
                     partner = {
-                        **_serialize_device_summary(pdev, hass),
-                        "current": pdev.engine.current_snapshot(),
+                        **_serialize_device_summary(pdev, hass, hub),
+                        "current": hub.get_sleep_snapshot(pdev.mac),
                     }
                     break
 
@@ -288,14 +293,14 @@ async def ws_get_sleep_data(
         msg["id"],
         {
             "configured": True,
-            "device": _serialize_device_summary(dev, hass),
+            "device": _serialize_device_summary(dev, hass, hub),
             "partner": partner,
             "bed": active_bed,
             "beds": beds,
             "current": current,
             "night_detail": detail,
             "overview": overview,
-            "devices": [_serialize_device_summary(d, hass) for d in hub.devices.values()],
+            "devices": [_serialize_device_summary(d, hass, hub) for d in hub.devices.values()],
         },
     )
 
@@ -321,7 +326,7 @@ async def ws_get_sleep_history(
     if dev is None or dev.model != MODEL_WSM02:
         connection.send_result(msg["id"], {"nights": []})
         return
-    connection.send_result(msg["id"], dev.engine.get_overview(nights=msg["nights"]))
+    connection.send_result(msg["id"], hub.get_sleep_overview(dev.mac, nights=msg["nights"]))
 
 
 @websocket_api.websocket_command(
@@ -345,7 +350,7 @@ async def ws_get_night_detail(
     if dev is None or dev.model != MODEL_WSM02:
         connection.send_result(msg["id"], {"night": None})
         return
-    connection.send_result(msg["id"], {"night": dev.engine.get_night_detail(msg.get("night_id"))})
+    connection.send_result(msg["id"], {"night": hub.get_night_detail(dev.mac, msg.get("night_id"))})
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/list_devices"})
@@ -363,7 +368,7 @@ async def ws_list_devices(
     dev_reg = dr.async_get(hass)
     devices_out = []
     for dev in hub.devices.values():
-        item = _serialize_device_summary(dev, hass)
+        item = _serialize_device_summary(dev, hass, hub)
         reg_dev = dev_reg.async_get_device(identifiers={(DOMAIN, dev.mac)})
         item["area_id"] = reg_dev.area_id if reg_dev else None
         area_obj = area_reg.async_get_area(reg_dev.area_id) if reg_dev and reg_dev.area_id else None

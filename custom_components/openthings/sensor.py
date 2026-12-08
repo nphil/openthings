@@ -67,8 +67,9 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         attrs_fn=lambda _d, s: {
             "pillars": s.get("recovery_pillars"),
             "insights": s.get("recovery_insights"),
+            **({"crosstalk": s["crosstalk"]} if s.get("crosstalk") else {}),
         }
-        if s.get("recovery_pillars")
+        if s.get("recovery_pillars") or s.get("crosstalk")
         else None,
     ),
     OpenThingsSensorDescription(
@@ -255,6 +256,13 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:account-voice",
         value_fn=lambda _d, s: s.get("snoring_minutes"),
+        attrs_fn=lambda _d, s: {
+            "raw_snoring_minutes": round(s["crosstalk"]["raw_snoring_s"] / 60.0, 1),
+            "shared_snore_reassigned_min": s["crosstalk"]["shared_snore_reassigned_min"],
+            "partner_mac": s["crosstalk"]["partner_mac"],
+        }
+        if s.get("crosstalk")
+        else None,
     ),
     OpenThingsSensorDescription(
         key="snoring_episodes",
@@ -456,7 +464,7 @@ class OpenThingsSensor(OpenThingsEntity, SensorEntity):
         dev = self.hub.devices.get(self.mac)
         if dev is None:
             return None
-        snap = dev.engine.current_snapshot() if dev.model == MODEL_WSM02 else {}
+        snap = self.hub.get_sleep_snapshot(self.mac) if dev.model == MODEL_WSM02 else {}
         val = self.entity_description.value_fn(dev, snap)
         if val is not None:
             return val
@@ -480,7 +488,7 @@ class OpenThingsSensor(OpenThingsEntity, SensorEntity):
         dev = self.hub.devices.get(self.mac)
         if dev is None or self.entity_description.attrs_fn is None:
             return None
-        snap = dev.engine.current_snapshot() if dev.model == MODEL_WSM02 else {}
+        snap = self.hub.get_sleep_snapshot(self.mac) if dev.model == MODEL_WSM02 else {}
         return self.entity_description.attrs_fn(dev, snap)
 
 

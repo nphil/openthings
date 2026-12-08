@@ -63,6 +63,11 @@ from .const import (
     normalize_person_entity_id,
     slugify_bed_id,
 )
+from .dual_mat_fusion import (
+    build_fused_night_detail,
+    build_fused_overview,
+    build_fused_snapshot,
+)
 from .sleep_engine import SleepEngine, _opt_float, _opt_int
 
 try:
@@ -257,6 +262,7 @@ class OpenThingsHub:
         self._calib_rx_meta: dict[str, dict[str, Any]] = {}
         self._calib_ack_waiters: dict[tuple[str, int], Any] = {}
         self._calib_next_sub_id: int = 1
+        self._fusion_snap_cache: dict[str, tuple[tuple[int, str, int], dict[str, Any]]] = {}
         self._storage_loaded: bool = False
         self._store: Any = (
             Store(hass, STORAGE_VERSION, STORAGE_KEY)
@@ -411,6 +417,71 @@ class OpenThingsHub:
         beds.sort(key=lambda b: (0 if b["layout"] == "king" else 1, b["bed_name"].lower(), b["bed_id"]))
         return beds
 
+    def get_partner_device(self, mac: str) -> OpenThingsDevice | None:
+        """Return the partner WSM02 mat when exactly two mats share a bed_id."""
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or dev.model != MODEL_WSM02:
+            return None
+        bed_id = dev.bed_id.strip()
+        if not bed_id:
+            return None
+        partners = [
+            other
+            for other in self.devices.values()
+            if other.mac != dev.mac
+            and other.model == MODEL_WSM02
+            and other.bed_id.strip() == bed_id
+        ]
+        if len(partners) != 1:
+            return None
+        return partners[0]
+
+    def get_sleep_snapshot(self, mac: str) -> dict[str, Any]:
+        """Return current sleep snapshot, applying dual-mat fusion on shared beds."""
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or dev.model != MODEL_WSM02:
+            return {}
+        partner = self.get_partner_device(norm)
+        if partner is None:
+            return dev.engine.current_snapshot()
+        cache_key = (dev.engine._rev, partner.mac, partner.engine._rev)
+        cached = self._fusion_snap_cache.get(norm)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        snap = build_fused_snapshot(dev.engine, partner.engine, partner.mac)
+        self._fusion_snap_cache[norm] = (cache_key, snap)
+        return snap
+
+    def get_night_detail(
+        self, mac: str, night_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Return night time-series detail, applying dual-mat fusion on shared beds."""
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or dev.model != MODEL_WSM02:
+            return None
+        partner = self.get_partner_device(norm)
+        if partner is None:
+            return dev.engine.get_night_detail(night_id)
+        return build_fused_night_detail(
+            dev.engine, partner.engine, partner.mac, night_id=night_id
+        )
+
+    def get_sleep_overview(self, mac: str, nights: int = 14) -> dict[str, Any]:
+        """Return multi-night sleep overview, applying dual-mat fusion on shared beds."""
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or dev.model != MODEL_WSM02:
+            return {"in_bed": False, "snapshot": {}, "nights": []}
+        partner = self.get_partner_device(norm)
+        if partner is None:
+            return dev.engine.get_overview(nights=nights)
+        return build_fused_overview(
+            dev.engine, partner.engine, partner.mac, nights=nights
+        )
+
     def _notify_new(self, mac: str) -> None:
         if self.hass is not None and async_dispatcher_send is not None:
             async_dispatcher_send(self.hass, SIGNAL_DEVICE_NEW, mac)
@@ -418,6 +489,12 @@ class OpenThingsHub:
     def _notify_update(self, mac: str) -> None:
         if self.hass is not None and async_dispatcher_send is not None:
             async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{mac}")
+
+    def _notify_device_and_partner(self, mac: str) -> None:
+        self._notify_update(mac)
+        partner = self.get_partner_device(mac)
+        if partner is not None:
+            self._notify_update(partner.mac)
 
     def queue_device_command(self, mac: str, cmd: str) -> None:
         """Queue a one-shot remote command delivered via X-Yow-Cmd on next sync."""
@@ -1481,7 +1558,7 @@ class OpenThingsHub:
             dev.engine.in_bed,
             dev.last_sync_latency_ms,
         )
-        self._notify_update(dev.mac)
+        self._notify_device_and_partner(dev.mac)
         self._schedule_save()
         nudge = self._wifi_ota_session_nudge_status(dev)
         return _json_keepalive_response(
@@ -1511,7 +1588,7 @@ class OpenThingsHub:
             rows,
             dev.engine.in_bed,
         )
-        self._notify_update(dev.mac)
+        self._notify_device_and_partner(dev.mac)
         self._schedule_save()
         nudge = self._wifi_ota_session_nudge_status(dev)
         return _json_keepalive_response(
@@ -1540,7 +1617,7 @@ class OpenThingsHub:
             aid,
             dev.engine.in_bed,
         )
-        self._notify_update(dev.mac)
+        self._notify_device_and_partner(dev.mac)
         self._schedule_save()
         nudge = self._wifi_ota_session_nudge_status(dev)
         return _json_keepalive_response(
@@ -1577,7 +1654,7 @@ class OpenThingsHub:
             self._ingest_device_measures(dev, params)
 
         self._touch_device(dev, request, t0)
-        self._notify_update(dev.mac)
+        self._notify_device_and_partner(dev.mac)
         self._schedule_save()
         nudge = self._wifi_ota_session_nudge_status(dev)
         return _json_keepalive_response(
