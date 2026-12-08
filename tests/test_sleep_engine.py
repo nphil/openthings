@@ -368,3 +368,70 @@ def test_snapshot_temp_fallback_and_series_outlier_gating() -> None:
     hr_series = detail["series"]["hr"]
     assert all(v is None or (35.0 <= v <= 150.0) for v in hr_series), hr_series
     assert detail["series"]["hrv_rmssd"][2] is None
+
+
+def test_storewamhf_stage15_clears_in_bed_no_idle_creep_and_no_stale_live_hr() -> None:
+    """stage=15 after occupied epoch clears in_bed, stops end_ts creep, and hides stale HR while in_bed."""
+    eng = SleepEngine()
+    t0 = 1796700000
+    eng.ingest_event(74, t0)
+    eng.ingest_storewamhf(
+        [
+            {
+                "model": 63,
+                "types": [44, 11, 57, 66],
+                "dates": [t0 + 60, t0 + 120],
+                "vasistas": [
+                    [0, 61.0, 19.5, 7300],
+                    [15, 0.0, 0.0, 7270],
+                ],
+            }
+        ]
+    )
+    # Transitioning from stage=0 to stage=15 in storewamhf clears in_bed immediately.
+    assert eng.in_bed is False
+    snap_away = eng.current_snapshot()
+    assert snap_away["in_bed"] is False
+    assert snap_away["sleep_stage"] == "not_in_bed"
+
+    # Empty stage=15 rows arriving 10-60 minutes later must NOT keep extending the old night's end_ts.
+    old_night = eng._latest_night()
+    assert old_night is not None
+    old_end = old_night.end_ts
+    eng.ingest_storewamhf(
+        [
+            {
+                "model": 63,
+                "types": [44, 11, 57, 66],
+                "dates": [t0 + 600, t0 + 1800, t0 + 3600],
+                "vasistas": [
+                    [15, 0.0, 0.0, 7270],
+                    [15, 0.0, 0.0, 7271],
+                    [15, 0.0, 0.0, 7269],
+                ],
+            }
+        ]
+    )
+    assert old_night.end_ts == old_end
+    assert (t0 + 3600) not in old_night.samples
+
+    # When a brand-new in_bed event fires later, live heart_rate/respiratory_rate must NOT leak old avg_hr.
+    t_new = t0 + 3700
+    eng.ingest_event(74, t_new)
+    assert eng.in_bed is True
+    # An early warm-up stage=15 row 60s after in_bed must NOT falsely clear in_bed.
+    eng.ingest_storewamhf(
+        [
+            {
+                "model": 63,
+                "types": [44, 11, 57, 66],
+                "dates": [t_new + 60],
+                "vasistas": [[15, 0.0, 0.0, 8020]],
+            }
+        ]
+    )
+    assert eng.in_bed is True
+    snap_new = eng.current_snapshot()
+    assert snap_new["heart_rate"] is None
+    assert snap_new["respiratory_rate"] is None
+
