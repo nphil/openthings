@@ -435,3 +435,53 @@ def test_storewamhf_stage15_clears_in_bed_no_idle_creep_and_no_stale_live_hr() -
     assert snap_new["heart_rate"] is None
     assert snap_new["respiratory_rate"] is None
 
+
+def test_maint_type1_summary_metrics_and_ahi_sentinel_scaling() -> None:
+    """maint type=1 JSON in activity_summary drives AHI, HRV delta, snoring, and -1 sentinels cleanly."""
+    eng = SleepEngine()
+    t0 = 1796707200
+    # 70 minutes of sleep with per-minute raw s.ahi in 1/60-event units (sum=210 over 4200s -> 3.00/hr)
+    rows = [HEADER]
+    for i in range(70):
+        rows.append(
+            _sample_row(t0 + i * 60, 1, 65.0, 16.0, pm=8000, ahi=3, hq=0, rm=0)
+        )
+    eng.ingest_maint_csv("\n".join(rows))
+    snap_before = eng.current_snapshot()
+    # Fallback asleep AHI uses 1/60th scaling: (210 * 60) / 4200 == 3.0
+    assert snap_before["apnea_hypopnea_index"] == 3.0
+
+    # Firmware maint type=1 JSON summary arrives with valid AHI, HRV rebound, and completed=1
+    eng.ingest_maint_summary(
+        json.dumps(
+            {
+                "apnea_hypopnea_index": 4.98,
+                "breathing_event_probability": 9,
+                "rmssd_start_avg": 24,
+                "rmssd_end_avg": 43,
+                "mvt_score_avg": 2,
+                "snoring": 600,
+                "wakeupcount": 2,
+                "completed": 1,
+                "in_progress": 0,
+            }
+        )
+    )
+    snap_after = eng.current_snapshot()
+    assert snap_after["apnea_hypopnea_index"] == 4.98
+    assert snap_after["breathing_disturbances"] == 9
+    assert snap_after["hrv_recovery_delta"] == 19.0
+    assert snap_after["snoring_minutes"] == 10.0
+    assert snap_after["wakeup_count"] == 2
+    assert eng._latest_night().completed is True
+    assert eng._latest_night().in_progress is False
+
+    # Firmware -1.0 AHI / -1 breathing_prob sentinels must clear to None, never fall back to raw sum
+    eng.ingest_maint_summary(
+        json.dumps({"apnea_hypopnea_index": -1.0, "breathing_event_probability": -1})
+    )
+    snap_sentinel = eng.current_snapshot()
+    assert snap_sentinel["apnea_hypopnea_index"] is None
+    assert snap_sentinel["breathing_disturbances"] is None
+
+

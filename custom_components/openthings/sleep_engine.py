@@ -200,12 +200,28 @@ class NightSession:
 
 
 def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
-    """Combine firmware activity_summary with minute-level derived fallbacks."""
+    """Combine firmware activity_summary and night_events with minute-level fallbacks."""
     summary = night.activity_summary
     events = night.night_events
     ordered = [night.samples[t] for t in sorted(night.samples)]
     in_bed_samples = [s for s in ordered if s.stage != 15]
     asleep_samples = [s for s in ordered if s.stage in (1, 2, 3)]
+
+    def _pick_int(*keys: str, min_val: int | None = None) -> int | None:
+        for src in (events, summary):
+            for key in keys:
+                val = _opt_int(src.get(key))
+                if val is not None and (min_val is None or val >= min_val):
+                    return val
+        return None
+
+    def _pick_float(*keys: str, min_val: float | None = None) -> float | None:
+        for src in (events, summary):
+            for key in keys:
+                val = _opt_float(src.get(key))
+                if val is not None and (min_val is None or val >= min_val):
+                    return val
+        return None
 
     awake_s = _opt_int(summary.get("awake"))
     if awake_s is None:
@@ -246,7 +262,7 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         else None
     )
 
-    wakeup_count = _opt_int(events.get("wakeupcount"))
+    wakeup_count = _pick_int("wakeupcount", min_val=0)
     if wakeup_count is None and ordered:
         count = 0
         prev_asleep = False
@@ -258,13 +274,11 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
                 prev_asleep = False
         wakeup_count = count
 
-    duration_to_sleep_s = _opt_int(events.get("durationtosleep"))
+    duration_to_sleep_s = _pick_int("durationtosleep", min_val=0)
     if duration_to_sleep_s is None and in_bed_samples and asleep_samples:
         duration_to_sleep_s = max(0, asleep_samples[0].t - in_bed_samples[0].t)
 
-    duration_to_wakeup_s = _opt_int(events.get("durationtowakeup"))
-    if duration_to_wakeup_s is None:
-        duration_to_wakeup_s = _opt_int(summary.get("durationtobedout"))
+    duration_to_wakeup_s = _pick_int("durationtowakeup", "durationtobedout", min_val=0)
     if duration_to_wakeup_s is None and in_bed_samples and asleep_samples:
         duration_to_wakeup_s = max(0, in_bed_samples[-1].t - asleep_samples[-1].t)
 
@@ -281,33 +295,31 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     rmssd_vals = [s.hrv_rmssd for s in ordered if _valid_hrv(s.hrv_rmssd, s.hrv_quality, s.stage)]
     sdnn_vals = [s.hrv_sdnn for s in ordered if _valid_hrv(s.hrv_sdnn, s.hrv_quality, s.stage)]
 
-    hr_avg = _opt_float(events.get("hr_average"))
+    hr_avg = _pick_float("hr_average", min_val=35.0)
     if hr_avg is None and hr_vals:
         hr_avg = round(statistics.fmean(hr_vals), 1)
-    hr_min = _opt_float(events.get("hr_min"))
+    hr_min = _pick_float("hr_min", min_val=35.0)
     if hr_min is None and hr_vals:
         hr_min = round(min(hr_vals), 1)
-    hr_max = _opt_float(events.get("hr_max"))
+    hr_max = _pick_float("hr_max", min_val=35.0)
     if hr_max is None and hr_vals:
         hr_max = round(max(hr_vals), 1)
 
-    rr_avg = _opt_float(events.get("rr_average"))
+    rr_avg = _pick_float("rr_average", min_val=6.0)
     if rr_avg is None and rr_vals:
         rr_avg = round(statistics.fmean(rr_vals), 1)
-    rr_min = _opt_float(events.get("rr_min"))
+    rr_min = _pick_float("rr_min", min_val=6.0)
     if rr_min is None and rr_vals:
         rr_min = round(min(rr_vals), 1)
-    rr_max = _opt_float(events.get("rr_max"))
+    rr_max = _pick_float("rr_max", min_val=6.0)
     if rr_max is None and rr_vals:
         rr_max = round(max(rr_vals), 1)
 
-    snoring_s = _opt_int(events.get("snoring"))
+    snoring_s = _pick_int("snoring", min_val=0)
     if snoring_s is None:
         snoring_s = sum(1 for s in ordered if s.snoring and s.snoring > 0 and s.stage != 15) * 60
 
-    snoring_episodes = _opt_int(summary.get("snoring_episodes"))
-    if snoring_episodes is None:
-        snoring_episodes = _opt_int(events.get("snoringepisodecount"))
+    snoring_episodes = _pick_int("snoring_episodes", "snoringepisodecount", min_val=0)
     if snoring_episodes is None and ordered:
         eps = 0
         prev_sn = False
@@ -318,30 +330,51 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
             prev_sn = cur_sn
         snoring_episodes = eps
 
-    breathing_prob = _opt_int(events.get("breathing_event_probability"))
-    if breathing_prob is None:
-        bp_vals = [s.breathing_prob for s in in_bed_samples if s.breathing_prob is not None and s.breathing_prob >= 0]
+    # Respect WSM02 -1 insufficient-data sentinels for breathing_prob and AHI.
+    raw_bp = _pick_int("breathing_event_probability")
+    if raw_bp is not None:
+        breathing_prob: int | None = int(_clamp(float(raw_bp))) if raw_bp >= 0 else None
+    else:
+        bp_vals = [
+            s.breathing_prob
+            for s in asleep_samples
+            if s.breathing_prob is not None and 0 <= s.breathing_prob <= 100
+        ]
         breathing_prob = int(round(max(bp_vals))) if bp_vals else None
 
-    ahi = _opt_float(events.get("apnea_hypopnea_index"))
-    if ahi is None:
-        ahi_vals = [s.ahi for s in in_bed_samples if s.ahi is not None and s.ahi >= 0]
-        if ahi_vals and total_sleep_s > 0:
-            ahi = round(sum(ahi_vals) / max(1.0, total_sleep_s / 3600.0), 2)
+    raw_ahi = _pick_float("apnea_hypopnea_index")
+    if raw_ahi is not None:
+        ahi: float | None = round(raw_ahi, 2) if raw_ahi >= 0.0 else None
+    else:
+        # Per-minute WSM02 s.ahi is stored in 1/60th-event units (verified against
+        # firmware apnea_medical_result == ahi_asleep_sum * 60 / total_sleep_s).
+        ahi_vals = [s.ahi for s in asleep_samples if s.ahi is not None and s.ahi >= 0]
+        if ahi_vals and total_sleep_s >= 3600:
+            ahi = round((sum(ahi_vals) * 60.0) / float(total_sleep_s), 2)
+        else:
+            ahi = None
 
     mvt_vals = [s.mvt_score for s in in_bed_samples if s.mvt_score is not None and s.mvt_score >= 0]
-    mvt_avg = _opt_float(events.get("mvt_score_avg"))
+    mvt_avg = _pick_float("mvt_score_avg", min_val=0.0)
     if mvt_avg is None and mvt_vals:
         mvt_avg = round(statistics.fmean(mvt_vals), 1)
 
     mic_vals = [s.mic_rms for s in ordered if s.mic_rms is not None and s.mic_rms >= 0]
 
-    hrv_rmssd_med = round(statistics.median(rmssd_vals), 1) if rmssd_vals else _opt_float(summary.get("rmssd"))
-    hrv_sdnn_med = round(statistics.median(sdnn_vals), 1) if sdnn_vals else _opt_float(summary.get("sdnn"))
+    hrv_rmssd_med = (
+        round(statistics.median(rmssd_vals), 1)
+        if rmssd_vals
+        else _pick_float("rmssd", min_val=5.0)
+    )
+    hrv_sdnn_med = (
+        round(statistics.median(sdnn_vals), 1)
+        if sdnn_vals
+        else _pick_float("sdnn", "sdnn_1", min_val=5.0)
+    )
 
     hrv_delta: float | None = None
-    rmssd_start = _opt_float(events.get("rmssd_start_avg"))
-    rmssd_end = _opt_float(events.get("rmssd_end_avg"))
+    rmssd_start = _pick_float("rmssd_start_avg", min_val=1.0)
+    rmssd_end = _pick_float("rmssd_end_avg", min_val=1.0)
     if rmssd_start is not None and rmssd_end is not None:
         hrv_delta = round(rmssd_end - rmssd_start, 1)
     elif len(rmssd_vals) >= 6:
@@ -1061,6 +1094,14 @@ class SleepEngine:
                 return
         if parsed:
             night.activity_summary.update(parsed)
+            completed_raw = _opt_int(parsed.get("completed"))
+            in_prog_raw = _opt_int(parsed.get("inprogress") or parsed.get("in_progress"))
+            if completed_raw is not None:
+                night.completed = bool(completed_raw)
+            if in_prog_raw is not None:
+                night.in_progress = bool(in_prog_raw)
+            elif night.completed:
+                night.in_progress = False
             self._recompute_night(night)
             self._bump_rev()
 
@@ -1475,6 +1516,8 @@ class SleepEngine:
             eng.nights[night.night_id] = night
         eng._drop_phantom_nights()
         eng._reconcile_trailing_idle()
+        for nid in eng._ordered_night_ids():
+            eng._recompute_night(eng.nights[nid])
         eng._prune_nights()
         eng._bump_rev()
         return eng
