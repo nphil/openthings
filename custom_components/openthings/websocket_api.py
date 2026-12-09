@@ -39,6 +39,7 @@ from .const import (
     CONF_USER_NAME,
     DOMAIN,
     FIRMWARE_DIR_NAME,
+    MAX_STORED_NIGHTS,
     MODEL_CODES,
     MODEL_LABELS,
     MODEL_WSM02,
@@ -268,7 +269,7 @@ async def ws_get_sleep_data(
     night_id = msg.get("night_id")
     current = hub.get_sleep_snapshot(dev.mac)
     detail = hub.get_night_detail(dev.mac, night_id)
-    overview = hub.get_sleep_overview(dev.mac, nights=14)
+    overview = hub.get_sleep_overview(dev.mac, nights=MAX_STORED_NIGHTS)
 
     # Find matching bed record (so UI renders shared King Left/Right or "+ Add mat")
     active_bed = None
@@ -300,6 +301,8 @@ async def ws_get_sleep_data(
             "current": current,
             "night_detail": detail,
             "overview": overview,
+            "ui_settings": dict(hub.ui_settings),
+            "storage_status": hub.get_storage_status(),
             "devices": [_serialize_device_summary(d, hass, hub) for d in hub.devices.values()],
         },
     )
@@ -309,7 +312,7 @@ async def ws_get_sleep_data(
     {
         vol.Required("type"): f"{DOMAIN}/get_sleep_history",
         vol.Optional("mac"): str,
-        vol.Optional("nights", default=14): vol.All(vol.Coerce(int), vol.Range(min=1, max=60)),
+        vol.Optional("nights", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=MAX_STORED_NIGHTS)),
     }
 )
 @websocket_api.async_response
@@ -947,6 +950,32 @@ async def ws_set_hardware_setting(
     )
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/set_ui_setting",
+        vol.Required("setting"): vol.In(["week_start"]),
+        vol.Required("value"): vol.In(["monday", "sunday"]),
+    }
+)
+@websocket_api.async_response
+async def ws_set_ui_setting(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    hub, _entry = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    try:
+        ui_settings = hub.set_ui_setting(msg["setting"], msg["value"])
+        await hub.async_save_storage()
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_value", str(err))
+        return
+    connection.send_result(msg["id"], {"ok": True, "ui_settings": ui_settings})
+
+
 # ---------------------------------------------------------------------------
 # Built-in Withings Sleep Importer Commands
 # ---------------------------------------------------------------------------
@@ -1209,6 +1238,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_onboarding_cancel,
         ws_update_bed_assignment,
         ws_set_hardware_setting,
+        ws_set_ui_setting,
         ws_import_sources,
         ws_import_from_ha_withings,
         ws_remove_withings_entry,

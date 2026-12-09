@@ -175,14 +175,17 @@ def test_monotonic_presence_storewamhf_and_dual_scoring() -> None:
 
 
 def test_thirty_night_eviction() -> None:
+    from custom_components.openthings.const import MAX_STORED_NIGHTS
+
     eng = SleepEngine()
     day = 86400
-    for i in range(35):
+    for i in range(MAX_STORED_NIGHTS + 5):
         start = 1790000000 + i * day
         eng.ingest_event(74, start)
         eng.ingest_maint_csv(HEADER + "\n" + _sample_row(start + 60, 2, 57.0, 14.5))
         eng.ingest_event(75, start + 25000)
-    assert len(eng.nights) == 30
+    assert len(eng.nights) == MAX_STORED_NIGHTS
+    assert len(eng.to_storage_dict(max_nights=30)["nights"]) == 30
 
 
 def test_in_bed_stage_never_shows_not_in_bed() -> None:
@@ -524,12 +527,16 @@ def test_stale_activity_update_cannot_stretch_night_across_days_and_reconcile_he
 
     # Simulate loading a previously-corrupted 33h completed night (with brief detached
     # leading/trailing daytime sitting blips) + stale in_progress night from storage
+    from custom_components.openthings.sleep_engine import MinuteSample
+
+    for i in range(5):
+        t_lead = t_night1 - 10800 + i * 60
+        t_trail = t_night1 + 360 * 60 + 21600 + i * 60
+        eng.nights[n1_id].samples[t_lead] = MinuteSample(t=t_lead, stage=0)
+        eng.nights[n1_id].samples[t_trail] = MinuteSample(t=t_trail, stage=0)
     raw = eng.to_storage_dict()
     raw["in_bed"] = False
     raw["last_idle_ts"] = t_night2 + 300 * 60 + 7200  # 2h after Night 2 ended
-    for i in range(5):
-        raw["nights"][0]["samples"].append({"t": t_night1 - 10800 + i * 60, "stage": 0})
-        raw["nights"][0]["samples"].append({"t": t_night1 + 360 * 60 + 21600 + i * 60, "stage": 0})
     raw["nights"][0]["start_ts"] = t_night1 - 14400
     raw["nights"][0]["end_ts"] = t_night2 + 18000  # corrupted 33h stretch!
     raw["nights"][0]["completed"] = True

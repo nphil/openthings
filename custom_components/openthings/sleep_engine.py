@@ -147,6 +147,74 @@ class MinuteSample:
         )
 
 
+_SAMPLE_COL_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("sr", "stage_raw", "int"),
+    ("sa", "still_awake", "int"),
+    ("hr", "hr", "float"),
+    ("hrf", "hr_filtered", "float"),
+    ("rr", "rr", "float"),
+    ("rrf", "rr_filtered", "float"),
+    ("sn", "snoring", "int"),
+    ("g", "hrrr_gain", "int"),
+    ("pm", "press_mean", "int"),
+    ("mt", "mcu_temp", "float"),
+    ("mic", "mic_rms", "int"),
+    ("bp", "breathing_prob", "int"),
+    ("ahi", "ahi", "int"),
+    ("sd", "hrv_sdnn", "int"),
+    ("rm", "hrv_rmssd", "int"),
+    ("af", "afib_proba", "int"),
+    ("mv", "mvt_score", "int"),
+    ("hq", "hrv_quality", "int"),
+)
+
+
+def _encode_samples_columnar(samples: dict[int, MinuteSample]) -> dict[str, Any]:
+    """Encode minute samples as delta-timestamped sparse columnar arrays for high compression."""
+    if not samples:
+        return {}
+    ordered_ts = sorted(samples)
+    t0 = ordered_ts[0]
+    dts: list[int] = []
+    stages: list[int] = []
+    prev_t = t0
+    ordered_samples: list[MinuteSample] = []
+    for ts in ordered_ts:
+        dts.append(ts - prev_t)
+        prev_t = ts
+        s = samples[ts]
+        ordered_samples.append(s)
+        stages.append(s.stage)
+
+    col: dict[str, Any] = {"t0": t0, "dt": dts, "s": stages}
+    for key, attr, _kind in _SAMPLE_COL_FIELDS:
+        vals = [getattr(s, attr) for s in ordered_samples]
+        if any(v is not None for v in vals):
+            col[key] = vals
+    return col
+
+
+def _decode_samples_columnar(col: dict[str, Any]) -> dict[int, MinuteSample]:
+    """Decode delta-timestamped columnar sample arrays back into MinuteSample objects."""
+    dts = col.get("dt")
+    if not isinstance(dts, list) or not dts:
+        return {}
+    t0 = int(col.get("t0", 0))
+    stages = col.get("s") or []
+    samples: dict[int, MinuteSample] = {}
+    cur_t = t0
+    for idx, dt_val in enumerate(dts):
+        cur_t += int(dt_val)
+        st = int(stages[idx]) if idx < len(stages) and stages[idx] is not None else 15
+        kwargs: dict[str, Any] = {}
+        for key, attr, kind in _SAMPLE_COL_FIELDS:
+            arr = col.get(key)
+            if isinstance(arr, list) and idx < len(arr) and arr[idx] is not None:
+                kwargs[attr] = _opt_int(arr[idx]) if kind == "int" else _opt_float(arr[idx])
+        samples[cur_t] = MinuteSample(t=cur_t, stage=st, **kwargs)
+    return samples
+
+
 @dataclass
 class NightSession:
     """One sleep session containing minute epochs and activity summaries."""
@@ -171,7 +239,7 @@ class NightSession:
             "in_progress": self.in_progress,
             "completed": self.completed,
             "activity_id": self.activity_id,
-            "samples": [self.samples[t].to_compact_dict() for t in sorted(self.samples)],
+            "samples_col": _encode_samples_columnar(self.samples),
             "activity_summary": self.activity_summary,
             "night_events": self.night_events,
             "withings_score": self.withings_score,
@@ -181,9 +249,13 @@ class NightSession:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> NightSession:
         samples: dict[int, MinuteSample] = {}
-        for item in raw.get("samples", []):
-            sample = MinuteSample.from_compact_dict(item)
-            samples[sample.t] = sample
+        col = raw.get("samples_col")
+        if isinstance(col, dict) and col:
+            samples = _decode_samples_columnar(col)
+        else:
+            for item in raw.get("samples", []):
+                sample = MinuteSample.from_compact_dict(item)
+                samples[sample.t] = sample
         return cls(
             night_id=str(raw["night_id"]),
             start_ts=int(raw["start_ts"]),
@@ -1424,11 +1496,19 @@ class SleepEngine:
                     "deep_s": m["deep_s"],
                     "rem_s": m["rem_s"],
                     "awake_s": m["awake_s"],
+                    "wakeup_count": m["wakeup_count"],
+                    "duration_to_sleep_s": m["duration_to_sleep_s"],
+                    "duration_to_wakeup_s": m["duration_to_wakeup_s"],
                     "hr_avg": m["hr_avg"],
                     "hr_min": m["hr_min"],
+                    "hr_max": m["hr_max"],
+                    "hr_dip_pct": m["hr_dip_pct"],
                     "rr_avg": m["rr_avg"],
+                    "rr_min": m["rr_min"],
+                    "rr_max": m["rr_max"],
                     "hrv_rmssd": m["hrv_rmssd"],
                     "hrv_sdnn": m["hrv_sdnn"],
+                    "hrv_recovery_delta": m["hrv_recovery_delta"],
                     "snoring_s": m["snoring_s"],
                     "snoring_episodes": m["snoring_episodes"],
                     "ahi": m["ahi"],
@@ -1489,9 +1569,12 @@ class SleepEngine:
             },
         }
 
-    def to_storage_dict(self) -> dict[str, Any]:
+    def to_storage_dict(self, max_nights: int | None = None) -> dict[str, Any]:
         self._drop_phantom_nights()
         self._prune_nights()
+        ids = self._ordered_night_ids()
+        if max_nights is not None and max_nights > 0:
+            ids = ids[-max_nights:]
         return {
             "in_bed": self.in_bed,
             "last_presence_ts": self.last_presence_ts,
@@ -1503,7 +1586,7 @@ class SleepEngine:
             "last_idle_ts": self.last_idle_ts,
             "active_night_id": self._active_night_id,
             "next_activity_id": self._next_activity_id,
-            "nights": [self.nights[nid].to_dict() for nid in self._ordered_night_ids()],
+            "nights": [self.nights[nid].to_dict() for nid in ids],
         }
 
     def _finalize_stale_nights(self, ref_ts: int) -> None:

@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js";
-import "./openthings-onboarding-wizard.js?v=0.3.4";
+import { OT_BRAND } from "./openthings-brand.js?v=0.3.5";
+import "./openthings-onboarding-wizard.js?v=0.3.5";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -55,6 +55,121 @@ function fmtHourCompact(epoch) {
   const suffix = h >= 12 ? "p" : "a";
   const h12 = h % 12 || 12;
   return `${h12}${suffix}`;
+}
+
+function localDayStart(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function localDateKey(epochOrDate) {
+  const d = epochOrDate instanceof Date ? epochOrDate : new Date(Number(epochOrDate) * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function addLocalDays(dateObj, days) {
+  return new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate() + days);
+}
+
+function getWeekStartDate(dateObj, weekStart = "monday") {
+  const base = localDayStart(dateObj);
+  const dow = base.getDay(); // 0=Sun..6=Sat
+  const offset = weekStart === "sunday" ? dow : (dow + 6) % 7;
+  return addLocalDays(base, -offset);
+}
+
+function isDaytimeNap(night) {
+  if (!night) return false;
+  const sleepMin = Math.round(Number(night.total_sleep_s || 0) / 60);
+  const startTs = Number(night.start_ts || 0);
+  const startHr = startTs ? new Date(startTs * 1000).getHours() : 0;
+  return sleepMin > 0 && sleepMin < 180 && startHr >= 9 && startHr <= 19;
+}
+
+function groupNightsByLocalDay(nights) {
+  const map = new Map();
+  for (const n of nights || []) {
+    const anchorTs = Number(n.end_ts || n.start_ts || 0);
+    if (!anchorTs) continue;
+    const key = localDateKey(anchorTs);
+    if (!key) continue;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(n);
+  }
+  for (const list of map.values()) {
+    list.sort((a, b) => {
+      const aNap = isDaytimeNap(a) ? 1 : 0;
+      const bNap = isDaytimeNap(b) ? 1 : 0;
+      if (aNap !== bNap) return aNap - bNap;
+      return Number(b.total_sleep_s || 0) - Number(a.total_sleep_s || 0);
+    });
+  }
+  return map;
+}
+
+function fmtWeekRange(weekStartDate) {
+  const endDate = addLocalDays(weekStartDate, 6);
+  const nowYear = new Date().getFullYear();
+  const sMon = weekStartDate.toLocaleDateString([], { month: "short" });
+  const eMon = endDate.toLocaleDateString([], { month: "short" });
+  const sDay = weekStartDate.getDate();
+  const eDay = endDate.getDate();
+  const yrSuffix = endDate.getFullYear() !== nowYear ? `, ${endDate.getFullYear()}` : "";
+  if (sMon === eMon) {
+    return `${sMon} ${sDay} – ${eDay}${yrSuffix}`;
+  }
+  return `${sMon} ${sDay} – ${eMon} ${eDay}${yrSuffix}`;
+}
+
+function fmtWeekRelative(weekStartDate, weekStartPref) {
+  const thisWeek = getWeekStartDate(new Date(), weekStartPref);
+  const diffWeeks = Math.round((thisWeek.getTime() - weekStartDate.getTime()) / (7 * 86400000));
+  if (diffWeeks <= 0) return "This week";
+  if (diffWeeks === 1) return "Last week";
+  return `${diffWeeks} weeks ago`;
+}
+
+function fmtBytesCompact(bytes) {
+  const b = Number(bytes || 0);
+  if (b <= 0) return "0 B";
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatNightTriggerMeta(activeNight, overview, snap) {
+  if (!activeNight) {
+    return { label: "Last Night", isLive: false, isLastNight: true, isEmpty: true };
+  }
+  const now = new Date();
+  const today = localDayStart(now);
+  const anchorTs = Number(activeNight.end_ts || activeNight.start_ts || 0);
+  const wakeDate = anchorTs ? localDayStart(new Date(anchorTs * 1000)) : today;
+  const daysDiff = Math.round((today.getTime() - wakeDate.getTime()) / 86400000);
+  const isLatest = Boolean(overview?.length && overview[0]?.night_id === activeNight.night_id);
+  const isLive = Boolean(activeNight.in_progress && snap?.in_bed);
+  const nap = isDaytimeNap(activeNight);
+
+  if (isLive) {
+    return { label: "Tonight", isLive: true, isLastNight: true, isEmpty: false };
+  }
+  if (!nap && (daysDiff === 0 || (isLatest && daysDiff === 1 && now.getHours() < 6))) {
+    return { label: "Last Night", isLive: false, isLastNight: true, isEmpty: false };
+  }
+  if (nap && daysDiff === 0) {
+    return { label: "Today · Nap", isLive: false, isLastNight: false, isEmpty: false };
+  }
+  const dayStr = wakeDate.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  const dayKey = localDateKey(wakeDate);
+  const sameDayCount = (overview || []).filter((n) => localDateKey(n.end_ts || n.start_ts) === dayKey).length;
+  let label = dayStr;
+  if (sameDayCount > 1) {
+    label = nap ? `${dayStr} · Nap` : `${dayStr} · ${fmtHourCompact(activeNight.start_ts || anchorTs)}`;
+  }
+  return { label, isLive: false, isLastNight: false, isEmpty: false };
 }
 
 function fmtSessionRange(startTs, endTs) {
@@ -137,6 +252,18 @@ function svgIco(name, size = 16) {
       return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>`;
     case "gauge":
       return `<svg ${s}><path d="M4.93 18.07A9.5 9.5 0 1 1 19.07 18.07"/><path d="M12 13l4-4"/><circle cx="12" cy="13" r="1.4"/></svg>`;
+    case "calendar":
+      return `<svg ${s}><rect x="3" y="4" width="18" height="18" rx="2.5"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>`;
+    case "chevron-down":
+      return `<svg ${s}><path d="m6 9 6 6 6-6"/></svg>`;
+    case "chevron-left":
+      return `<svg ${s}><path d="m15 18-6-6 6-6"/></svg>`;
+    case "chevron-right":
+      return `<svg ${s}><path d="m9 18 6-6-6-6"/></svg>`;
+    case "download":
+      return `<svg ${s}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>`;
+    case "shield":
+      return `<svg ${s}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>`;
     default:
       return `<svg ${s}><circle cx="12" cy="12" r="9"/></svg>`;
   }
@@ -242,6 +369,13 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._scrubRaf = null;
     this._drawerOpen = false;
     this._drawerTab = "bed"; // "bed" | "placement" | "import" | "device"
+    this._calendarOpen = false;
+    this._calendarWeekStart = null;
+    this._calendarAnchor = null;
+    this._weekStartPref = this._readCachedWeekStart();
+    this._exportBusy = "";
+    this._exportNotice = "";
+    this._onKeydownBound = (ev) => this._handleKeydown(ev);
     this._calibTimer = null;
     this._studioOpen = false;
     this._studioMac = "";
@@ -336,15 +470,179 @@ export class OpenThingsSleepCard extends HTMLElement {
   connectedCallback() {
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this._onVisibilityBound);
+      document.addEventListener("keydown", this._onKeydownBound);
     }
   }
 
   disconnectedCallback() {
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this._onVisibilityBound);
+      document.removeEventListener("keydown", this._onKeydownBound);
     }
     this._stopCalibTimer();
     this._closeStudio(true);
+  }
+
+  _readCachedWeekStart() {
+    try {
+      const v = String(window.localStorage?.getItem("openthings_week_start") || "").toLowerCase();
+      return v === "sunday" ? "sunday" : "monday";
+    } catch (_e) {
+      return "monday";
+    }
+  }
+
+  _getWeekStart() {
+    const cfg = String(this._config?.week_start || "").trim().toLowerCase();
+    if (cfg === "monday" || cfg === "sunday") return cfg;
+    const srv = String(this._data?.ui_settings?.week_start || "").trim().toLowerCase();
+    if (srv === "monday" || srv === "sunday") return srv;
+    return this._weekStartPref === "sunday" ? "sunday" : "monday";
+  }
+
+  async _setWeekStart(val) {
+    const norm = String(val || "").trim().toLowerCase() === "sunday" ? "sunday" : "monday";
+    this._weekStartPref = norm;
+    try {
+      window.localStorage?.setItem("openthings_week_start", norm);
+    } catch (_e) {
+      // storage optional
+    }
+    if (this._data) {
+      this._data = {
+        ...this._data,
+        ui_settings: { ...(this._data.ui_settings || {}), week_start: norm },
+      };
+    }
+    if (this._calendarWeekStart) {
+      this._calendarWeekStart = getWeekStartDate(addLocalDays(this._calendarWeekStart, 3), norm);
+    }
+    this._render();
+    if (this._hass) {
+      try {
+        await this._hass.callWS({
+          type: `${OT_BRAND.wsPrefix}/set_ui_setting`,
+          setting: "week_start",
+          value: norm,
+        });
+      } catch (_e) {
+        // local preference still active
+      }
+    }
+  }
+
+  _handleKeydown(ev) {
+    if (ev.key !== "Escape") return;
+    if (this._calendarOpen) {
+      this._closeCalendar();
+    } else if (this._studioOpen) {
+      this._closeStudio();
+    } else if (this._drawerOpen) {
+      this._closeDrawer();
+    }
+  }
+
+  _openCalendar(triggerEl = null) {
+    const weekStart = this._getWeekStart();
+    const overview = this._data?.overview?.nights || [];
+    const targetId = this._selectedNightId || this._data?.night_detail?.night_id || overview[0]?.night_id;
+    const activeNight = overview.find((n) => n.night_id === targetId) || overview[0] || null;
+    const anchorDate = activeNight
+      ? new Date(Number(activeNight.end_ts || activeNight.start_ts) * 1000)
+      : new Date();
+    this._calendarWeekStart = getWeekStartDate(anchorDate, weekStart);
+
+    if (triggerEl && typeof window !== "undefined") {
+      const rect = triggerEl.getBoundingClientRect();
+      const vw = window.innerWidth || 1024;
+      const vh = window.innerHeight || 768;
+      const popW = Math.min(448, Math.max(300, vw - 24));
+      const left = Math.max(12, Math.min(rect.left, vw - popW - 12));
+      const spaceBelow = vh - rect.bottom - 16;
+      const placeAbove = spaceBelow < 320 && rect.top > 320;
+      const top = placeAbove ? Math.max(12, rect.top - 8) : Math.min(vh - 120, rect.bottom + 8);
+      this._calendarAnchor = { left, top, width: popW, placeAbove };
+    } else {
+      this._calendarAnchor = null;
+    }
+    this._calendarOpen = true;
+    this._render();
+  }
+
+  _closeCalendar() {
+    if (!this._calendarOpen) return;
+    this._calendarOpen = false;
+    this._render();
+  }
+
+  _shiftCalendarWeek(deltaWeeks) {
+    const weekStart = this._getWeekStart();
+    const thisWeek = getWeekStartDate(new Date(), weekStart);
+    const cur = this._calendarWeekStart || thisWeek;
+    const next = addLocalDays(cur, deltaWeeks * 7);
+    if (next.getTime() > thisWeek.getTime()) return;
+    this._calendarWeekStart = next;
+    this._render();
+  }
+
+  _selectNight(nightId, { closeCalendar = false, scrollToBar = false } = {}) {
+    if (!nightId) return;
+    this._selectedNightId = nightId;
+    this._scrubIdx = null;
+    if (closeCalendar) {
+      this._calendarOpen = false;
+    }
+    this._render();
+    this._fetchData(true);
+    if (scrollToBar) {
+      const root = this.shadowRoot?.querySelector("#ot-card-root") || this.shadowRoot;
+      root?.querySelector(".ot-night-bar")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  async _downloadExport(fmt = "zip") {
+    if (!this._hass || !this._selectedMac || this._exportBusy) return;
+    this._exportBusy = fmt;
+    this._exportNotice = "";
+    this._importError = "";
+    this._render();
+    try {
+      const token = this._hass.auth?.data?.access_token;
+      const base = OT_BRAND.exportUrl || `/api/${OT_BRAND.domain}/export`;
+      const url = `${base}?mac=${encodeURIComponent(this._selectedMac)}&format=${encodeURIComponent(fmt)}`;
+      const resp = await fetch(url, {
+        method: "GET",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) {
+        let msg = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          if (j?.error) msg = j.error;
+        } catch (_e) {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const cd = resp.headers.get("Content-Disposition") || "";
+      const match = cd.match(/filename="([^"]+)"/i);
+      const filename = match ? match[1] : `openthings_sleep.${fmt}`;
+      const dlUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = dlUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(dlUrl), 15000);
+      this._exportNotice = `Downloaded ${filename} (${fmtBytesCompact(blob.size)}).`;
+    } catch (err) {
+      this._importError = err?.message || "Could not export sleep data.";
+    } finally {
+      this._exportBusy = "";
+      this._render();
+    }
   }
 
   _handleVisibilityChange() {
@@ -1193,7 +1491,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (wiz) wiz.hass = hass;
     this._syncFromSelectEntity(hass);
     const isVisible = typeof document === "undefined" || document.visibilityState !== "hidden";
-    const modalOpen = this._drawerOpen || this._studioOpen || Boolean(wiz?._open);
+    const modalOpen = this._drawerOpen || this._studioOpen || this._calendarOpen || Boolean(wiz?._open);
     if (first || (isVisible && !modalOpen && Date.now() - this._lastFetch > 15000 && !this._loading)) {
       this._fetchData(first);
     }
@@ -1221,6 +1519,15 @@ export class OpenThingsSleepCard extends HTMLElement {
       }
       if (res?.bed?.bed_id && !this._selectedBedId) {
         this._selectedBedId = res.bed.bed_id;
+      }
+      const srvWeek = String(res?.ui_settings?.week_start || "").toLowerCase();
+      if (srvWeek === "monday" || srvWeek === "sunday") {
+        this._weekStartPref = srvWeek;
+        try {
+          window.localStorage?.setItem("openthings_week_start", srvWeek);
+        } catch (_e) {
+          // ignore
+        }
       }
     } catch (err) {
       this._error = err?.message || "Could not load OpenThings sleep telemetry.";
@@ -2145,12 +2452,22 @@ export class OpenThingsSleepCard extends HTMLElement {
     const snap = d?.current || {};
     const detail = d?.night_detail;
     const overview = d?.overview?.nights || [];
-    const activeNight = overview.find((n) => n.night_id === detail?.night_id) || overview[0];
+    const targetNightId = this._selectedNightId || detail?.night_id || overview[0]?.night_id;
+    const activeNight = overview.find((n) => n.night_id === targetNightId) || overview[0];
+    const matchingDetail = detail && (!activeNight || detail.night_id === activeNight.night_id) ? detail : null;
+    const isLatestNight = !activeNight || (overview[0] && activeNight.night_id === overview[0].night_id);
 
     const scoreObj =
       this._scoreMode === "recovery"
-        ? detail?.recovery_score || { score: activeNight?.recovery_score ?? snap.recovery_score, pillars: activeNight?.recovery_pillars || snap.recovery_pillars, insights: activeNight?.recovery_insights || snap.recovery_insights }
-        : detail?.withings_score || { score: activeNight?.withings_score ?? snap.sleep_score, pillars: activeNight?.withings_pillars || snap.withings_pillars };
+        ? matchingDetail?.recovery_score || {
+            score: activeNight ? activeNight.recovery_score : snap.recovery_score,
+            pillars: activeNight ? activeNight.recovery_pillars : snap.recovery_pillars,
+            insights: activeNight ? activeNight.recovery_insights : snap.recovery_insights,
+          }
+        : matchingDetail?.withings_score || {
+            score: activeNight ? activeNight.withings_score : snap.sleep_score,
+            pillars: activeNight ? activeNight.withings_pillars : snap.withings_pillars,
+          };
 
     const scoreVal = scoreObj?.score ?? "--";
     const numScore = Number.isFinite(Number(scoreVal)) ? Math.max(0, Math.min(100, Number(scoreVal))) : 0;
@@ -2175,31 +2492,36 @@ export class OpenThingsSleepCard extends HTMLElement {
     const stageSum = Math.max(1, (deepMin || 0) + (remMin || 0) + (lightMin || 0) + (awakeMin || 0));
     const pctOf = (m) => `${Math.round(((m || 0) / stageSum) * 100)}%`;
 
-    const effVal = activeNight?.efficiency ?? snap.sleep_efficiency;
-    const toSleepMin = snap.time_to_sleep_minutes;
-    const hrAvg = activeNight?.hr_avg ?? snap.average_heart_rate;
-    const hrMin = activeNight?.hr_min ?? snap.minimum_heart_rate;
-    const hrMax = snap.maximum_heart_rate;
-    const hrDip = snap.hr_dip_pct;
-    const rrAvg = activeNight?.rr_avg ?? snap.average_respiratory_rate;
-    const hrvVal = activeNight?.hrv_rmssd ?? snap.hrv_rmssd;
+    const effVal = activeNight ? activeNight.efficiency : snap.sleep_efficiency;
+    const toSleepMin = activeNight
+      ? activeNight.duration_to_sleep_s !== null && activeNight.duration_to_sleep_s !== undefined
+        ? activeNight.duration_to_sleep_s / 60
+        : isLatestNight
+        ? snap.time_to_sleep_minutes
+        : null
+      : snap.time_to_sleep_minutes;
+    const hrAvg = activeNight ? activeNight.hr_avg : snap.average_heart_rate;
+    const hrMin = activeNight ? activeNight.hr_min : snap.minimum_heart_rate;
+    const hrMax = activeNight ? (activeNight.hr_max ?? (isLatestNight ? snap.maximum_heart_rate : null)) : snap.maximum_heart_rate;
+    const hrDip = activeNight ? (activeNight.hr_dip_pct ?? (isLatestNight ? snap.hr_dip_pct : null)) : snap.hr_dip_pct;
+    const rrAvg = activeNight ? activeNight.rr_avg : snap.average_respiratory_rate;
+    const rrMin = activeNight?.rr_min ?? null;
+    const rrMax = activeNight?.rr_max ?? null;
+    const hrvVal = activeNight ? activeNight.hrv_rmssd : snap.hrv_rmssd;
+    const hrvDelta = activeNight
+      ? activeNight.hrv_recovery_delta ?? (isLatestNight ? snap.hrv_recovery_delta : null)
+      : snap.hrv_recovery_delta;
     const snoreMin = activeNight ? activeNight.snoring_s / 60 : snap.snoring_minutes;
-    const snoreEp = activeNight?.snoring_episodes ?? snap.snoring_episodes;
-    const ahiVal = activeNight?.ahi ?? snap.apnea_hypopnea_index;
-    const insights = scoreObj?.insights || snap.recovery_insights || [];
+    const snoreEp = activeNight ? activeNight.snoring_episodes : snap.snoring_episodes;
+    const wakeupCount = activeNight
+      ? activeNight.wakeup_count ?? (isLatestNight ? snap.wakeup_count : 0)
+      : snap.wakeup_count;
+    const ahiVal = activeNight ? activeNight.ahi : snap.apnea_hypopnea_index;
+    const insights = scoreObj?.insights || (isLatestNight ? snap.recovery_insights : []) || [];
 
-    const nightLabels = buildNightLabels(overview);
-    const nightPills = overview
-      .slice(0, 7)
-      .map((n) => {
-        const lbl = nightLabels.get(n.night_id) || fmtDateShort(n.end_ts || n.start_ts);
-        const tip = `${fmtSessionRange(n.start_ts, n.end_ts)} (${fmtDurMin((n.total_sleep_s || 0) / 60)})`;
-        return `
-          <button class="ot-chip ${(detail?.night_id || overview[0]?.night_id) === n.night_id ? "active" : ""}" data-select-night="${esc(n.night_id)}" title="${esc(tip)}">
-            ${esc(lbl)}
-          </button>`;
-      })
-      .join("");
+    const triggerMeta = formatNightTriggerMeta(activeNight, overview, snap);
+    const recentTrend = overview.slice(0, 14);
+    const nightLabels = buildNightLabels(recentTrend);
 
     const PILLAR_LABELS = {
       duration: "Duration",
@@ -2226,7 +2548,7 @@ export class OpenThingsSleepCard extends HTMLElement {
       })
       .join("");
 
-    const validTrendScores = overview
+    const validTrendScores = recentTrend
       .map((n) => (this._scoreMode === "recovery" ? n.recovery_score : n.withings_score))
       .filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)))
       .map(Number);
@@ -2235,8 +2557,8 @@ export class OpenThingsSleepCard extends HTMLElement {
       : null;
 
     const trendBars =
-      overview.length >= 2
-        ? overview
+      recentTrend.length >= 2
+        ? recentTrend
             .slice()
             .reverse()
             .map((n) => {
@@ -2251,7 +2573,7 @@ export class OpenThingsSleepCard extends HTMLElement {
                 : numScore >= 60
                 ? "#0ea5e9"
                 : "#f59e0b";
-              const sel = (detail?.night_id || overview[0]?.night_id) === n.night_id;
+              const sel = activeNight?.night_id === n.night_id;
               const barLbl = nightLabels.get(n.night_id) || fmtDateShort(n.end_ts || n.start_ts);
               return `
                 <button class="ot-trend-col ${sel ? "active" : ""}" data-select-night="${esc(n.night_id)}" title="${esc(barLbl)} (${esc(fmtSessionRange(n.start_ts, n.end_ts))}): ${hasScore ? Math.round(numScore) : "--"} pts">
@@ -2268,9 +2590,29 @@ export class OpenThingsSleepCard extends HTMLElement {
       return pct > 0 ? `<i style="width:${pct.toFixed(2)}%;background:${color}"></i>` : "";
     };
 
+    const rrSub =
+      isLatestNight && snap.respiratory_rate
+        ? `Live ${Number(snap.respiratory_rate).toFixed(1)}`
+        : rrMin !== null && rrMax !== null
+        ? `${Number(rrMin).toFixed(1)}–${Number(rrMax).toFixed(1)} br/m`
+        : "Night avg";
+
     return `
       <div class="ot-night-bar">
-        <div class="ot-night-pills">${nightPills || `<span class="ot-muted-text">No recorded nights yet</span>`}</div>
+        <button
+          type="button"
+          class="ot-date-trigger ${this._calendarOpen ? "is-open" : ""} ${!triggerMeta.isLastNight ? "is-past" : ""}"
+          data-action="toggle-calendar"
+          aria-haspopup="dialog"
+          aria-expanded="${this._calendarOpen ? "true" : "false"}"
+          title="Open weekly sleep calendar"
+        >
+          <span class="ot-date-trigger-ico">
+            ${triggerMeta.isLive ? `<i class="ot-live-dot-pulse"></i>` : svgIco("calendar", 15)}
+          </span>
+          <span class="ot-date-trigger-lbl">${esc(triggerMeta.label)}</span>
+          <span class="ot-date-trigger-chev">${svgIco("chevron-down", 14)}</span>
+        </button>
         <div class="ot-seg-inline">
           <button class="${this._scoreMode === "withings" ? "active" : ""}" data-score-mode="withings">Sleep Score</button>
           <button class="${this._scoreMode === "recovery" ? "active" : ""}" data-score-mode="recovery">Recovery</button>
@@ -2323,38 +2665,237 @@ export class OpenThingsSleepCard extends HTMLElement {
         <div class="ot-kpi">
           <small>Avg Heart Rate</small>
           <strong>${hrAvg ? `${Math.round(hrAvg)} bpm` : "--"}</strong>
-          <span>${hrMin ? `Low ${Math.round(hrMin)}` : "--"}${hrMax ? ` - High ${Math.round(hrMax)}` : ""}${hrDip ? ` · ${Math.round(hrDip)}% dip` : ""}</span>
+          <span>${hrMin ? `Low ${Math.round(hrMin)}` : "--"}${hrMax ? ` - High ${Math.round(hrMax)}` : ""}${hrDip !== null && hrDip !== undefined ? ` · ${Math.round(hrDip)}% dip` : ""}</span>
         </div>
         <div class="ot-kpi">
           <small>Resp Rate</small>
           <strong>${rrAvg ? `${Number(rrAvg).toFixed(1)} br/m` : "--"}</strong>
-          <span>Live ${snap.respiratory_rate ? Number(snap.respiratory_rate).toFixed(1) : "--"} · AHI ${ahiVal !== null && ahiVal !== undefined ? Number(ahiVal).toFixed(1) : "--"}</span>
+          <span>${esc(rrSub)} · AHI ${ahiVal !== null && ahiVal !== undefined ? Number(ahiVal).toFixed(1) : "--"}</span>
         </div>
         <div class="ot-kpi">
           <small>HRV RMSSD</small>
           <strong>${hrvVal ? `${Math.round(hrvVal)} ms` : "--"}</strong>
-          <span>Rebound ${snap.hrv_recovery_delta !== null && snap.hrv_recovery_delta !== undefined ? `${snap.hrv_recovery_delta > 0 ? "+" : ""}${Math.round(snap.hrv_recovery_delta)} ms` : "--"}</span>
+          <span>Rebound ${hrvDelta !== null && hrvDelta !== undefined ? `${hrvDelta > 0 ? "+" : ""}${Math.round(hrvDelta)} ms` : "--"}</span>
         </div>
         <div class="ot-kpi">
           <small>Snoring & Rest</small>
           <strong>${fmtDurMin(snoreMin)}</strong>
-          <span>${snoreEp !== null && snoreEp !== undefined ? `${snoreEp} episodes` : "Quiet"} · ${snap.wakeup_count ?? 0} wakeups</span>
+          <span>${snoreEp !== null && snoreEp !== undefined ? `${snoreEp} episodes` : "Quiet"} · ${wakeupCount ?? 0} wakeups</span>
         </div>
       </section>
 
-      <section class="ot-chart-box">${this._renderHypnogramSvg(detail)}</section>
+      <section class="ot-chart-box">${this._renderHypnogramSvg(matchingDetail || detail)}</section>
 
       ${
         trendBars
           ? `<section class="ot-trend-section">
                <div class="ot-trend-head">
-                 <span>${this._scoreMode === "recovery" ? "Recovery Score Trend" : "Sleep Score Trend"} (${overview.length} nights)</span>
+                 <span>${this._scoreMode === "recovery" ? "Recovery Score Trend" : "Sleep Score Trend"} (${recentTrend.length} nights)</span>
                  <span class="ot-muted-text num">${avgTrendScore !== null ? `Avg ${avgTrendScore} pts · ` : ""}Tap bar to view</span>
                </div>
                <div class="ot-trend-strip">${trendBars}</div>
              </section>`
           : ""
       }
+    `;
+  }
+
+  _renderWeekCalendar() {
+    if (!this._calendarOpen) return "";
+    const overview = this._data?.overview?.nights || [];
+    const targetNightId = this._selectedNightId || this._data?.night_detail?.night_id || overview[0]?.night_id;
+    const activeNight = overview.find((n) => n.night_id === targetNightId) || overview[0] || null;
+    const weekStartPref = this._getWeekStart();
+    const today = localDayStart(new Date());
+    const todayKey = localDateKey(today);
+    const thisWeekStart = getWeekStartDate(today, weekStartPref);
+    const weekStart = this._calendarWeekStart
+      ? getWeekStartDate(this._calendarWeekStart, weekStartPref)
+      : thisWeekStart;
+
+    const byDay = groupNightsByLocalDay(overview);
+    const isCurrentWeek = weekStart.getTime() >= thisWeekStart.getTime();
+    const activeDayKey = activeNight ? localDateKey(activeNight.end_ts || activeNight.start_ts) : "";
+    const isLatestSelected = !activeNight || (overview[0] && activeNight.night_id === overview[0].night_id);
+    const showJumpLastNight = Boolean(overview.length && (!isLatestSelected || !isCurrentWeek));
+
+    const r = 13;
+    const circ = 2 * Math.PI * r;
+    const weekRecorded = [];
+    let selectedDaySessions = [];
+
+    const dayCells = [];
+    for (let i = 0; i < 7; i++) {
+      const d = addLocalDays(weekStart, i);
+      const key = localDateKey(d);
+      const sessions = byDay.get(key) || [];
+      const primary = sessions[0] || null;
+      const isToday = key === todayKey;
+      const isFuture = d.getTime() > today.getTime();
+      const isSelected = Boolean(activeNight && sessions.some((s) => s.night_id === activeNight.night_id));
+      if (isSelected && sessions.length > 1) {
+        selectedDaySessions = sessions;
+      }
+
+      let rawScore = null;
+      if (primary) {
+        weekRecorded.push(primary);
+        rawScore = this._scoreMode === "recovery" ? primary.recovery_score : primary.withings_score;
+      }
+      const hasScore = rawScore !== null && rawScore !== undefined && Number.isFinite(Number(rawScore));
+      const numScore = hasScore ? Math.max(0, Math.min(100, Number(rawScore))) : 0;
+      const dashOff = circ * (1 - numScore / 100);
+      const col = !hasScore
+        ? "var(--ot-border)"
+        : numScore >= 80
+        ? "#10b981"
+        : numScore >= 60
+        ? "#0ea5e9"
+        : "#f59e0b";
+
+      const dowLbl = d.toLocaleDateString([], { weekday: "short" }).slice(0, 3);
+      const durStr = primary ? fmtDurMin((primary.total_sleep_s || 0) / 60) : "";
+      const tip = primary
+        ? `${d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} · ${fmtSessionRange(primary.start_ts, primary.end_ts)} · ${durStr}${hasScore ? ` · ${Math.round(numScore)} pts` : ""}`
+        : `${d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} · No sleep recorded`;
+
+      dayCells.push(`
+        <button
+          type="button"
+          class="ot-cal-day ${primary ? "has-data" : "is-empty"} ${isSelected ? "is-selected" : ""} ${isToday ? "is-today" : ""} ${isFuture ? "is-future" : ""}"
+          ${primary ? `data-cal-night="${esc(primary.night_id)}"` : "disabled"}
+          title="${esc(tip)}"
+          aria-pressed="${isSelected ? "true" : "false"}"
+        >
+          <span class="ot-cal-dow">${esc(dowLbl)}</span>
+          <span class="ot-cal-num num">${d.getDate()}</span>
+          <span class="ot-cal-ring-wrap">
+            <svg class="ot-cal-ring" viewBox="0 0 34 34" aria-hidden="true">
+              <circle cx="17" cy="17" r="${r}" fill="none" stroke="currentColor" stroke-opacity="${primary ? "0.14" : "0.08"}" stroke-width="3" />
+              ${
+                hasScore
+                  ? `<circle cx="17" cy="17" r="${r}" fill="none" stroke="${col}" stroke-width="3" stroke-linecap="round"
+                       stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${dashOff.toFixed(1)}"
+                       transform="rotate(-90 17 17)" />`
+                  : ""
+              }
+            </svg>
+            <strong class="ot-cal-score num">${hasScore ? Math.round(numScore) : primary ? "·" : "–"}</strong>
+          </span>
+          <span class="ot-cal-dur num">${primary ? esc(durStr) : ""}</span>
+          ${sessions.length > 1 ? `<i class="ot-cal-multi-dot" title="${sessions.length} sessions"></i>` : ""}
+        </button>
+      `);
+    }
+
+    // Weekly summary metrics
+    const scores = weekRecorded
+      .map((n) => (this._scoreMode === "recovery" ? n.recovery_score : n.withings_score))
+      .filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)))
+      .map(Number);
+    const avgScore = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null;
+    const avgSleepMin = weekRecorded.length
+      ? weekRecorded.reduce((a, n) => a + Number(n.total_sleep_s || 0), 0) / weekRecorded.length / 60
+      : null;
+    const effs = weekRecorded
+      .map((n) => n.efficiency)
+      .filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)))
+      .map(Number);
+    const avgEff = effs.length ? Math.round(effs.reduce((a, b) => a + b, 0) / effs.length) : null;
+
+    const sumDeep = weekRecorded.reduce((a, n) => a + Number(n.deep_s || 0), 0);
+    const sumRem = weekRecorded.reduce((a, n) => a + Number(n.rem_s || 0), 0);
+    const sumLight = weekRecorded.reduce((a, n) => a + Number(n.light_s || 0), 0);
+    const sumAwake = weekRecorded.reduce((a, n) => a + Number(n.awake_s || 0), 0);
+    const stageTot = sumDeep + sumRem + sumLight + sumAwake;
+    const weekSeg = (val, col) =>
+      stageTot > 0 && val > 0 ? `<i style="width:${((val / stageTot) * 100).toFixed(2)}%;background:${col}"></i>` : "";
+
+    const multiSessionHtml = selectedDaySessions.length > 1
+      ? `<div class="ot-cal-sessions">
+           <span class="ot-muted-text">Sessions on this day:</span>
+           <div class="ot-cal-session-pills">
+             ${selectedDaySessions
+               .map((s) => {
+                 const nap = isDaytimeNap(s);
+                 const lbl = `${nap ? "Nap" : "Sleep"} · ${fmtTime(s.start_ts)} (${fmtDurMin((s.total_sleep_s || 0) / 60)})`;
+                 return `<button type="button" class="ot-chip ${activeNight?.night_id === s.night_id ? "active" : ""}" data-cal-night="${esc(s.night_id)}">${esc(lbl)}</button>`;
+               })
+               .join("")}
+           </div>
+         </div>`
+      : "";
+
+    const anchor = this._calendarAnchor;
+    const posStyle = anchor
+      ? `left:${Math.round(anchor.left)}px;${anchor.placeAbove ? `bottom:${Math.max(12, Math.round((window.innerHeight || 768) - anchor.top))}px;` : `top:${Math.round(anchor.top)}px;`}width:${Math.round(anchor.width)}px;`
+      : "";
+
+    return `
+      <div class="ot-cal-backdrop" role="dialog" aria-modal="true" aria-label="Weekly Sleep Calendar">
+        <div class="ot-cal-popover" style="${posStyle}">
+          <div class="ot-cal-handle" aria-hidden="true"><span></span></div>
+          <div class="ot-cal-head">
+            <div class="ot-cal-nav">
+              <button type="button" class="ot-cal-ico-btn" data-cal-shift="-1" aria-label="Previous week">${svgIco("chevron-left", 16)}</button>
+              <div class="ot-cal-title-grp">
+                <strong class="num">${esc(fmtWeekRange(weekStart))}</strong>
+                <small>${esc(fmtWeekRelative(weekStart, weekStartPref))}</small>
+              </div>
+              <button type="button" class="ot-cal-ico-btn" data-cal-shift="1" ${isCurrentWeek ? "disabled" : ""} aria-label="Next week">${svgIco("chevron-right", 16)}</button>
+            </div>
+            <div class="ot-cal-head-right">
+              ${showJumpLastNight ? `<button type="button" class="ot-cal-today-btn" data-cal-jump-latest="1">Last Night</button>` : ""}
+              <button type="button" class="ot-cal-ico-btn" data-action="close-calendar" aria-label="Close calendar">${svgIco("close", 15)}</button>
+            </div>
+          </div>
+
+          <div class="ot-cal-grid">${dayCells.join("")}</div>
+
+          ${multiSessionHtml}
+
+          <div class="ot-cal-summary num">
+            ${
+              weekRecorded.length
+                ? `<div class="ot-cal-sum-row">
+                     <div class="ot-cal-stat">
+                       <small>Avg ${this._scoreMode === "recovery" ? "Recovery" : "Score"}</small>
+                       <strong>${avgScore !== null ? avgScore : "--"}</strong>
+                     </div>
+                     <div class="ot-cal-stat">
+                       <small>Avg Sleep</small>
+                       <strong>${avgSleepMin !== null ? fmtDurMin(avgSleepMin) : "--"}</strong>
+                     </div>
+                     <div class="ot-cal-stat">
+                       <small>Efficiency</small>
+                       <strong>${avgEff !== null ? `${avgEff}%` : "--"}</strong>
+                     </div>
+                     <div class="ot-cal-stat">
+                       <small>Recorded</small>
+                       <strong>${weekRecorded.length}/7</strong>
+                     </div>
+                   </div>
+                   ${
+                     stageTot > 0
+                       ? `<div class="ot-cal-stage-bar" title="Weekly average stages: Deep, REM, Light, Awake">
+                            ${weekSeg(sumDeep, "#4338ca")}
+                            ${weekSeg(sumRem, "#8b5cf6")}
+                            ${weekSeg(sumLight, "#0ea5e9")}
+                            ${weekSeg(sumAwake, "#f59e0b")}
+                          </div>`
+                       : ""
+                   }`
+                : `<div class="ot-cal-empty-week">No sleep recorded in this week. Use the arrows to check another week.</div>`
+            }
+          </div>
+
+          <div class="ot-cal-foot">
+            <button type="button" class="ot-cal-pref-link" data-action="open-cal-settings">
+              Week starts ${weekStartPref === "sunday" ? "Sunday" : "Monday"} · Change in Settings
+            </button>
+          </div>
+        </div>
+      </div>
     `;
   }
 
@@ -2375,7 +2916,23 @@ export class OpenThingsSleepCard extends HTMLElement {
         { key: "apnea_detection", title: "Sleep Apnea Detection", desc: "Compute nocturnal breathing disturbance & AHI scores" },
         { key: "high_frequency_sync", title: "High-Frequency Telemetry", desc: "Capture richer minute-by-minute HRV & cardiac data" },
       ];
+      const weekStartCur = this._getWeekStart();
       body = `
+        <div class="ot-panel">
+          <div class="ot-panel-head">
+            <h4>Calendar & Display</h4>
+          </div>
+          <div class="ot-hw-row">
+            <div>
+              <strong>Week starts on</strong>
+              <small>Choose the first day of the week in the sleep calendar</small>
+            </div>
+            <div class="ot-seg-inline">
+              <button type="button" class="${weekStartCur === "monday" ? "active" : ""}" data-week-start="monday">Monday</button>
+              <button type="button" class="${weekStartCur === "sunday" ? "active" : ""}" data-week-start="sunday">Sunday</button>
+            </div>
+          </div>
+        </div>
         <div class="ot-panel">
           <div class="ot-panel-head">
             <h4>Sleep Mat Hardware Controls</h4>
@@ -2601,10 +3158,37 @@ export class OpenThingsSleepCard extends HTMLElement {
            </div>`
         : "";
 
+      const st = this._data?.storage_status || {};
+      const archMeta = [
+        st.nights_total !== undefined ? `${st.nights_total} nights stored` : null,
+        st.primary_bytes ? `${fmtBytesCompact(st.primary_bytes)} gzip` : null,
+        st.checksum_short ? `SHA-256 ${st.checksum_short}` : null,
+        st.has_backup || st.snapshot_count
+          ? `${st.has_backup ? "Mirror + " : ""}${st.snapshot_count || 0} daily snapshots`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
       body = `
+        <div class="ot-panel">
+          <div class="ot-panel-head">
+            <h4>Export & Redundant Archive</h4>
+            <span class="ot-pill-status tone-ok">${svgIco("shield", 13)} Verified</span>
+          </div>
+          <p class="ot-muted-text">Sleep history is stored in a compact columnar gzip archive with SHA-256 integrity checks, atomic writes, a mirror backup, and 7-day rolling snapshots.</p>
+          ${archMeta ? `<div class="ot-alert-mini num ot-muted-text">${esc(archMeta)}</div>` : ""}
+          ${this._exportNotice ? `<div class="ot-alert-mini ot-ok-txt">${esc(this._exportNotice)}</div>` : ""}
+          <div class="ot-foot" style="justify-content:flex-start">
+            <button type="button" class="ot-btn ot-btn-primary" data-export-fmt="zip" ${this._exportBusy ? "disabled" : ""}>${svgIco("download", 14)} ${this._exportBusy === "zip" ? "Exporting..." : "Full Archive (.zip)"}</button>
+            <button type="button" class="ot-btn ot-btn-soft" data-export-fmt="csv" ${this._exportBusy ? "disabled" : ""}>${svgIco("download", 14)} ${this._exportBusy === "csv" ? "Exporting..." : "Summary CSV"}</button>
+            <button type="button" class="ot-btn ot-btn-soft" data-export-fmt="json" ${this._exportBusy ? "disabled" : ""}>${svgIco("download", 14)} ${this._exportBusy === "json" ? "Exporting..." : "Portable JSON"}</button>
+          </div>
+        </div>
+
         <div class="ot-subtabs">
           <button class="${this._importTab === "ha" ? "active" : ""}" data-import-tab="ha">From HA Withings Integration</button>
-          <button class="${this._importTab === "file" ? "active" : ""}" data-import-tab="file">Upload Withings Export (.zip / .csv)</button>
+          <button class="${this._importTab === "file" ? "active" : ""}" data-import-tab="file">Upload Backup / Export (.zip / .csv / .json)</button>
         </div>
 
         ${this._importError ? `<div class="ot-alert-mini ot-err-txt">${esc(this._importError)}</div>` : ""}
@@ -2655,12 +3239,12 @@ export class OpenThingsSleepCard extends HTMLElement {
                  }
                </div>`
             : `<div class="ot-panel">
-                 <h4>Upload Official Withings Data Export</h4>
-                 <p class="ot-muted-text">Supports full Withings GDPR <code>.zip</code> archives (including <code>sleep.csv</code> and <code>raw_bed_*.csv</code>), standalone <code>sleep.csv</code>, or JSON sleep exports.</p>
+                 <h4>Upload OpenThings Backup or Withings Export</h4>
+                 <p class="ot-muted-text">Supports OpenThings full archives (<code>.zip</code>, <code>.json</code>, <code>.json.gz</code>, <code>.csv</code>) and official Withings GDPR exports (<code>.zip</code>, <code>sleep.csv</code>).</p>
                  <label class="ot-upload-box">
                    ${svgIco("upload", 20)}
-                   <span>${this._uploadFile ? `${esc(this._uploadFile.name)} (${Math.round(this._uploadFile.size / 1024)} KB)` : "Choose .zip, sleep.csv, or .json file"}</span>
-                   <input id="ot-file-input" type="file" accept=".zip,.csv,.json" />
+                   <span>${this._uploadFile ? `${esc(this._uploadFile.name)} (${Math.round(this._uploadFile.size / 1024)} KB)` : "Choose .zip, .csv, .json, or .json.gz file"}</span>
+                   <input id="ot-file-input" type="file" accept=".zip,.csv,.json,.gz" />
                  </label>
                  <label class="ot-check-line"><input id="ot-file-overwrite" type="checkbox" ${this._fileImportCfg.overwrite ? "checked" : ""} /> Overwrite overlapping local card nights</label>
                  <div class="ot-foot">
@@ -2701,9 +3285,9 @@ export class OpenThingsSleepCard extends HTMLElement {
         <div class="ot-drawer">
           <div class="ot-drawer-head">
             <div class="ot-subtabs">
-              <button class="${this._drawerTab === "bed" ? "active" : ""}" data-drawer-tab="bed">Bed & Area</button>
+              <button class="${this._drawerTab === "bed" ? "active" : ""}" data-drawer-tab="bed">Bed & Display</button>
               <button class="${this._drawerTab === "placement" ? "active" : ""}" data-drawer-tab="placement">Placement</button>
-              <button class="${this._drawerTab === "import" ? "active" : ""}" data-drawer-tab="import">Import Withings</button>
+              <button class="${this._drawerTab === "import" ? "active" : ""}" data-drawer-tab="import">Backup & Import</button>
               <button class="${this._drawerTab === "device" ? "active" : ""}" data-drawer-tab="device">Firmware</button>
             </div>
             <button class="ot-btn-ico" data-action="close-drawer" aria-label="Close">${svgIco("close", 17)}</button>
@@ -3111,12 +3695,58 @@ export class OpenThingsSleepCard extends HTMLElement {
 
     root.querySelectorAll("[data-select-night]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        this._selectedNightId = btn.getAttribute("data-select-night");
-        this._scrubIdx = null;
-        this._fetchData(true);
-        if (btn.closest(".ot-trend-strip")) {
-          root.querySelector(".ot-night-bar")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
+        const nid = btn.getAttribute("data-select-night");
+        this._selectNight(nid, { scrollToBar: Boolean(btn.closest(".ot-trend-strip")) });
+      });
+    });
+
+    root.querySelector('[data-action="toggle-calendar"]')?.addEventListener("click", (ev) => {
+      if (this._calendarOpen) {
+        this._closeCalendar();
+      } else {
+        this._openCalendar(ev.currentTarget);
+      }
+    });
+    root.querySelector('[data-action="close-calendar"]')?.addEventListener("click", () => {
+      this._closeCalendar();
+    });
+    root.querySelector(".ot-cal-backdrop")?.addEventListener("click", (ev) => {
+      if (ev.target === ev.currentTarget) {
+        this._closeCalendar();
+      }
+    });
+    root.querySelectorAll("[data-cal-shift]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._shiftCalendarWeek(Number(btn.getAttribute("data-cal-shift") || 0));
+      });
+    });
+    root.querySelectorAll("[data-cal-night]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nid = btn.getAttribute("data-cal-night");
+        this._selectNight(nid, { closeCalendar: true });
+      });
+    });
+    root.querySelector("[data-cal-jump-latest]")?.addEventListener("click", () => {
+      const latest = this._data?.overview?.nights?.[0];
+      if (latest?.night_id) {
+        this._selectNight(latest.night_id, { closeCalendar: true });
+      } else {
+        this._calendarWeekStart = getWeekStartDate(new Date(), this._getWeekStart());
+        this._render();
+      }
+    });
+    root.querySelector('[data-action="open-cal-settings"]')?.addEventListener("click", () => {
+      this._calendarOpen = false;
+      this._openDrawer("bed");
+    });
+    root.querySelectorAll("[data-week-start]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._setWeekStart(btn.getAttribute("data-week-start"));
+      });
+    });
+    root.querySelectorAll("[data-export-fmt]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._downloadExport(btn.getAttribute("data-export-fmt") || "zip");
       });
     });
 
@@ -3421,7 +4051,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         .ot-press-ico { display: inline-flex; align-items: center; color: var(--ot-accent); flex-shrink: 0; }
         .ot-press-bar { flex: 1 1 36px; max-width: 58px; height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--ot-fg) 10%, transparent); overflow: hidden; }
         .ot-press-bar > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #0ea5e9); }
-        .ot-pill-status { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; }
+        .ot-pill-status { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; }
         .ot-pill-status.tone-ok { background: color-mix(in srgb, #10b981 18%, transparent); color: #10b981; }
         .ot-pill-status.tone-warn { background: color-mix(in srgb, #f59e0b 18%, transparent); color: #f59e0b; }
         .ot-pill-status.tone-muted { background: var(--ot-bg); border: 1px solid var(--ot-border); color: var(--ot-muted); }
@@ -3490,12 +4120,352 @@ export class OpenThingsSleepCard extends HTMLElement {
         }
         .ot-btn-inline { font-size: 12px; font-weight: 700; color: var(--ot-accent); white-space: nowrap; flex-shrink: 0; }
         .ot-night-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-        .ot-seg-inline { display: inline-flex; background: var(--ot-surface); border-radius: 10px; padding: 3px; border: 1px solid var(--ot-border); }
+        .ot-date-trigger {
+          appearance: none;
+          font-family: inherit;
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          min-height: 38px;
+          padding: 0 11px 0 12px;
+          border-radius: 11px;
+          border: 1px solid var(--ot-border);
+          background: linear-gradient(
+            180deg,
+            color-mix(in srgb, var(--ot-fg) 3.5%, var(--ot-surface)),
+            var(--ot-surface)
+          );
+          color: var(--ot-fg);
+          font-size: 13px;
+          font-weight: 600;
+          letter-spacing: -0.01em;
+          cursor: pointer;
+          white-space: nowrap;
+          max-width: 100%;
+          transition: background-color 150ms ease, border-color 150ms ease, transform 100ms ease, box-shadow 150ms ease;
+        }
+        .ot-date-trigger:hover {
+          border-color: color-mix(in srgb, var(--ot-accent) 52%, var(--ot-border));
+          background: color-mix(in srgb, var(--ot-accent) 9%, var(--ot-surface));
+        }
+        .ot-date-trigger:active { transform: scale(0.985); }
+        .ot-date-trigger:focus-visible {
+          outline: 2px solid var(--ot-accent);
+          outline-offset: 2px;
+        }
+        .ot-date-trigger.is-open,
+        .ot-date-trigger.is-past {
+          border-color: color-mix(in srgb, var(--ot-accent) 60%, var(--ot-border));
+          background: color-mix(in srgb, var(--ot-accent) 13%, var(--ot-surface));
+        }
+        .ot-date-trigger-ico {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          color: var(--ot-accent);
+          flex-shrink: 0;
+        }
+        .ot-date-trigger-lbl {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          line-height: 1.2;
+        }
+        .ot-date-trigger-chev {
+          display: inline-flex;
+          align-items: center;
+          color: var(--ot-muted);
+          margin-left: 1px;
+          transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+          flex-shrink: 0;
+        }
+        .ot-date-trigger.is-open .ot-date-trigger-chev {
+          transform: rotate(180deg);
+          color: var(--ot-accent);
+        }
+        .ot-live-dot-pulse {
+          width: 8px;
+          height: 8px;
+          border-radius: 999px;
+          background: #10b981;
+          display: inline-block;
+          box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+        }
+        .ot-seg-inline {
+          display: inline-flex;
+          align-items: stretch;
+          min-height: 38px;
+          background: var(--ot-surface);
+          border-radius: 11px;
+          padding: 3px;
+          border: 1px solid var(--ot-border);
+        }
         .ot-seg-inline button {
-          border: none; background: transparent; color: var(--ot-muted); font-size: 12px; font-weight: 600;
-          padding: 5px 10px; border-radius: 7px; cursor: pointer;
+          border: none;
+          background: transparent;
+          color: var(--ot-muted);
+          font-size: 12.5px;
+          font-weight: 600;
+          padding: 0 11px;
+          border-radius: 8px;
+          cursor: pointer;
+          white-space: nowrap;
+          transition: background-color 140ms ease, color 140ms ease;
         }
         .ot-seg-inline button.active { background: var(--ot-bg); color: var(--ot-fg); }
+
+        .ot-cal-backdrop {
+          position: fixed;
+          inset: 0;
+          z-index: 9992;
+          background: rgba(2, 6, 23, 0.24);
+        }
+        .ot-cal-popover {
+          position: fixed;
+          z-index: 9993;
+          width: min(448px, calc(100vw - 24px));
+          max-width: calc(100vw - 24px);
+          max-height: calc(100dvh - 24px);
+          overflow-y: auto;
+          overflow-x: hidden;
+          background: var(--ot-bg);
+          color: var(--ot-fg);
+          border: 1px solid var(--ot-border);
+          border-radius: 16px;
+          box-shadow: 0 22px 48px rgba(2, 6, 23, 0.36);
+          padding: 14px;
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+          animation: ot-cal-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        @keyframes ot-cal-in {
+          from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+          to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        .ot-cal-handle { display: none; justify-content: center; padding: 2px 0 6px; }
+        .ot-cal-handle span { width: 38px; height: 4px; border-radius: 999px; background: color-mix(in srgb, var(--ot-fg) 22%, transparent); }
+        .ot-cal-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          min-width: 0;
+        }
+        .ot-cal-nav {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          min-width: 0;
+        }
+        .ot-cal-title-grp {
+          display: flex;
+          flex-direction: column;
+          min-width: 0;
+          padding: 0 4px;
+        }
+        .ot-cal-title-grp strong {
+          font-size: 14px;
+          font-weight: 700;
+          letter-spacing: -0.015em;
+          line-height: 1.2;
+          white-space: nowrap;
+        }
+        .ot-cal-title-grp small {
+          font-size: 11px;
+          color: var(--ot-muted);
+          line-height: 1.25;
+        }
+        .ot-cal-head-right {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-shrink: 0;
+        }
+        .ot-cal-ico-btn {
+          appearance: none;
+          width: 32px;
+          height: 32px;
+          border-radius: 9px;
+          border: 1px solid var(--ot-border);
+          background: var(--ot-surface);
+          color: var(--ot-fg);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          flex-shrink: 0;
+          transition: background-color 120ms ease, border-color 120ms ease;
+        }
+        .ot-cal-ico-btn:hover:not(:disabled) {
+          border-color: color-mix(in srgb, var(--ot-accent) 48%, var(--ot-border));
+        }
+        .ot-cal-ico-btn:disabled { opacity: 0.35; cursor: default; }
+        .ot-cal-today-btn {
+          appearance: none;
+          font-family: inherit;
+          height: 32px;
+          padding: 0 10px;
+          border-radius: 9px;
+          border: 1px solid color-mix(in srgb, var(--ot-accent) 50%, var(--ot-border));
+          background: color-mix(in srgb, var(--ot-accent) 14%, transparent);
+          color: var(--ot-accent);
+          font-size: 12px;
+          font-weight: 650;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .ot-cal-grid {
+          display: grid;
+          grid-template-columns: repeat(7, minmax(0, 1fr));
+          gap: 6px;
+          min-width: 0;
+        }
+        .ot-cal-day {
+          appearance: none;
+          font-family: inherit;
+          position: relative;
+          min-width: 0;
+          padding: 8px 2px 7px;
+          border-radius: 12px;
+          border: 1px solid transparent;
+          background: var(--ot-surface);
+          color: var(--ot-fg);
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 3px;
+          cursor: pointer;
+          transition: background-color 130ms ease, border-color 130ms ease, transform 100ms ease;
+        }
+        .ot-cal-day.has-data:hover {
+          border-color: color-mix(in srgb, var(--ot-accent) 55%, var(--ot-border));
+          background: color-mix(in srgb, var(--ot-accent) 8%, var(--ot-surface));
+        }
+        .ot-cal-day.has-data:active { transform: scale(0.97); }
+        .ot-cal-day.is-selected {
+          border-color: var(--ot-accent);
+          background: color-mix(in srgb, var(--ot-accent) 15%, var(--ot-surface));
+        }
+        .ot-cal-day.is-empty {
+          background: color-mix(in srgb, var(--ot-surface) 55%, transparent);
+          opacity: 0.56;
+          cursor: default;
+        }
+        .ot-cal-day.is-future { opacity: 0.34; }
+        .ot-cal-dow {
+          font-size: 10.5px;
+          font-weight: 600;
+          color: var(--ot-muted);
+          line-height: 1.1;
+        }
+        .ot-cal-day.is-today .ot-cal-dow { color: var(--ot-accent); font-weight: 700; }
+        .ot-cal-num {
+          font-size: 12px;
+          font-weight: 700;
+          line-height: 1.15;
+          margin-bottom: 2px;
+        }
+        .ot-cal-ring-wrap {
+          position: relative;
+          width: 34px;
+          height: 34px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .ot-cal-ring { width: 34px; height: 34px; display: block; }
+        .ot-cal-score {
+          position: absolute;
+          inset: 0;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 11px;
+          font-weight: 700;
+          color: var(--ot-fg);
+        }
+        .ot-cal-day.is-empty .ot-cal-score { color: var(--ot-muted); font-weight: 500; }
+        .ot-cal-dur {
+          font-size: 9.5px;
+          font-weight: 600;
+          color: var(--ot-muted);
+          min-height: 12px;
+          line-height: 1.2;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          max-width: 100%;
+        }
+        .ot-cal-multi-dot {
+          position: absolute;
+          top: 5px;
+          right: 5px;
+          width: 5px;
+          height: 5px;
+          border-radius: 999px;
+          background: var(--ot-accent);
+        }
+        .ot-cal-sessions {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          padding-top: 2px;
+        }
+        .ot-cal-session-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+        .ot-cal-summary {
+          background: var(--ot-surface);
+          border: 1px solid var(--ot-border);
+          border-radius: 12px;
+          padding: 10px 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .ot-cal-sum-row {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 8px;
+        }
+        .ot-cal-stat {
+          display: flex;
+          flex-direction: column;
+          gap: 1px;
+          min-width: 0;
+        }
+        .ot-cal-stat small { font-size: 10.5px; color: var(--ot-muted); font-weight: 600; }
+        .ot-cal-stat strong { font-size: 14px; font-weight: 700; white-space: nowrap; }
+        .ot-cal-stage-bar {
+          height: 6px;
+          border-radius: 999px;
+          overflow: hidden;
+          display: flex;
+          gap: 2px;
+          background: rgba(128, 128, 128, 0.14);
+        }
+        .ot-cal-stage-bar i { display: block; height: 100%; border-radius: 2px; }
+        .ot-cal-empty-week {
+          font-size: 12px;
+          color: var(--ot-muted);
+          text-align: center;
+          padding: 4px 0;
+        }
+        .ot-cal-foot {
+          display: flex;
+          justify-content: center;
+        }
+        .ot-cal-pref-link {
+          appearance: none;
+          border: none;
+          background: transparent;
+          color: var(--ot-muted);
+          font-family: inherit;
+          font-size: 11.5px;
+          font-weight: 500;
+          cursor: pointer;
+          padding: 2px 6px;
+          border-radius: 6px;
+        }
+        .ot-cal-pref-link:hover { color: var(--ot-accent); }
         .ot-hero-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
         .ot-score-box, .ot-pillars-box, .ot-chart-box, .ot-trend-section {
           background: var(--ot-surface); border-radius: 12px; padding: 14px; border: 1px solid var(--ot-border);
@@ -3540,9 +4510,10 @@ export class OpenThingsSleepCard extends HTMLElement {
         .ot-time-axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--ot-muted); margin-top: 4px; }
         .ot-hw-list { display: flex; flex-direction: column; gap: 8px; }
         .ot-hw-row {
-          display: flex; justify-content: space-between; align-items: center; gap: 12px;
+          display: flex; justify-content: space-between; align-items: center; gap: 10px 12px; flex-wrap: wrap;
           padding: 9px 10px; border-radius: 10px; background: var(--ot-bg); border: 1px solid var(--ot-border);
         }
+        .ot-hw-row > div:first-child { min-width: 0; flex: 1 1 170px; }
         .ot-hw-row strong { display: block; font-size: 13px; }
         .ot-hw-row small { display: block; font-size: 11px; color: var(--ot-muted); margin-top: 2px; }
         .ot-switch {
@@ -3581,7 +4552,7 @@ export class OpenThingsSleepCard extends HTMLElement {
           display: flex; flex-direction: column; overflow: hidden;
         }
         .ot-drawer-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--ot-border); background: var(--ot-surface); }
-        .ot-drawer-body { padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+        .ot-drawer-body { padding: 18px; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 14px; }
         .ot-subtabs { display: flex; gap: 6px; flex-wrap: wrap; }
         .ot-subtabs button {
           padding: 7px 12px; border-radius: 9px; border: 1px solid var(--ot-border);
@@ -3716,6 +4687,42 @@ export class OpenThingsSleepCard extends HTMLElement {
           .ot-side-pill { padding: 8px 9px; }
           .ot-kpi-grid { grid-template-columns: 1fr 1fr; }
           .ot-score-box { flex-direction: column; align-items: flex-start; }
+          .ot-night-bar { gap: 8px; }
+          .ot-date-trigger { padding: 0 10px 0 11px; font-size: 12.5px; }
+          .ot-seg-inline button { padding: 0 9px; font-size: 12px; }
+          .ot-cal-backdrop { background: rgba(2, 6, 23, 0.52); }
+          .ot-cal-popover {
+            left: 0 !important;
+            right: 0 !important;
+            top: auto !important;
+            bottom: 0 !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            border-radius: 20px 20px 0 0;
+            border-left: none;
+            border-right: none;
+            border-bottom: none;
+            padding: 8px 14px calc(18px + env(safe-area-inset-bottom, 0px));
+            animation: ot-cal-sheet-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+          }
+          @keyframes ot-cal-sheet-in {
+            from { opacity: 0; transform: translateY(24px); }
+            to { opacity: 1; transform: translateY(0); }
+          }
+          .ot-cal-handle { display: flex; }
+          .ot-cal-grid { gap: 4px; }
+          .ot-cal-day { padding: 7px 1px 6px; border-radius: 10px; }
+          .ot-cal-ring-wrap, .ot-cal-ring { width: 32px; height: 32px; }
+          .ot-cal-score { font-size: 10.5px; }
+          .ot-cal-dur { font-size: 9px; }
+          .ot-cal-sum-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+          .ot-drawer-backdrop { padding: 0; }
+          .ot-drawer { width: 100%; max-width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; border: none; }
+          .ot-drawer-head { padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px; }
+          .ot-drawer-body { padding: 14px 14px calc(18px + env(safe-area-inset-bottom, 0px)); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .ot-cal-popover { animation: none !important; }
         }
       </style>
       <div id="ot-card-root"></div>
@@ -3741,6 +4748,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         ${this._renderHeader(dev, beds)}
         ${mainBody}
       </div>
+      ${this._renderWeekCalendar()}
       ${this._renderDrawer()}
       ${this._renderStudio()}
     `;
@@ -3783,7 +4791,7 @@ export class OpenThingsSleepCardEditor extends HTMLElement {
       <style>
         .ed { display: flex; flex-direction: column; gap: 12px; padding: 8px 0; font-family: inherit; }
         label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; }
-        input { padding: 8px; border-radius: 6px; border: 1px solid var(--divider-color, #cbd5e1); background: var(--card-background-color, #fff); color: inherit; }
+        input, select { padding: 8px; border-radius: 6px; border: 1px solid var(--divider-color, #cbd5e1); background: var(--card-background-color, #fff); color: inherit; }
         .row { display: flex; flex-direction: row; align-items: center; gap: 8px; }
       </style>
       <div class="ed">
@@ -3791,6 +4799,13 @@ export class OpenThingsSleepCardEditor extends HTMLElement {
         <label>Target Mat MAC (optional)<input id="ed-mac" value="${esc(this._config.mac || "")}" placeholder="aa:bb:cc:dd:ee:ff" /></label>
         <label>Target Bed ID (optional)<input id="ed-bed" value="${esc(this._config.bed_id || "")}" placeholder="master_bed" /></label>
         <label>Linked Selector Helper (optional)<input id="ed-sync-sel" value="${esc(this._config.sync_select_entity || "")}" placeholder="input_select.sleep_dashboard_person" /></label>
+        <label>Calendar Week Starts On
+          <select id="ed-week-start">
+            <option value="" ${!this._config.week_start ? "selected" : ""}>Use OpenThings setting (default Monday)</option>
+            <option value="monday" ${this._config.week_start === "monday" ? "selected" : ""}>Monday</option>
+            <option value="sunday" ${this._config.week_start === "sunday" ? "selected" : ""}>Sunday</option>
+          </select>
+        </label>
         <label class="row"><input id="ed-hdr" type="checkbox" ${this._config.show_header !== false ? "checked" : ""} /> Show Header & Add/Import Actions</label>
       </div>
     `;
@@ -3798,6 +4813,7 @@ export class OpenThingsSleepCardEditor extends HTMLElement {
     this.shadowRoot.querySelector("#ed-mac")?.addEventListener("input", (e) => this._update("mac", e.target.value.trim()));
     this.shadowRoot.querySelector("#ed-bed")?.addEventListener("input", (e) => this._update("bed_id", e.target.value.trim()));
     this.shadowRoot.querySelector("#ed-sync-sel")?.addEventListener("input", (e) => this._update("sync_select_entity", e.target.value.trim()));
+    this.shadowRoot.querySelector("#ed-week-start")?.addEventListener("change", (e) => this._update("week_start", e.target.value));
     this.shadowRoot.querySelector("#ed-hdr")?.addEventListener("change", (e) => this._update("show_header", Boolean(e.target.checked)));
   }
 }

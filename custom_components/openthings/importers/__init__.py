@@ -6,6 +6,7 @@ from .withings_sleep import (
     WSM02_METRIC_SPECS,
     ImportedSleepNight,
     MetricSpec,
+    OpenThingsExportDownloadView,
     OpenThingsImportUploadView,
     async_discover_sleep_sources,
     async_import_from_export_bytes,
@@ -15,6 +16,7 @@ from .withings_sleep import (
 __all__ = [
     "ImportedSleepNight",
     "MetricSpec",
+    "OpenThingsExportDownloadView",
     "OpenThingsImportUploadView",
     "WSM02_METRIC_SPECS",
     "async_discover_sleep_sources",
