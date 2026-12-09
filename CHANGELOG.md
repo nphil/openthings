@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.8
+
+### Fixes
+- **Duplicate Sleep Card Lovelace Resource**: Home Assistant loads the Lovelace resource list lazily, so at startup OpenThings saw an empty list and added a second copy of the Sleep Card on every restart. The list is now loaded before it is checked, and any existing duplicate copies are removed automatically (one copy kept, at the current version). Other resources are never touched.
+- **Cleaner Sleep Onset With Pre-Sleep Lounging**: Cleaned post-onset samples are now preferred over the firmware summary when pre-sleep flickers or lounging are detected.
+- **Release Checks**: `pyproject.toml` version was out of sync with `manifest.json`, which failed the CI repository audit and the Release workflow; they are aligned again.
+
 ## 0.3.3
 
 ### Fixes

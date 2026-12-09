@@ -119,9 +119,9 @@ function fmtWeekRange(weekStartDate) {
   const eDay = endDate.getDate();
   const yrSuffix = endDate.getFullYear() !== nowYear ? `, ${endDate.getFullYear()}` : "";
   if (sMon === eMon) {
-    return `${sMon} ${sDay} – ${eDay}${yrSuffix}`;
+    return `${sMon} ${sDay} \u2013 ${eDay}${yrSuffix}`;
   }
-  return `${sMon} ${sDay} – ${eMon} ${eDay}${yrSuffix}`;
+  return `${sMon} ${sDay} \u2013 ${eMon} ${eDay}${yrSuffix}`;
 }
 
 function fmtWeekRelative(weekStartDate, weekStartPref) {
@@ -206,7 +206,7 @@ function buildNightLabels(nights) {
       const isDaytimeNap = sleepMin > 0 && sleepMin < 180 && startHr >= 9 && startHr <= 19;
       if (startTs && endTs && endTs - startTs >= 24 * 3600 && startDay !== endDay) {
         const endDayNum = new Date(endTs * 1000).getDate();
-        label = `${startDay}–${endDayNum}`;
+        label = `${startDay}\u2013${endDayNum}`;
       } else if (isDaytimeNap) {
         label = `${base} · Nap`;
       } else {
@@ -2594,7 +2594,7 @@ export class OpenThingsSleepCard extends HTMLElement {
       isLatestNight && snap.respiratory_rate
         ? `Live ${Number(snap.respiratory_rate).toFixed(1)}`
         : rrMin !== null && rrMax !== null
-        ? `${Number(rrMin).toFixed(1)}–${Number(rrMax).toFixed(1)} br/m`
+        ? `${Number(rrMin).toFixed(1)}\u2013${Number(rrMax).toFixed(1)} br/m`
         : "Night avg";
 
     const sleepStartTs = activeNight?.sleep_start_ts || matchingDetail?.sleep_start_ts || null;
@@ -2808,7 +2808,7 @@ export class OpenThingsSleepCard extends HTMLElement {
                   : ""
               }
             </svg>
-            <strong class="ot-cal-score num">${hasScore ? Math.round(numScore) : primary ? "·" : "–"}</strong>
+            <strong class="ot-cal-score num">${hasScore ? Math.round(numScore) : primary ? "·" : "\u2013"}</strong>
           </span>
           <span class="ot-cal-dur num">${primary ? esc(durStr) : ""}</span>
           ${sessions.length > 1 ? `<i class="ot-cal-multi-dot" title="${sessions.length} sessions"></i>` : ""}

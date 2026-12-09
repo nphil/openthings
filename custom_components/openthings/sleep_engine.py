@@ -395,7 +395,7 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
 
     # When minute samples show pre-sleep lounging or false pre-sleep Light flickers,
     # the firmware's raw activity_summary/night_events totals include that pre-sleep
-    # time as Awake, fake Light sleep, and extra wakeups — derive from samples instead.
+    # time as Awake, fake Light sleep, and extra wakeups - derive from samples instead.
     prefer_samples_for_stages = bool(ordered and (presleep_flicker_count > 0 or is_presleep_lounging))
 
     awake_s = None if prefer_samples_for_stages else _opt_int(summary.get("awake"))
