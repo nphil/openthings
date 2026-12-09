@@ -8,7 +8,7 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.3.6"
+VERSION = "0.3.7"
 TARGET_YOW_FIRMWARE_VERSION = 104
 
 DEFAULT_TLS_PORT = 8445

@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.3.6";
-import "./openthings-onboarding-wizard.js?v=0.3.6";
+import { OT_BRAND } from "./openthings-brand.js?v=0.3.7";
+import "./openthings-onboarding-wizard.js?v=0.3.7";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -2597,6 +2597,35 @@ export class OpenThingsSleepCard extends HTMLElement {
         ? `${Number(rrMin).toFixed(1)}–${Number(rrMax).toFixed(1)} br/m`
         : "Night avg";
 
+    const sleepStartTs = activeNight?.sleep_start_ts || matchingDetail?.sleep_start_ts || null;
+    const sleepEndTs = activeNight?.sleep_end_ts || matchingDetail?.sleep_end_ts || null;
+    const hasDistinctSleepWindow = Boolean(sleepStartTs && sleepEndTs && sleepEndTs > sleepStartTs);
+    const preSleepMin =
+      activeNight?.pre_sleep_s !== null && activeNight?.pre_sleep_s !== undefined
+        ? Math.round(Number(activeNight.pre_sleep_s) / 60)
+        : toSleepMin !== null && toSleepMin !== undefined
+        ? Math.round(Number(toSleepMin))
+        : null;
+    const isLoungeBeforeSleep = Boolean(
+      activeNight?.pre_sleep_active || (preSleepMin !== null && preSleepMin > 35)
+    );
+    const effStr = effVal !== undefined && effVal !== null ? `${Math.round(effVal)}% eff` : "--";
+    const primaryRangeLine = hasDistinctSleepWindow
+      ? `Asleep · ${fmtSessionRange(sleepStartTs, sleepEndTs)} · ${effStr}`
+      : `In bed · ${activeNight ? fmtSessionRange(activeNight.start_ts, activeNight.end_ts) : "--:--"} · ${effStr}${
+          toSleepMin !== null && toSleepMin !== undefined ? ` · fell asleep in ${fmtDurMin(toSleepMin)}` : ""
+        }`;
+    const bedContextLine =
+      hasDistinctSleepWindow && activeNight
+        ? `In bed · ${fmtSessionRange(activeNight.start_ts, activeNight.end_ts)}${
+            preSleepMin !== null && preSleepMin > 0
+              ? isLoungeBeforeSleep
+                ? ` · ${fmtDurMin(preSleepMin)} awake before sleep`
+                : ` · fell asleep in ${fmtDurMin(preSleepMin)}`
+              : ""
+          }`
+        : "";
+
     return `
       <div class="ot-night-bar">
         <button
@@ -2633,9 +2662,8 @@ export class OpenThingsSleepCard extends HTMLElement {
               <div class="ot-metric-big num">${fmtDurMin(totalSleepMin)}</div>
               <span class="ot-tier-badge">${esc(scoreTier)}</span>
             </div>
-            <div class="ot-muted-text num">
-              Asleep · ${activeNight ? fmtSessionRange(activeNight.start_ts, activeNight.end_ts) : "--:--"} · ${effVal !== undefined && effVal !== null ? `${Math.round(effVal)}% eff` : "--"}${toSleepMin !== null && toSleepMin !== undefined ? ` · fell asleep in ${fmtDurMin(toSleepMin)}` : ""}
-            </div>
+            <div class="ot-muted-text num">${esc(primaryRangeLine)}</div>
+            ${bedContextLine ? `<div class="ot-muted-text num" style="opacity:0.82">${esc(bedContextLine)}</div>` : ""}
             <div class="ot-stage-stack" title="Sleep stages: Deep, REM, Light, Awake">
               ${segStyle(deepMin, "#4338ca")}
               ${segStyle(remMin, "#8b5cf6")}
