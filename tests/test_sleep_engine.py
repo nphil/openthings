@@ -485,3 +485,67 @@ def test_maint_type1_summary_metrics_and_ahi_sentinel_scaling() -> None:
     assert snap_sentinel["breathing_disturbances"] is None
 
 
+def test_stale_activity_update_cannot_stretch_night_across_days_and_reconcile_heals() -> None:
+    """Reused activity_id updates and detached brief blips must not stretch a night into the next day."""
+    eng = SleepEngine()
+    # Night 1: Dec 6 11:58 PM -> Dec 7 05:57 AM (360 min sleep)
+    t_night1 = 1796619480  # 2026-12-06 23:58 EST
+    rows = [HEADER]
+    for i in range(360):
+        rows.append(_sample_row(t_night1 + i * 60, 1 if i % 4 else 2, 65.0, 15.0, pm=8000))
+    eng.ingest_maint_csv("\n".join(rows))
+
+    # Attach activity_id 42 to Night 1
+    aid = eng.ingest_activity(
+        "store",
+        {"startdate": t_night1, "enddate": t_night1 + 360 * 60, "completed": 1},
+        activity_id=42,
+    )
+    assert aid == 42
+    n1_id = eng._ordered_night_ids()[0]
+
+    # Night 2 starts 24h later (Dec 8 00:00 AM -> 05:00 AM)
+    t_night2 = t_night1 + 24 * 3600
+    rows2 = [HEADER]
+    for i in range(300):
+        rows2.append(_sample_row(t_night2 + i * 60, 1, 68.0, 16.0, pm=8000))
+    eng.ingest_maint_csv("\n".join(rows2))
+    assert len(eng.nights) == 2
+
+    # Firmware sends a stale activity update reusing activity_id=42 with enddate inside Night 2!
+    eng.ingest_activity(
+        "update",
+        {"startdate": t_night1, "enddate": t_night2 + 290 * 60, "completed": 1},
+        activity_id=42,
+    )
+    # Night 1 must NOT be stretched into Night 2!
+    n1 = eng.nights[n1_id]
+    assert n1.end_ts < t_night2
+
+    # Simulate loading a previously-corrupted 33h completed night (with brief detached
+    # leading/trailing daytime sitting blips) + stale in_progress night from storage
+    raw = eng.to_storage_dict()
+    raw["in_bed"] = False
+    raw["last_idle_ts"] = t_night2 + 300 * 60 + 7200  # 2h after Night 2 ended
+    for i in range(5):
+        raw["nights"][0]["samples"].append({"t": t_night1 - 10800 + i * 60, "stage": 0})
+        raw["nights"][0]["samples"].append({"t": t_night1 + 360 * 60 + 21600 + i * 60, "stage": 0})
+    raw["nights"][0]["start_ts"] = t_night1 - 14400
+    raw["nights"][0]["end_ts"] = t_night2 + 18000  # corrupted 33h stretch!
+    raw["nights"][0]["completed"] = True
+    raw["nights"][1]["in_progress"] = True
+    raw["nights"][1]["completed"] = False
+
+    healed = SleepEngine.from_storage_dict(raw)
+    ids = healed._ordered_night_ids()
+    h1, h2 = healed.nights[ids[0]], healed.nights[ids[1]]
+    # Night 1 healed: detached 5-min blips removed, end_ts clamped to real wake time, efficiency realistic (>80%)
+    assert h1.start_ts == t_night1
+    assert h1.end_ts == t_night1 + 359 * 60
+    assert h1.withings_score["metrics"]["efficiency"] >= 80.0
+    # Night 2 auto-finalized since mat has been empty > 45 min
+    assert h2.in_progress is False
+    assert h2.completed is True
+
+
+
