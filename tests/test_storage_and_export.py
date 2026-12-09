@@ -127,7 +127,7 @@ def test_standard_export_and_lossless_reimport():
     eng = _sample_engine()
     ov = eng.get_overview(nights=30)["nights"]
     raw_nights = [eng.nights[nid].to_dict() for nid in reversed(eng._ordered_night_ids())]
-    meta = {"mac": "00:24:e4:f1:9f:66", "name": "Nitin's Sleep Mat", "model": 63}
+    meta = {"mac": "00:24:e4:aa:bb:cc", "name": "Test Sleep Mat", "model": 63}
 
     # 1. ZIP full archive
     zip_bytes, ctype, fname = build_sleep_export(
