@@ -250,10 +250,16 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     total_sleep_s = light_s + deep_s + rem_s
     span_s = max(0, night.end_ts - night.start_ts)
     derived_bed_s = len(in_bed_samples) * 60
+    # Use raw wall-clock span only when no minute-level occupied samples exist, or
+    # when the span closely tracks actual occupied minutes (prevents multi-hour
+    # daytime out-of-bed gaps from artificially crashing sleep efficiency).
+    use_span = night.completed and (
+        derived_bed_s == 0 or span_s <= derived_bed_s + 3600
+    )
     time_in_bed_s = max(
         total_sleep_s + awake_s,
         derived_bed_s,
-        span_s if night.completed else derived_bed_s,
+        span_s if use_span else derived_bed_s,
     )
 
     efficiency = (
@@ -683,6 +689,10 @@ class SleepEngine:
                 continue
             self.nights.pop(drop_id, None)
 
+    def _first_occupied_ts(self, night: NightSession) -> int | None:
+        occ = [t for t, s in night.samples.items() if s.stage != 15]
+        return min(occ) if occ else None
+
     def _last_occupied_ts(self, night: NightSession) -> int | None:
         occ = [t for t, s in night.samples.items() if s.stage != 15]
         return max(occ) if occ else None
@@ -867,6 +877,8 @@ class SleepEngine:
             self.last_presence_ts = latest_ts
             self.in_bed = latest_in_bed
 
+        self._finalize_stale_nights(max(latest_ts, self.last_presence_ts, self.last_idle_ts))
+
         if rows_added > 0 or touched:
             self._bump_rev()
         return rows_added
@@ -970,6 +982,7 @@ class SleepEngine:
 
         for nid in touched:
             self._recompute_night(self.nights[nid])
+        self._finalize_stale_nights(max(self.last_presence_ts, self.last_idle_ts))
         if rows_added > 0 or touched:
             self._bump_rev()
         return rows_added
@@ -1000,9 +1013,28 @@ class SleepEngine:
                 if n.activity_id == activity_id:
                     target = n
                     break
+            # Guard against firmware reusing an old activity_id across days:
+            # if target already has occupied samples far earlier than end_ts,
+            # redirect to a newer night covering end_ts rather than stretching
+            # the old night across multiple days.
+            if target is not None and end_ts is not None:
+                last_occ = self._last_occupied_ts(target)
+                if last_occ is not None and end_ts > last_occ + 2 * NEW_NIGHT_GAP_S:
+                    newer = self._find_existing_real_night_for_ts(
+                        end_ts, max_gap_s=2 * NEW_NIGHT_GAP_S
+                    )
+                    if newer is not None and newer.night_id != target.night_id:
+                        target = newer
 
         if target is None and start_ts is not None:
-            target = self._ensure_night_for_ts(start_ts, force_new=False)
+            # If start_ts and end_ts span an implausible multi-day gap (> 18h),
+            # prefer matching the night near end_ts when minute samples exist there.
+            if end_ts is not None and (end_ts - start_ts) > 18 * 3600:
+                target = self._find_existing_real_night_for_ts(
+                    end_ts, max_gap_s=2 * NEW_NIGHT_GAP_S
+                )
+            if target is None:
+                target = self._ensure_night_for_ts(start_ts, force_new=False)
         elif target is None:
             target = self._latest_night()
 
@@ -1011,10 +1043,18 @@ class SleepEngine:
             target = self._ensure_night_for_ts(now_ts, force_new=True)
 
         target.activity_id = activity_id
+        first_occ = self._first_occupied_ts(target)
+        last_occ = self._last_occupied_ts(target)
         if start_ts is not None:
-            target.start_ts = min(target.start_ts, start_ts) if target.samples else start_ts
+            if first_occ is not None and start_ts < first_occ - NEW_NIGHT_GAP_S:
+                target.start_ts = min(target.start_ts, first_occ)
+            else:
+                target.start_ts = min(target.start_ts, start_ts) if target.samples else start_ts
         if end_ts is not None:
-            target.end_ts = max(target.end_ts, end_ts)
+            if last_occ is not None and end_ts > last_occ + NEW_NIGHT_GAP_S:
+                target.end_ts = max(target.start_ts, min(end_ts, last_occ + 300))
+            else:
+                target.end_ts = max(target.end_ts, end_ts)
 
         completed_raw = _opt_int(params.get("completed"))
         in_prog_raw = _opt_int(params.get("inprogress") or params.get("in_progress"))
@@ -1466,8 +1506,75 @@ class SleepEngine:
             "nights": [self.nights[nid].to_dict() for nid in self._ordered_night_ids()],
         }
 
+    def _finalize_stale_nights(self, ref_ts: int) -> None:
+        """Auto-complete in_progress nights once the mat has been empty past the gap."""
+        if self.in_bed or ref_ts <= 0:
+            return
+        for night in self.nights.values():
+            if night.in_progress and not night.completed:
+                last_occ = self._last_occupied_ts(night)
+                anchor = last_occ if last_occ is not None else night.end_ts
+                if anchor > 0 and (ref_ts - anchor) >= NEW_NIGHT_GAP_S:
+                    night.in_progress = False
+                    night.completed = True
+                    if last_occ is not None and night.end_ts > last_occ + 300:
+                        night.end_ts = max(night.start_ts, last_occ)
+                    self._recompute_night(night)
+
+    def _trim_detached_blips(self, night: NightSession) -> bool:
+        """Trim brief (<= 20 min) leading/trailing occupied blips separated from the
+        main sleep block by >= 90 min of empty bed, plus any stale stage=15 padding."""
+        occ_ts = sorted(t for t, s in night.samples.items() if s.stage != 15)
+        if len(occ_ts) < 2:
+            return False
+
+        # Group occupied timestamps into clusters separated by > 2 * NEW_NIGHT_GAP_S (90 min)
+        gap_limit = 2 * NEW_NIGHT_GAP_S
+        clusters: list[list[int]] = [[occ_ts[0]]]
+        for ts in occ_ts[1:]:
+            if ts - clusters[-1][-1] > gap_limit:
+                clusters.append([ts])
+            else:
+                clusters[-1].append(ts)
+
+        changed = False
+        if len(clusters) > 1:
+            main_len = max(len(c) for c in clusters)
+            if main_len >= 60:
+                # Drop brief leading/trailing detached blips (<= 20 occupied minutes)
+                while len(clusters) > 1 and len(clusters[0]) <= 20:
+                    clusters.pop(0)
+                    changed = True
+                while len(clusters) > 1 and len(clusters[-1]) <= 20:
+                    clusters.pop()
+                    changed = True
+
+        keep_start = clusters[0][0]
+        keep_end = clusters[-1][-1]
+
+        drop_ts = [
+            t
+            for t in night.samples
+            if t < keep_start - 300 or t > keep_end + 300
+        ]
+        if drop_ts:
+            for t in drop_ts:
+                night.samples.pop(t, None)
+            changed = True
+
+        # Tightly clamp start_ts and end_ts when detached blips or stale activity
+        # payloads stretched them far beyond actual occupied samples.
+        if night.start_ts < keep_start - NEW_NIGHT_GAP_S:
+            night.start_ts = keep_start
+            changed = True
+        if night.end_ts > keep_end + NEW_NIGHT_GAP_S:
+            night.end_ts = max(night.start_ts, keep_end)
+            changed = True
+
+        return changed
+
     def _reconcile_trailing_idle(self) -> None:
-        """Trim trailing empty stage=15 creep and reconcile stale in_bed state on load."""
+        """Trim trailing empty stage=15 creep, detached blips, and stale in_progress state on load."""
         latest_night = self._latest_night()
         if self.in_bed and latest_night is not None and latest_night.samples:
             max_ts = max(latest_night.samples)
@@ -1481,10 +1588,14 @@ class SleepEngine:
                     self.in_bed = False
                     self.last_presence_ts = max_ts
 
-        for night in self.nights.values():
+        ordered_ids = self._ordered_night_ids()
+        for idx, nid in enumerate(ordered_ids):
+            night = self.nights[nid]
             last_occ = self._last_occupied_ts(night)
             if last_occ is None:
                 continue
+            modified = self._trim_detached_blips(night)
+            last_occ = self._last_occupied_ts(night) or last_occ
             stale_ts = [
                 t for t, s in night.samples.items()
                 if s.stage == 15 and t > last_occ + 300
@@ -1492,9 +1603,21 @@ class SleepEngine:
             if stale_ts:
                 for t in stale_ts:
                     night.samples.pop(t, None)
-                if not night.completed and night.end_ts > last_occ + 300:
+                modified = True
+            if night.end_ts > last_occ + 300:
+                if not night.completed or night.end_ts > last_occ + NEW_NIGHT_GAP_S:
                     night.end_ts = max(night.start_ts, last_occ)
+                    modified = True
+            # Never allow an older night's end_ts to overlap a newer night's start_ts
+            if idx + 1 < len(ordered_ids):
+                next_night = self.nights[ordered_ids[idx + 1]]
+                if night.end_ts > next_night.start_ts and last_occ <= next_night.start_ts:
+                    night.end_ts = max(night.start_ts, last_occ)
+                    modified = True
+            if modified:
                 self._recompute_night(night)
+
+        self._finalize_stale_nights(max(self.last_presence_ts, self.last_idle_ts))
 
     @classmethod
     def from_storage_dict(cls, raw: dict[str, Any] | None) -> SleepEngine:

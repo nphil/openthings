@@ -1,5 +1,5 @@
 import { OT_BRAND } from "./openthings-brand.js";
-import "./openthings-onboarding-wizard.js?v=0.3.3";
+import "./openthings-onboarding-wizard.js?v=0.3.4";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -46,6 +46,65 @@ function fmtDateShort(epoch) {
   if (!epoch || epoch <= 0) return "--";
   const d = new Date(Number(epoch) * 1000);
   return d.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function fmtHourCompact(epoch) {
+  if (!epoch || epoch <= 0) return "";
+  const d = new Date(Number(epoch) * 1000);
+  const h = d.getHours();
+  const suffix = h >= 12 ? "p" : "a";
+  const h12 = h % 12 || 12;
+  return `${h12}${suffix}`;
+}
+
+function fmtSessionRange(startTs, endTs) {
+  if (!startTs || !endTs) return "--:--";
+  const spanS = Math.abs(Number(endTs) - Number(startTs));
+  if (spanS >= 20 * 3600) {
+    return `${fmtDateShort(startTs)} ${fmtTime(startTs)} - ${fmtDateShort(endTs)} ${fmtTime(endTs)}`;
+  }
+  return `${fmtTime(startTs)} - ${fmtTime(endTs)}`;
+}
+
+function buildNightLabels(nights) {
+  // Always produce unique, unmistakable labels when multiple sessions end on the
+  // same calendar day (e.g. a daytime nap + overnight sleep, or split sessions).
+  const baseById = new Map();
+  const counts = new Map();
+  for (const n of nights) {
+    const base = fmtDateShort(n.end_ts || n.start_ts);
+    baseById.set(n.night_id, base);
+    counts.set(base, (counts.get(base) || 0) + 1);
+  }
+  const labels = new Map();
+  const used = new Set();
+  for (const n of nights) {
+    const base = baseById.get(n.night_id) || "--";
+    let label = base;
+    if ((counts.get(base) || 0) > 1) {
+      const startTs = Number(n.start_ts || 0);
+      const endTs = Number(n.end_ts || startTs);
+      const startDay = fmtDateShort(startTs);
+      const endDay = fmtDateShort(endTs);
+      const sleepMin = Math.round(Number(n.total_sleep_s || 0) / 60);
+      const startHr = startTs ? new Date(startTs * 1000).getHours() : 0;
+      const isDaytimeNap = sleepMin > 0 && sleepMin < 180 && startHr >= 9 && startHr <= 19;
+      if (startTs && endTs && endTs - startTs >= 24 * 3600 && startDay !== endDay) {
+        const endDayNum = new Date(endTs * 1000).getDate();
+        label = `${startDay}–${endDayNum}`;
+      } else if (isDaytimeNap) {
+        label = `${base} · Nap`;
+      } else {
+        label = `${base} · ${fmtHourCompact(startTs || endTs)}`;
+      }
+      if (used.has(label)) {
+        label = `${base} · ${fmtTime(startTs || endTs)}`;
+      }
+    }
+    used.add(label);
+    labels.set(n.night_id, label);
+  }
+  return labels;
 }
 
 function fmtAgo(epoch) {
@@ -2129,14 +2188,17 @@ export class OpenThingsSleepCard extends HTMLElement {
     const ahiVal = activeNight?.ahi ?? snap.apnea_hypopnea_index;
     const insights = scoreObj?.insights || snap.recovery_insights || [];
 
+    const nightLabels = buildNightLabels(overview);
     const nightPills = overview
       .slice(0, 7)
-      .map(
-        (n) => `
-          <button class="ot-chip ${(detail?.night_id || overview[0]?.night_id) === n.night_id ? "active" : ""}" data-select-night="${esc(n.night_id)}">
-            ${esc(fmtDateShort(n.end_ts || n.start_ts))}
-          </button>`
-      )
+      .map((n) => {
+        const lbl = nightLabels.get(n.night_id) || fmtDateShort(n.end_ts || n.start_ts);
+        const tip = `${fmtSessionRange(n.start_ts, n.end_ts)} (${fmtDurMin((n.total_sleep_s || 0) / 60)})`;
+        return `
+          <button class="ot-chip ${(detail?.night_id || overview[0]?.night_id) === n.night_id ? "active" : ""}" data-select-night="${esc(n.night_id)}" title="${esc(tip)}">
+            ${esc(lbl)}
+          </button>`;
+      })
       .join("");
 
     const PILLAR_LABELS = {
@@ -2190,11 +2252,12 @@ export class OpenThingsSleepCard extends HTMLElement {
                 ? "#0ea5e9"
                 : "#f59e0b";
               const sel = (detail?.night_id || overview[0]?.night_id) === n.night_id;
+              const barLbl = nightLabels.get(n.night_id) || fmtDateShort(n.end_ts || n.start_ts);
               return `
-                <button class="ot-trend-col ${sel ? "active" : ""}" data-select-night="${esc(n.night_id)}" title="${esc(fmtDateShort(n.end_ts))}: ${hasScore ? Math.round(numScore) : "--"} pts">
+                <button class="ot-trend-col ${sel ? "active" : ""}" data-select-night="${esc(n.night_id)}" title="${esc(barLbl)} (${esc(fmtSessionRange(n.start_ts, n.end_ts))}): ${hasScore ? Math.round(numScore) : "--"} pts">
                   <span class="ot-trend-val num">${hasScore ? Math.round(numScore) : "--"}</span>
                   <div class="ot-trend-bar"><span style="height:${pct}%;background:${barColor}"></span></div>
-                  <small class="num">${esc(fmtDateShort(n.end_ts).replace(/\s+/, "\n"))}</small>
+                  <small class="num">${esc(barLbl.replace(" · ", "\n").replace(/\s+/, "\n"))}</small>
                 </button>`;
             })
             .join("")
@@ -2229,7 +2292,7 @@ export class OpenThingsSleepCard extends HTMLElement {
               <span class="ot-tier-badge">${esc(scoreTier)}</span>
             </div>
             <div class="ot-muted-text num">
-              Asleep · ${activeNight ? `${fmtTime(activeNight.start_ts)} - ${fmtTime(activeNight.end_ts)}` : "--:--"} · ${effVal !== undefined && effVal !== null ? `${Math.round(effVal)}% eff` : "--"}${toSleepMin !== null && toSleepMin !== undefined ? ` · fell asleep in ${fmtDurMin(toSleepMin)}` : ""}
+              Asleep · ${activeNight ? fmtSessionRange(activeNight.start_ts, activeNight.end_ts) : "--:--"} · ${effVal !== undefined && effVal !== null ? `${Math.round(effVal)}% eff` : "--"}${toSleepMin !== null && toSleepMin !== undefined ? ` · fell asleep in ${fmtDurMin(toSleepMin)}` : ""}
             </div>
             <div class="ot-stage-stack" title="Sleep stages: Deep, REM, Light, Awake">
               ${segStyle(deepMin, "#4338ca")}
