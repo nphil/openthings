@@ -50,6 +50,14 @@ GHOST_HR_DIFF_MAX = 1.5
 GHOST_RR_DIFF_MAX = 1.0
 GHOST_MIN_CONSECUTIVE = 2
 
+# Rule 4: Shared-bed partner-side drift ("cuddle gap") bridging thresholds.
+CUDDLE_GAP_MIN_EPOCHS = 2
+CUDDLE_GAP_MAX_EPOCHS = 45
+CUDDLE_SELF_DELTA_MIN_MMHG = 2.5
+CUDDLE_PARTNER_DELTA_MIN_MMHG = 2.5
+CUDDLE_PARTNER_IN_BED_MIN_RATIO = 0.75
+CUDDLE_FLANK_WINDOW = 8
+
 
 def _raw_valid_hr(sample: MinuteSample) -> float | None:
     val = sample.hr if sample.hr is not None else sample.hr_filtered
@@ -218,22 +226,174 @@ def _recompute_filtered_vitals(samples: dict[int, MinuteSample]) -> None:
             setattr(samples[t], attr, round(statistics.median(vals[lo:hi]), 1))
 
 
+def _percentile(vals: list[float], p: float) -> float:
+    """Return linear-interpolated percentile p in [0, 1] for a non-empty list."""
+    ordered = sorted(vals)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = max(0.0, min(1.0, p)) * (len(ordered) - 1)
+    lo = int(pos)
+    hi = min(len(ordered) - 1, lo + 1)
+    frac = pos - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+def _detect_cuddle_gap_runs(
+    ordered: list[MinuteSample],
+    matched: list[MinuteSample | None],
+) -> tuple[dict[int, int], int]:
+    """Detect interior stage=15 ('Empty') gaps caused by rolling onto partner's side.
+
+    Confirms a mirror-image pressure transfer across either the entry or exit
+    boundary of the gap (self pressure drops while partner pressure rises, or
+    self jumps back up while partner drops at the exact return boundary) while
+    the partner remains continuously in bed.
+    """
+    n = len(ordered)
+    if n < CUDDLE_GAP_MIN_EPOCHS + 2:
+        return {}, 0
+
+    max_span_s = (CUDDLE_GAP_MAX_EPOCHS + 2) * 60
+    targets: dict[int, int] = {}
+    run_count = 0
+    idx = 0
+    while idx < n:
+        if ordered[idx].stage != 15:
+            idx += 1
+            continue
+        s_idx = idx
+        e_idx = idx
+        while (
+            e_idx + 1 < n
+            and ordered[e_idx + 1].stage == 15
+            and (ordered[e_idx + 1].t - ordered[s_idx].t) <= max_span_s
+        ):
+            e_idx += 1
+        idx = e_idx + 1
+
+        run_len = e_idx - s_idx + 1
+        if run_len < CUDDLE_GAP_MIN_EPOCHS or run_len > CUDDLE_GAP_MAX_EPOCHS:
+            continue
+        if s_idx == 0 or e_idx == n - 1:
+            continue
+        prev_occ = ordered[s_idx - 1]
+        next_occ = ordered[e_idx + 1]
+        if prev_occ.stage == 15 or next_occ.stage == 15:
+            continue
+        if (next_occ.t - prev_occ.t) > max_span_s:
+            continue
+
+        gap_partners = [
+            matched[i]
+            for i in range(s_idx, e_idx + 1)
+            if matched[i] is not None and matched[i].stage != 15
+        ]
+        if len(gap_partners) / run_len < CUDDLE_PARTNER_IN_BED_MIN_RATIO:
+            continue
+
+        self_gap_p = [
+            ordered[i].press_mean / 100.0
+            for i in range(s_idx, e_idx + 1)
+            if ordered[i].press_mean is not None
+        ]
+        partner_gap_p = [
+            p.press_mean / 100.0
+            for p in gap_partners
+            if p is not None and p.press_mean is not None
+        ]
+        if not self_gap_p or not partner_gap_p:
+            continue
+
+        # Use p25 of self pressure and p75 of partner pressure inside the gap so
+        # a 1-2 minute firmware re-entry lag at the gap tail doesn't hide the shift.
+        self_gap_low = _percentile(self_gap_p, 0.25)
+        partner_gap_high = _percentile(partner_gap_p, 0.75)
+
+        # Pre-gap occupied flank
+        self_pre_p: list[float] = []
+        partner_pre_p: list[float] = []
+        j = s_idx - 1
+        while (
+            j >= 0
+            and len(self_pre_p) < CUDDLE_FLANK_WINDOW
+            and ordered[j].stage != 15
+            and (ordered[j + 1].t - ordered[j].t) <= NEIGHBOR_MAX_GAP_S
+        ):
+            if ordered[j].press_mean is not None:
+                self_pre_p.append(ordered[j].press_mean / 100.0)
+            pm = matched[j]
+            if pm is not None and pm.stage != 15 and pm.press_mean is not None:
+                partner_pre_p.append(pm.press_mean / 100.0)
+            j -= 1
+
+        # Post-gap occupied flank
+        self_post_p: list[float] = []
+        partner_post_p: list[float] = []
+        j = e_idx + 1
+        while (
+            j < n
+            and len(self_post_p) < CUDDLE_FLANK_WINDOW
+            and ordered[j].stage != 15
+            and (ordered[j].t - ordered[j - 1].t) <= NEIGHBOR_MAX_GAP_S
+        ):
+            if ordered[j].press_mean is not None:
+                self_post_p.append(ordered[j].press_mean / 100.0)
+            pm = matched[j]
+            if pm is not None and pm.stage != 15 and pm.press_mean is not None:
+                partner_post_p.append(pm.press_mean / 100.0)
+            j += 1
+
+        entry_mirror = False
+        if len(self_pre_p) >= 2 and len(partner_pre_p) >= 2:
+            entry_self_drop = statistics.median(self_pre_p) - self_gap_low
+            entry_partner_rise = partner_gap_high - statistics.median(partner_pre_p)
+            entry_mirror = (
+                entry_self_drop >= CUDDLE_SELF_DELTA_MIN_MMHG
+                and entry_partner_rise >= CUDDLE_PARTNER_DELTA_MIN_MMHG
+            )
+
+        exit_mirror = False
+        if len(self_post_p) >= 2 and len(partner_post_p) >= 2:
+            exit_self_rise = statistics.median(self_post_p) - self_gap_low
+            exit_partner_drop = partner_gap_high - statistics.median(partner_post_p)
+            exit_mirror = (
+                exit_self_rise >= CUDDLE_SELF_DELTA_MIN_MMHG
+                and exit_partner_drop >= CUDDLE_PARTNER_DELTA_MIN_MMHG
+            )
+
+        if not (entry_mirror or exit_mirror):
+            continue
+
+        # Bridge as Awake only when flanked on both sides by Awake; otherwise Light sleep.
+        target_stage = 0 if (prev_occ.stage == 0 and next_occ.stage == 0) else 1
+        for i in range(s_idx, e_idx + 1):
+            targets[ordered[i].t] = target_stage
+        run_count += 1
+
+    return targets, run_count
+
+
 def _format_crosstalk_insight(
     snore_reassigned: int,
     motion_epochs: int,
     ghost_epochs: int,
+    cuddle_epochs: int = 0,
 ) -> str | None:
     """Build a concise human-readable insight line when crosstalk was filtered."""
-    total = snore_reassigned + motion_epochs + ghost_epochs
+    total = snore_reassigned + motion_epochs + ghost_epochs + cuddle_epochs
     if total <= 0:
         return None
     parts: list[str] = []
+    if cuddle_epochs > 0:
+        parts.append(f"{cuddle_epochs}m partner-side drift")
     if snore_reassigned > 0:
         parts.append(f"{snore_reassigned}m snoring")
     if motion_epochs > 0:
         parts.append(f"{motion_epochs}m motion")
     if ghost_epochs > 0:
         parts.append(f"{ghost_epochs}m ghost HR")
+    if cuddle_epochs > 0 and len(parts) == 1:
+        return f"Dual-mat fusion bridged {parts[0]}"
     return f"Dual-mat fusion filtered {', '.join(parts)}"
 
 
@@ -248,6 +408,11 @@ class FusedNightView:
     snore_reassigned_ts: set[int]
     motion_stage_smoothed_ts: set[int]
     vital_suppressed_ts: set[int]
+    cuddle_gap_bridged_ts: set[int] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.cuddle_gap_bridged_ts is None:
+            self.cuddle_gap_bridged_ts = set()
 
 
 def fuse_night_session(
@@ -270,6 +435,8 @@ def fuse_night_session(
             "partner_motion_vital_filtered": 0,
             "shared_snore_reassigned_min": 0,
             "ghost_hr_epochs": 0,
+            "cuddle_gap_epochs": 0,
+            "cuddle_gap_runs": 0,
             "total_filtered_epochs": 0,
             "raw_snoring_s": raw_m["snoring_s"],
             "fused_snoring_s": raw_m["snoring_s"],
@@ -381,10 +548,14 @@ def fuse_night_session(
         for r_idx in run:
             ghost_hr_ts.add(ordered[r_idx].t)
 
+    # Rule 4: Shared-bed partner-side drift ("cuddle gap") bridging.
+    cuddle_stage_target, cuddle_run_count = _detect_cuddle_gap_runs(ordered, matched)
+    cuddle_bridged_ts: set[int] = set(cuddle_stage_target)
+
     motion_vital_ts = motion_hr_filtered_ts | motion_rr_filtered_ts
     motion_epochs_ts = motion_stage_smoothed_ts | motion_vital_ts
     vital_suppressed_ts = motion_vital_ts | ghost_hr_ts
-    filtered_ts = snore_reassigned_ts | motion_epochs_ts | ghost_hr_ts
+    filtered_ts = snore_reassigned_ts | motion_epochs_ts | ghost_hr_ts | cuddle_bridged_ts
 
     if not filtered_ts:
         crosstalk = {
@@ -395,6 +566,8 @@ def fuse_night_session(
             "partner_motion_vital_filtered": 0,
             "shared_snore_reassigned_min": 0,
             "ghost_hr_epochs": 0,
+            "cuddle_gap_epochs": 0,
+            "cuddle_gap_runs": 0,
             "total_filtered_epochs": 0,
             "raw_snoring_s": raw_m["snoring_s"],
             "fused_snoring_s": raw_m["snoring_s"],
@@ -412,17 +585,22 @@ def fuse_night_session(
             snore_reassigned_ts=set(),
             motion_stage_smoothed_ts=set(),
             vital_suppressed_ts=set(),
+            cuddle_gap_bridged_ts=set(),
         )
 
     # Construct an ephemeral cloned NightSession with fused samples (raw night untouched).
     cloned_samples: dict[int, MinuteSample] = {}
-    stage_add_s = {1: 0, 2: 0, 3: 0}
+    stage_add_s = {0: 0, 1: 0, 2: 0, 3: 0}
     for s in ordered:
         cs = replace(s)
         if s.t in snore_reassigned_ts:
             cs.snoring = 0
         if s.t in motion_stage_smoothed_ts:
             target_st = motion_stage_target[s.t]
+            cs.stage = target_st
+            stage_add_s[target_st] += 60
+        if s.t in cuddle_bridged_ts:
+            target_st = cuddle_stage_target[s.t]
             cs.stage = target_st
             stage_add_s[target_st] += 60
         if s.t in motion_hr_filtered_ts or s.t in ghost_hr_ts:
@@ -449,14 +627,22 @@ def fuse_night_session(
         cloned_summary.pop("snoring_episodes", None)
         cloned_events.pop("snoringepisodecount", None)
 
-    if motion_stage_smoothed_ts:
-        smoothed_s = len(motion_stage_smoothed_ts) * 60
-        if _opt_int(cloned_summary.get("awake")) is not None:
-            cloned_summary["awake"] = max(0, int(cloned_summary["awake"]) - smoothed_s)
-        if _opt_int(cloned_events.get("wakeupduration")) is not None:
-            cloned_events["wakeupduration"] = max(
-                0, int(cloned_events["wakeupduration"]) - smoothed_s
-            )
+    if motion_stage_smoothed_ts or cuddle_bridged_ts:
+        if motion_stage_smoothed_ts:
+            smoothed_s = len(motion_stage_smoothed_ts) * 60
+            if _opt_int(cloned_summary.get("awake")) is not None:
+                cloned_summary["awake"] = max(0, int(cloned_summary["awake"]) - smoothed_s)
+            if _opt_int(cloned_events.get("wakeupduration")) is not None:
+                cloned_events["wakeupduration"] = max(
+                    0, int(cloned_events["wakeupduration"]) - smoothed_s
+                )
+        if stage_add_s[0] > 0:
+            if _opt_int(cloned_summary.get("awake")) is not None:
+                cloned_summary["awake"] = int(cloned_summary["awake"]) + stage_add_s[0]
+            if _opt_int(cloned_events.get("wakeupduration")) is not None:
+                cloned_events["wakeupduration"] = (
+                    int(cloned_events["wakeupduration"]) + stage_add_s[0]
+                )
         stage_summary_keys = (
             (1, "sleep_light", "lightsleepduration"),
             (2, "sleep_deep", "deepsleepduration"),
@@ -470,11 +656,12 @@ def fuse_night_session(
                 cloned_summary[sum_key] = int(cloned_summary[sum_key]) + add_s
             if _opt_int(cloned_events.get(ev_key)) is not None:
                 cloned_events[ev_key] = int(cloned_events[ev_key]) + add_s
-        for src in (cloned_events, cloned_summary):
-            if _opt_int(src.get("wakeupcount")) is not None:
-                src["wakeupcount"] = max(
-                    0, int(src["wakeupcount"]) - len(motion_stage_smoothed_ts)
-                )
+        if motion_stage_smoothed_ts:
+            for src in (cloned_events, cloned_summary):
+                if _opt_int(src.get("wakeupcount")) is not None:
+                    src["wakeupcount"] = max(
+                        0, int(src["wakeupcount"]) - len(motion_stage_smoothed_ts)
+                    )
 
     if motion_hr_filtered_ts or ghost_hr_ts:
         for k in ("hr_average", "hr_min", "hr_max"):
@@ -505,6 +692,7 @@ def fuse_night_session(
         len(snore_reassigned_ts),
         len(motion_epochs_ts),
         len(ghost_hr_ts),
+        len(cuddle_bridged_ts),
     )
     if insight_line:
         insights = list(fused_rs.get("insights") or [])
@@ -524,6 +712,8 @@ def fuse_night_session(
         "partner_motion_vital_filtered": len(motion_vital_ts),
         "shared_snore_reassigned_min": len(snore_reassigned_ts),
         "ghost_hr_epochs": len(ghost_hr_ts),
+        "cuddle_gap_epochs": len(cuddle_bridged_ts),
+        "cuddle_gap_runs": cuddle_run_count,
         "total_filtered_epochs": len(filtered_ts),
         "raw_snoring_s": raw_m["snoring_s"],
         "fused_snoring_s": fused_m["snoring_s"],
@@ -542,6 +732,7 @@ def fuse_night_session(
         snore_reassigned_ts=snore_reassigned_ts,
         motion_stage_smoothed_ts=motion_stage_smoothed_ts,
         vital_suppressed_ts=vital_suppressed_ts,
+        cuddle_gap_bridged_ts=cuddle_bridged_ts,
     )
 
 
@@ -562,6 +753,8 @@ def build_fused_snapshot(
             "partner_motion_vital_filtered": 0,
             "shared_snore_reassigned_min": 0,
             "ghost_hr_epochs": 0,
+            "cuddle_gap_epochs": 0,
+            "cuddle_gap_runs": 0,
             "total_filtered_epochs": 0,
             "raw_snoring_s": 0,
             "fused_snoring_s": 0,

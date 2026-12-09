@@ -336,3 +336,187 @@ def test_hub_wiring_caching_live_snoring_and_single_bed_bypass() -> None:
     # Solo mat snapshot has no crosstalk dict (zero overhead bypass).
     solo_snap = hub.get_sleep_snapshot(SOLO_MAC)
     assert "crosstalk" not in solo_snap
+
+
+def test_cuddle_gap_bridges_partner_side_drift_and_ignores_real_bathroom_trip() -> None:
+    """Rule 4 bridges interior stage=15 gaps with mirror pressure transfer, never real exits."""
+    t0 = 1796800000
+    self_eng = SleepEngine()
+    partner_eng = SleepEngine()
+
+    self_rows: list[dict[str, object]] = []
+    partner_rows: list[dict[str, object]] = []
+
+    # 1. Pre-gap sleep (15 min): self slowly drifts from 72 -> 60 mmHg, partner at 77 mmHg
+    for i in range(15):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 2, "press_mean": 7200 - i * 80, "hr": 74})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7700, "hr": 63})
+
+    # 2. Cuddle gap #1 (8 min, indices 15..22): self drops to 58 mmHg (EMP), partner rises to 79.5 mmHg.
+    # Include a 2-min firmware re-entry lag at indices 21..22 where self already climbs to 69 mmHg.
+    for i in range(15, 23):
+        t = t0 + i * 60
+        s_p = 6900 if i >= 21 else 5800
+        p_p = 7150 if i >= 21 else 7950
+        self_rows.append({"t": t, "stage": 15, "press_mean": s_p, "hr": 0})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": p_p, "hr": 64})
+
+    # 3. Back on own side (15 min, indices 23..37): self at 70 mmHg, partner drops back to 71.5 mmHg
+    for i in range(23, 38):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 1, "press_mean": 7000, "hr": 72})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7150, "hr": 63})
+
+    # 4. Real bathroom trip (8 min, indices 38..45): self drops -25 mmHg to 45 mmHg (EMP),
+    # partner stays completely flat at 71.5 mmHg -> MUST NOT be bridged!
+    for i in range(38, 46):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 15, "press_mean": 4500, "hr": 0})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7160, "hr": 62})
+
+    # 5. Return from bathroom (12 min, indices 46..57): self back at 70 mmHg, partner still 71.5 mmHg
+    for i in range(46, 58):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 1, "press_mean": 7000, "hr": 70})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7150, "hr": 62})
+
+    # 6. Trailing empty epochs after morning wake-up (indices 58..61) -> MUST NEVER be bridged
+    for i in range(58, 62):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 15, "press_mean": 4500, "hr": 0})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7800, "hr": 64})
+
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession
+
+    def _build_engine(rows: list[dict[str, object]], nid: str) -> SleepEngine:
+        eng = SleepEngine()
+        samples = {}
+        for r in rows:
+            ts = int(r["t"])
+            st = int(r.get("stage", 1))
+            hr = float(r["hr"]) if r.get("hr") else None
+            samples[ts] = MinuteSample(
+                t=ts,
+                stage=st,
+                hr=hr,
+                hr_filtered=hr,
+                rr=15.0 if st != 15 else None,
+                rr_filtered=15.0 if st != 15 else None,
+                hrrr_gain=120 if st != 15 else None,
+                press_mean=int(r["press_mean"]),
+            )
+        night = NightSession(
+            night_id=nid,
+            start_ts=int(rows[0]["t"]),
+            end_ts=int(rows[-1]["t"]),
+            in_progress=False,
+            completed=True,
+            samples=samples,
+        )
+        eng.nights[nid] = night
+        eng._recompute_night(night)
+        return eng
+
+    self_eng = _build_engine(self_rows, "2026-12-09_self")
+    partner_eng = _build_engine(partner_rows, "2026-12-09_partner")
+
+    night = self_eng._latest_night()
+    assert night is not None
+    raw_before = copy.deepcopy(night.to_dict())
+
+    view = fuse_night_session(night, partner_eng, LEFT_MAC)
+    # Only the 8-min cuddle gap is bridged; bathroom trip (8m) and trailing empty (4m) stay stage=15!
+    assert view.crosstalk["cuddle_gap_epochs"] == 8
+    assert view.crosstalk["cuddle_gap_runs"] == 1
+    assert len(view.cuddle_gap_bridged_ts) == 8
+    for i in range(15, 23):
+        assert view.night.samples[t0 + i * 60].stage == 1
+    for i in range(38, 46):
+        assert view.night.samples[t0 + i * 60].stage == 15
+    for i in range(58, 62):
+        assert view.night.samples[t0 + i * 60].stage == 15
+
+    # Human-readable insight surfaces cleanly, and raw night on disk is never mutated
+    assert any("partner-side drift" in line for line in view.recovery_score.get("insights", []))
+    assert night.to_dict() == raw_before
+
+
+def test_cuddle_gap_direct_entry_mirror_and_partner_exit_guard() -> None:
+    """Direct entry mirror bridges cleanly; partner leaving right after gap does not false-trigger."""
+    t0 = 1796810000
+    self_eng = SleepEngine()
+    partner_eng = SleepEngine()
+
+    self_rows: list[dict[str, object]] = []
+    partner_rows: list[dict[str, object]] = []
+
+    # Pre-gap: both asleep on their own sides
+    for i in range(10):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 1, "press_mean": 7400, "hr": 68})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7000, "hr": 62})
+
+    # Entry mirror cuddle gap (6 min): self drops -14 mmHg, partner jumps +6 mmHg
+    for i in range(10, 16):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 15, "press_mean": 6000, "hr": 0})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7600, "hr": 62})
+
+    # Self returns, partner stays slightly higher (no exit mirror needed because entry mirror matched)
+    for i in range(16, 26):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 1, "press_mean": 7200, "hr": 68})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7550, "hr": 62})
+
+    # Real exit where partner also gets out of bed right after -> must NOT trigger exit mirror!
+    for i in range(26, 32):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 15, "press_mean": 4500, "hr": 0})
+        partner_rows.append({"t": t, "stage": 1, "press_mean": 7550, "hr": 63})
+    for i in range(32, 40):
+        t = t0 + i * 60
+        self_rows.append({"t": t, "stage": 1, "press_mean": 7200, "hr": 69})
+        partner_rows.append({"t": t, "stage": 15, "press_mean": 3500, "hr": 0})
+
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession
+
+    def _build_engine(rows: list[dict[str, object]], nid: str) -> SleepEngine:
+        eng = SleepEngine()
+        samples = {}
+        for r in rows:
+            ts = int(r["t"])
+            st = int(r.get("stage", 1))
+            hr = float(r["hr"]) if r.get("hr") else None
+            samples[ts] = MinuteSample(
+                t=ts,
+                stage=st,
+                hr=hr,
+                hr_filtered=hr,
+                rr=15.0 if st != 15 else None,
+                rr_filtered=15.0 if st != 15 else None,
+                hrrr_gain=120 if st != 15 else None,
+                press_mean=int(r["press_mean"]),
+            )
+        night = NightSession(
+            night_id=nid,
+            start_ts=int(rows[0]["t"]),
+            end_ts=int(rows[-1]["t"]),
+            in_progress=False,
+            completed=True,
+            samples=samples,
+        )
+        eng.nights[nid] = night
+        eng._recompute_night(night)
+        return eng
+
+    self_eng = _build_engine(self_rows, "2026-12-09_self")
+    partner_eng = _build_engine(partner_rows, "2026-12-09_partner")
+
+    view = fuse_night_session(self_eng._latest_night(), partner_eng, LEFT_MAC)
+    assert view.crosstalk["cuddle_gap_epochs"] == 6
+    assert view.crosstalk["cuddle_gap_runs"] == 1
+    for i in range(10, 16):
+        assert view.night.samples[t0 + i * 60].stage == 1
+    for i in range(26, 32):
+        assert view.night.samples[t0 + i * 60].stage == 15
