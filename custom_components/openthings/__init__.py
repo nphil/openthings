@@ -136,17 +136,27 @@ async def _async_register_frontend_assets(hass: HomeAssistant) -> None:
         return
     card_res_url = f"{CARD_URL}?v={VERSION}"
     try:
-        existing = list(resources.async_items())
-        matched = next(
-            (item for item in existing if str(item.get("url") or "").split("?", 1)[0] == CARD_URL),
-            None,
-        )
-        if matched is None:
+        # Storage collections load lazily; without this the list is empty at
+        # startup and a duplicate card resource would be created every restart.
+        if hasattr(resources, "async_get_info"):
+            await resources.async_get_info()
+        matches = [
+            item
+            for item in list(resources.async_items())
+            if str(item.get("url") or "").split("?", 1)[0] == CARD_URL
+        ]
+        if not matches:
             await resources.async_create_item({"res_type": "module", "url": card_res_url})
-        elif matched.get("url") != card_res_url and hasattr(resources, "async_update_item"):
+            return
+        keep = next((m for m in matches if m.get("url") == card_res_url), matches[0])
+        if keep.get("url") != card_res_url and hasattr(resources, "async_update_item"):
             await resources.async_update_item(
-                matched["id"], {"res_type": "module", "url": card_res_url}
+                keep["id"], {"res_type": "module", "url": card_res_url}
             )
+        if hasattr(resources, "async_delete_item"):
+            for extra in matches:
+                if extra is not keep:
+                    await resources.async_delete_item(extra["id"])
     except Exception as exc:  # noqa: BLE001
         _LOGGER.debug("Skipping automatic Lovelace resource registration: %s", exc)
 
