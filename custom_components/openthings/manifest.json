@@ -2,6 +2,7 @@
   "domain": "openthings",
   "name": "OpenThings",
   "after_dependencies": ["recorder"],
+  "categories": ["health_wellbeing"],
   "codeowners": ["@nphil"],
   "config_flow": true,
   "dependencies": ["bluetooth", "http", "lovelace", "network"],
