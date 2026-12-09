@@ -8,7 +8,7 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 TARGET_YOW_FIRMWARE_VERSION = 104
 
 DEFAULT_TLS_PORT = 8445
@@ -78,8 +78,13 @@ SLEEP_STAGE_MAP: dict[int, str] = {
 EVENT_IN_BED = 74  # WSM02 firmware 0x4a ({"startdate": epoch})
 EVENT_OUT_OF_BED = 75  # WSM02 firmware 0x4b ({"enddate": epoch})
 
-MAX_STORED_NIGHTS = 30
+MAX_STORED_NIGHTS = 365
+HA_STORAGE_MIRROR_NIGHTS = 30
 NONCE_HISTORY_LIMIT = 128
+
+DEFAULT_UI_SETTINGS: dict[str, str] = {
+    "week_start": "monday",
+}
 
 WPP_CHAR_UUID = "00000004-0000-5749-5448-494e47530000"
 
