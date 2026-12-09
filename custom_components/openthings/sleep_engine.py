@@ -271,13 +271,111 @@ class NightSession:
         )
 
 
+PERSISTENT_SLEEP_MIN_EPOCHS = 15  # First sustained sleep block (>= 15 asleep min)
+PRE_SLEEP_LOUNGE_MIN_S = 35 * 60  # >35m awake in bed before onset = pre-sleep lounging
+
+
+def _find_persistent_sleep_onset(ordered: list[MinuteSample]) -> int | None:
+    """Return timestamp of first sustained sleep block (>= 15 asleep min in a contiguous span).
+
+    Prevents brief 2-8 minute false Light-sleep flickers while sitting still in bed
+    watching TV/projector or during pre-sleep activity from triggering premature sleep onset.
+    Falls back to the first asleep sample for short sessions (< 15 total asleep epochs).
+    """
+    asleep_all = [s for s in ordered if s.stage in (1, 2, 3)]
+    if not asleep_all:
+        return None
+    if len(asleep_all) < PERSISTENT_SLEEP_MIN_EPOCHS:
+        return asleep_all[0].t
+
+    n = len(ordered)
+    for idx, s in enumerate(ordered):
+        if s.stage not in (1, 2, 3):
+            continue
+        asleep_cnt = 0
+        awake_blips = 0
+        prev_t = s.t
+        for j in range(idx, n):
+            cur = ordered[j]
+            if j > idx and (cur.t - prev_t) > 180:
+                break
+            prev_t = cur.t
+            if cur.stage in (1, 2, 3):
+                asleep_cnt += 1
+                if asleep_cnt >= PERSISTENT_SLEEP_MIN_EPOCHS:
+                    return s.t
+            elif cur.stage == 0 and awake_blips == 0:
+                awake_blips += 1
+            else:
+                break
+    return asleep_all[0].t
+
+
 def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     """Combine firmware activity_summary and night_events with minute-level fallbacks."""
     summary = night.activity_summary
     events = night.night_events
     ordered = [night.samples[t] for t in sorted(night.samples)]
     in_bed_samples = [s for s in ordered if s.stage != 15]
-    asleep_samples = [s for s in ordered if s.stage in (1, 2, 3)]
+    sleep_start_ts = _find_persistent_sleep_onset(ordered)
+    asleep_samples = [
+        s
+        for s in ordered
+        if s.stage in (1, 2, 3) and (sleep_start_ts is None or s.t >= sleep_start_ts)
+    ]
+    sleep_end_ts = asleep_samples[-1].t if asleep_samples else None
+    presleep_flicker_count = (
+        sum(
+            1
+            for s in ordered
+            if sleep_start_ts is not None and s.t < sleep_start_ts and s.stage in (1, 2, 3)
+        )
+        if sleep_start_ts is not None
+        else 0
+    )
+    first_in_bed_ts = in_bed_samples[0].t if in_bed_samples else night.start_ts
+    pre_sleep_s = (
+        max(0, sleep_start_ts - first_in_bed_ts)
+        if (sleep_start_ts is not None and first_in_bed_ts > 0)
+        else 0
+    )
+    pre_sleep_samples = (
+        [s for s in in_bed_samples if sleep_start_ts is not None and s.t < sleep_start_ts]
+        if sleep_start_ts is not None
+        else []
+    )
+    pre_sleep_mvt_max = max(
+        (s.mvt_score for s in pre_sleep_samples if s.mvt_score is not None),
+        default=0,
+    )
+    is_presleep_lounging = pre_sleep_s > PRE_SLEEP_LOUNGE_MIN_S
+    pre_sleep_active = is_presleep_lounging and (
+        pre_sleep_mvt_max >= 20 or pre_sleep_s >= 60 * 60
+    )
+
+    waso_s = (
+        sum(
+            1
+            for s in ordered
+            if s.stage == 0
+            and sleep_start_ts is not None
+            and sleep_end_ts is not None
+            and sleep_start_ts <= s.t <= sleep_end_ts
+        )
+        * 60
+        if (sleep_start_ts is not None and sleep_end_ts is not None)
+        else 0
+    )
+    post_sleep_awake_s = (
+        sum(
+            1
+            for s in ordered
+            if s.stage == 0 and sleep_end_ts is not None and s.t > sleep_end_ts
+        )
+        * 60
+        if sleep_end_ts is not None
+        else 0
+    )
 
     def _pick_int(*keys: str, min_val: int | None = None) -> int | None:
         for src in (events, summary):
@@ -299,25 +397,30 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     if awake_s is None:
         awake_s = _opt_int(events.get("wakeupduration"))
     if awake_s is None:
-        awake_s = sum(1 for s in ordered if s.stage == 0) * 60
+        if is_presleep_lounging and sleep_start_ts is not None:
+            # Exclude extended pre-sleep lounging (e.g. watching projector/TV in bed)
+            # from the sleep-period Awake total; pre_sleep_s tracks it separately.
+            awake_s = waso_s + min(post_sleep_awake_s, 1800)
+        else:
+            awake_s = (sum(1 for s in ordered if s.stage == 0) + presleep_flicker_count) * 60
 
     light_s = _opt_int(summary.get("sleep_light"))
     if light_s is None:
         light_s = _opt_int(events.get("lightsleepduration"))
     if light_s is None:
-        light_s = sum(1 for s in ordered if s.stage == 1) * 60
+        light_s = sum(1 for s in asleep_samples if s.stage == 1) * 60
 
     deep_s = _opt_int(summary.get("sleep_deep"))
     if deep_s is None:
         deep_s = _opt_int(events.get("deepsleepduration"))
     if deep_s is None:
-        deep_s = sum(1 for s in ordered if s.stage == 2) * 60
+        deep_s = sum(1 for s in asleep_samples if s.stage == 2) * 60
 
     rem_s = _opt_int(summary.get("sleep_rem"))
     if rem_s is None:
         rem_s = _opt_int(events.get("remsleepduration"))
     if rem_s is None:
-        rem_s = sum(1 for s in ordered if s.stage == 3) * 60
+        rem_s = sum(1 for s in asleep_samples if s.stage == 3) * 60
 
     total_sleep_s = light_s + deep_s + rem_s
     span_s = max(0, night.end_ts - night.start_ts)
@@ -334,17 +437,29 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         span_s if use_span else derived_bed_s,
     )
 
-    efficiency = (
-        round(_clamp((total_sleep_s / time_in_bed_s) * 100.0), 1)
-        if time_in_bed_s > 0
-        else None
-    )
+    if is_presleep_lounging and sleep_start_ts is not None and sleep_end_ts is not None and sleep_end_ts > sleep_start_ts:
+        sleep_window_s = max(total_sleep_s + waso_s, sleep_end_ts - sleep_start_ts)
+        efficiency = (
+            round(_clamp((total_sleep_s / sleep_window_s) * 100.0), 1)
+            if sleep_window_s > 0
+            else None
+        )
+    else:
+        efficiency = (
+            round(_clamp((total_sleep_s / time_in_bed_s) * 100.0), 1)
+            if time_in_bed_s > 0
+            else None
+        )
 
     wakeup_count = _pick_int("wakeupcount", min_val=0)
     if wakeup_count is None and ordered:
         count = 0
         prev_asleep = False
         for s in ordered:
+            if sleep_start_ts is not None and s.t < sleep_start_ts:
+                continue
+            if sleep_end_ts is not None and s.t > sleep_end_ts:
+                break
             if s.stage in (1, 2, 3):
                 prev_asleep = True
             elif s.stage == 0 and prev_asleep:
@@ -353,12 +468,12 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         wakeup_count = count
 
     duration_to_sleep_s = _pick_int("durationtosleep", min_val=0)
-    if duration_to_sleep_s is None and in_bed_samples and asleep_samples:
-        duration_to_sleep_s = max(0, asleep_samples[0].t - in_bed_samples[0].t)
+    if (duration_to_sleep_s is None or presleep_flicker_count > 0) and in_bed_samples and sleep_start_ts is not None:
+        duration_to_sleep_s = max(0, sleep_start_ts - in_bed_samples[0].t)
 
     duration_to_wakeup_s = _pick_int("durationtowakeup", "durationtobedout", min_val=0)
-    if duration_to_wakeup_s is None and in_bed_samples and asleep_samples:
-        duration_to_wakeup_s = max(0, in_bed_samples[-1].t - asleep_samples[-1].t)
+    if duration_to_wakeup_s is None and in_bed_samples and sleep_end_ts is not None:
+        duration_to_wakeup_s = max(0, in_bed_samples[-1].t - sleep_end_ts)
 
     hr_vals = [
         s.hr_filtered if s.hr_filtered is not None else s.hr
@@ -467,6 +582,11 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     return {
         "total_sleep_s": total_sleep_s,
         "time_in_bed_s": time_in_bed_s,
+        "sleep_start_ts": sleep_start_ts,
+        "sleep_end_ts": sleep_end_ts,
+        "pre_sleep_s": pre_sleep_s,
+        "pre_sleep_active": pre_sleep_active,
+        "waso_s": waso_s,
         "awake_s": awake_s,
         "light_s": light_s,
         "deep_s": deep_s,
@@ -550,11 +670,22 @@ def compute_withings_score(
     regularity_p = _regularity_score(night, peer_nights or [])
 
     wake_count = m["wakeup_count"]
-    awake_min = m["awake_s"] / 60.0
-    inter_p = _clamp(100.0 - wake_count * 12.0 - max(0.0, awake_min - 15.0) * 1.1)
+    # Score interruptions using mid-sleep awake (WASO) when samples exist, so
+    # pre-sleep lounging (watching TV/projector) never crushes Interruptions to 0.
+    mid_awake_min = (
+        m["waso_s"] / 60.0
+        if (m.get("sleep_start_ts") is not None and m.get("sleep_end_ts") is not None)
+        else m["awake_s"] / 60.0
+    )
+    inter_p = _clamp(100.0 - wake_count * 12.0 - max(0.0, mid_awake_min - 15.0) * 1.1)
 
     tts_min = (m["duration_to_sleep_s"] or 0) / 60.0
-    tts_p = 100.0 if tts_min <= 20.0 else _clamp(100.0 - (tts_min - 20.0) * 2.0)
+    if m.get("pre_sleep_active"):
+        # Extended active in-bed lounging (watching TV/projector/intimacy) is not
+        # sleep-onset insomnia; keep Time To Sleep neutral-high rather than 0.
+        tts_p = 80.0
+    else:
+        tts_p = 100.0 if tts_min <= 20.0 else _clamp(100.0 - (tts_min - 20.0) * 2.0)
 
     ttw_min = (m["duration_to_wakeup_s"] or 0) / 60.0
     ttw_p = 100.0 if ttw_min <= 15.0 else _clamp(100.0 - (ttw_min - 15.0) * 2.0)
@@ -1491,6 +1622,11 @@ class SleepEngine:
                     "recovery_insights": rs.get("insights"),
                     "total_sleep_s": m["total_sleep_s"],
                     "time_in_bed_s": m["time_in_bed_s"],
+                    "sleep_start_ts": m.get("sleep_start_ts"),
+                    "sleep_end_ts": m.get("sleep_end_ts"),
+                    "pre_sleep_s": m.get("pre_sleep_s", 0),
+                    "pre_sleep_active": bool(m.get("pre_sleep_active", False)),
+                    "waso_s": m.get("waso_s", 0),
                     "efficiency": m["efficiency"],
                     "light_s": m["light_s"],
                     "deep_s": m["deep_s"],
@@ -1528,17 +1664,28 @@ class SleepEngine:
         ordered = [night.samples[t] for t in sorted(night.samples)]
         ws = night.withings_score or compute_withings_score(night)
         rs = night.recovery_score or compute_recovery_score(night)
+        m = ws.get("metrics") or _derive_night_metrics(night)
+        sleep_start_ts = m.get("sleep_start_ts")
         return {
             "night_id": night.night_id,
             "start_ts": night.start_ts,
             "end_ts": night.end_ts,
+            "sleep_start_ts": sleep_start_ts,
+            "sleep_end_ts": m.get("sleep_end_ts"),
+            "pre_sleep_s": m.get("pre_sleep_s", 0),
+            "pre_sleep_active": bool(m.get("pre_sleep_active", False)),
             "in_progress": night.in_progress,
             "completed": night.completed,
             "withings_score": ws,
             "recovery_score": rs,
             "series": {
                 "t": [s.t for s in ordered],
-                "stage": [s.stage for s in ordered],
+                "stage": [
+                    0
+                    if (sleep_start_ts is not None and s.t < sleep_start_ts and s.stage in (1, 2, 3))
+                    else s.stage
+                    for s in ordered
+                ],
                 "hr": [
                     s.hr_filtered
                     if s.hr_filtered is not None

@@ -555,4 +555,67 @@ def test_stale_activity_update_cannot_stretch_night_across_days_and_reconcile_he
     assert h2.completed is True
 
 
+def test_persistent_sleep_onset_ignores_presleep_projector_and_activity_flickers() -> None:
+    """Brief Light flickers during pre-sleep TV/activity must not trigger premature sleep onset."""
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession
+
+    eng = SleepEngine()
+    t0 = 1796791500  # 11:45 PM
+    samples: dict[int, MinuteSample] = {}
+
+    def add_run(start_min: int, length: int, stage: int, mvt: int = 2, hr: float = 68.0) -> None:
+        for i in range(length):
+            ts = t0 + (start_min + i) * 60
+            samples[ts] = MinuteSample(
+                t=ts, stage=stage, hr=hr, hr_filtered=hr, rr=16.0, rr_filtered=16.0,
+                hrrr_gain=120, press_mean=7500, mvt_score=mvt,
+            )
+
+    # 98 min pre-sleep: 43m awake (projector), 2m light flicker, 8m awake, 8m light flicker,
+    # 10m awake (high mvt), 3m light flicker, 24m awake (high mvt/HR)
+    add_run(0, 43, 0, mvt=3, hr=65.0)
+    add_run(43, 2, 1, mvt=1, hr=68.0)
+    add_run(45, 8, 0, mvt=25, hr=70.0)
+    add_run(53, 8, 1, mvt=2, hr=74.0)
+    add_run(61, 10, 0, mvt=55, hr=78.0)
+    add_run(71, 3, 1, mvt=2, hr=79.0)
+    add_run(74, 24, 0, mvt=60, hr=82.0)
+    # Actual sustained sleep starting at minute 98 (1:23 AM): 360 min asleep + 15 min mid-sleep awake
+    add_run(98, 180, 2, mvt=1, hr=68.0)
+    add_run(278, 15, 0, mvt=10, hr=66.0)
+    add_run(293, 180, 1, mvt=1, hr=64.0)
+
+    night = NightSession(
+        night_id="2026-12-08_2345",
+        start_ts=t0,
+        end_ts=t0 + 472 * 60,
+        in_progress=False,
+        completed=True,
+        samples=samples,
+    )
+    eng.nights[night.night_id] = night
+    eng._recompute_night(night)
+
+    m = night.withings_score["metrics"]
+    assert m["sleep_start_ts"] == t0 + 98 * 60
+    assert m["sleep_end_ts"] == t0 + 472 * 60
+    assert m["pre_sleep_s"] == 98 * 60
+    assert m["pre_sleep_active"] is True
+    # Pre-sleep flickers (2+8+3=13m) must NOT count as sleep or mid-sleep wakeups!
+    assert m["total_sleep_s"] == 360 * 60
+    assert m["wakeup_count"] == 1
+    assert m["waso_s"] == 15 * 60
+    # Active sleep-window efficiency = 360 / 375 = 96% (not dragged down by 98m movie time)
+    assert m["efficiency"] >= 95.0
+    # Interruptions pillar is realistic (not crushed to 0 by pre-sleep awake time)
+    assert night.withings_score["pillars"]["interruptions"] >= 80.0
+    # Hypnogram detail reclassifies pre-sleep flickers as Awake (0)
+    det = eng.get_night_detail(night.night_id)
+    assert det is not None
+    assert det["sleep_start_ts"] == t0 + 98 * 60
+    for idx in range(98):
+        assert det["series"]["stage"][idx] == 0
+
+
+
 

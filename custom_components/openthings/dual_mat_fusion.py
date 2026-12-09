@@ -857,10 +857,16 @@ def build_fused_night_detail(
     view = fuse_night_session(night, partner_engine, partner_mac, peer_nights=peers)
     fn = view.night
     ordered = [fn.samples[t] for t in sorted(fn.samples)]
+    m = view.withings_score.get("metrics") or _derive_night_metrics(fn)
+    sleep_start_ts = m.get("sleep_start_ts")
     return {
         "night_id": fn.night_id,
         "start_ts": fn.start_ts,
         "end_ts": fn.end_ts,
+        "sleep_start_ts": sleep_start_ts,
+        "sleep_end_ts": m.get("sleep_end_ts"),
+        "pre_sleep_s": m.get("pre_sleep_s", 0),
+        "pre_sleep_active": bool(m.get("pre_sleep_active", False)),
         "in_progress": fn.in_progress,
         "completed": fn.completed,
         "withings_score": view.withings_score,
@@ -868,7 +874,12 @@ def build_fused_night_detail(
         "crosstalk": view.crosstalk,
         "series": {
             "t": [s.t for s in ordered],
-            "stage": [s.stage for s in ordered],
+            "stage": [
+                0
+                if (sleep_start_ts is not None and s.t < sleep_start_ts and s.stage in (1, 2, 3))
+                else s.stage
+                for s in ordered
+            ],
             "hr": [
                 s.hr_filtered
                 if s.hr_filtered is not None
@@ -931,6 +942,11 @@ def build_fused_overview(
                 "recovery_insights": rs.get("insights"),
                 "total_sleep_s": m["total_sleep_s"],
                 "time_in_bed_s": m["time_in_bed_s"],
+                "sleep_start_ts": m.get("sleep_start_ts"),
+                "sleep_end_ts": m.get("sleep_end_ts"),
+                "pre_sleep_s": m.get("pre_sleep_s", 0),
+                "pre_sleep_active": bool(m.get("pre_sleep_active", False)),
+                "waso_s": m.get("waso_s", 0),
                 "efficiency": m["efficiency"],
                 "light_s": m["light_s"],
                 "deep_s": m["deep_s"],
