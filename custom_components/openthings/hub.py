@@ -71,8 +71,8 @@ from .dual_mat_fusion import (
     build_fused_overview,
     build_fused_snapshot,
 )
-from .sleep_engine import SleepEngine
-from .storage import RedundantSleepStore, build_sleep_export, _opt_float, _opt_int
+from .sleep_engine import SleepEngine, _opt_float, _opt_int
+from .storage import RedundantSleepStore, build_sleep_export
 
 try:
     from homeassistant.core import HomeAssistant
