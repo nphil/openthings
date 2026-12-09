@@ -592,6 +592,13 @@ def test_persistent_sleep_onset_ignores_presleep_projector_and_activity_flickers
         in_progress=False,
         completed=True,
         samples=samples,
+        activity_summary={
+            "awake": 100 * 60,
+            "sleep_light": 193 * 60,
+            "sleep_deep": 180 * 60,
+            "wakeupcount": 6,
+            "durationtosleep": 43 * 60,
+        },
     )
     eng.nights[night.night_id] = night
     eng._recompute_night(night)
