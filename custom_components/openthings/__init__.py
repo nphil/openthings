@@ -44,6 +44,7 @@ from .const import (
 )
 from .hub import OpenThingsHub
 from .importers import (
+    OpenThingsExportDownloadView,
     OpenThingsImportUploadView,
     async_import_from_export_bytes,
     async_import_from_ha_withings,
@@ -118,6 +119,7 @@ async def _async_register_frontend_assets(hass: HomeAssistant) -> None:
     hass.data[_HTTP_ASSETS_REGISTERED_KEY] = True
 
     hass.http.register_view(OpenThingsImportUploadView())
+    hass.http.register_view(OpenThingsExportDownloadView())
     hass.http.register_view(OpenThingsFirmwareUploadView())
 
     www_dir = Path(__file__).resolve().parent / "www"

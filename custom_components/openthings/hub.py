@@ -45,10 +45,13 @@ from .const import (
     DEFAULT_HTTP_PORT,
     DEFAULT_TLS_PORT,
     DEFAULT_UDP_PORT,
+    DEFAULT_UI_SETTINGS,
     DOMAIN,
     EVENT_IN_BED,
     EVENT_OUT_OF_BED,
+    HA_STORAGE_MIRROR_NIGHTS,
     LEGACY_STORAGE_KEYS,
+    MAX_STORED_NIGHTS,
     MODEL_SCT01,
     MODEL_WBS05,
     MODEL_WSM02,
@@ -68,7 +71,8 @@ from .dual_mat_fusion import (
     build_fused_overview,
     build_fused_snapshot,
 )
-from .sleep_engine import SleepEngine, _opt_float, _opt_int
+from .sleep_engine import SleepEngine
+from .storage import RedundantSleepStore, build_sleep_export, _opt_float, _opt_int
 
 try:
     from homeassistant.core import HomeAssistant
@@ -129,7 +133,7 @@ class OpenThingsDevice:
 
     calibration_profile: dict[str, Any] = field(default_factory=dict)
 
-    def to_storage_dict(self) -> dict[str, Any]:
+    def to_storage_dict(self, max_nights: int | None = None) -> dict[str, Any]:
         return {
             "mac": self.mac,
             "name": self.name,
@@ -143,7 +147,7 @@ class OpenThingsDevice:
             "bed_side": self.bed_side,
             "hardware_settings": dict(self.hardware_settings),
             "calibration_profile": dict(self.calibration_profile),
-            "engine": self.engine.to_storage_dict(),
+            "engine": self.engine.to_storage_dict(max_nights=max_nights),
             "scale_state": dict(self.scale_state),
             "thermo_state": dict(self.thermo_state),
             "last_seen": self.last_seen,
@@ -263,7 +267,15 @@ class OpenThingsHub:
         self._calib_ack_waiters: dict[tuple[str, int], Any] = {}
         self._calib_next_sub_id: int = 1
         self._fusion_snap_cache: dict[str, tuple[tuple[int, str, int], dict[str, Any]]] = {}
+        self.ui_settings: dict[str, Any] = dict(DEFAULT_UI_SETTINGS)
         self._storage_loaded: bool = False
+        self._archive_save_handle: Any = None
+        self._archive_status: dict[str, Any] = {}
+        self._archive_store: RedundantSleepStore | None = (
+            RedundantSleepStore(Path(hass.config.path("openthings_data")))
+            if hass is not None
+            else None
+        )
         self._store: Any = (
             Store(hass, STORAGE_VERSION, STORAGE_KEY)
             if (hass is not None and Store is not None)
@@ -1086,21 +1098,116 @@ class OpenThingsHub:
 
     def _schedule_save(self) -> None:
         if self._store is not None:
-            self._store.async_delay_save(self._build_storage_payload, 30.0)
+            self._store.async_delay_save(
+                lambda: self._build_storage_payload(max_nights=HA_STORAGE_MIRROR_NIGHTS),
+                30.0,
+            )
+        if self._archive_store is not None and self.hass is not None:
+            if self._archive_save_handle is None:
+                loop = getattr(self.hass, "loop", None)
+                if loop is not None:
+                    self._archive_save_handle = loop.call_later(
+                        30.0, self._trigger_archive_save_task
+                    )
 
-    def _build_storage_payload(self) -> dict[str, Any]:
+    def _trigger_archive_save_task(self) -> None:
+        self._archive_save_handle = None
+        if self.hass is not None and self._archive_store is not None:
+            self.hass.async_create_task(self._async_save_archive_only())
+
+    async def _async_save_archive_only(self) -> None:
+        if self._archive_store is None or self.hass is None:
+            return
+        payload = self._build_storage_payload()
+        try:
+            self._archive_status = await self.hass.async_add_executor_job(
+                self._archive_store.save_sync, payload
+            )
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Failed saving compressed OpenThings sleep archive")
+
+    async def async_save_storage(self) -> None:
+        """Persist both the compressed redundant archive and the lean HA .storage mirror now."""
+        if self._archive_save_handle is not None:
+            try:
+                self._archive_save_handle.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+            self._archive_save_handle = None
+        if self._archive_store is not None and self.hass is not None:
+            await self._async_save_archive_only()
+        if self._store is not None:
+            try:
+                await self._store.async_save(
+                    self._build_storage_payload(max_nights=HA_STORAGE_MIRROR_NIGHTS)
+                )
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Failed saving OpenThings HA storage mirror")
+
+    def _build_storage_payload(self, max_nights: int | None = None) -> dict[str, Any]:
         return {
+            "ui_settings": dict(self.ui_settings),
             "devices": {
-                mac: dev.to_storage_dict() for mac, dev in self.devices.items()
+                mac: dev.to_storage_dict(max_nights=max_nights)
+                for mac, dev in self.devices.items()
             },
             "sessions": dict(list(self._sessions.items())[-32:]),
         }
 
+    def set_ui_setting(self, key: str, value: Any) -> dict[str, Any]:
+        if key == "week_start":
+            norm = str(value or "").strip().lower()
+            if norm not in ("monday", "sunday"):
+                raise ValueError("week_start must be 'monday' or 'sunday'")
+            self.ui_settings["week_start"] = norm
+        else:
+            raise ValueError(f"Unsupported UI setting: {key}")
+        self._schedule_save()
+        return dict(self.ui_settings)
+
+    def get_storage_status(self) -> dict[str, Any]:
+        total_nights = sum(len(d.engine.nights) for d in self.devices.values())
+        return {
+            **self._archive_status,
+            "nights_total": total_nights,
+            "max_nights_per_mat": MAX_STORED_NIGHTS,
+            "format": "columnar_gzip_sha256",
+        }
+
+    def export_sleep_data(self, mac: str, fmt: str = "zip") -> tuple[bytes, str, str]:
+        norm_mac = normalize_mac(mac)
+        dev = self.devices.get(norm_mac)
+        if dev is None or dev.model != MODEL_WSM02:
+            raise ValueError(f"Unknown sleep mat: {norm_mac}")
+        overview = self.get_sleep_overview(norm_mac, nights=MAX_STORED_NIGHTS)
+        nights_overview = list(overview.get("nights") or [])
+        ordered_ids = list(reversed(dev.engine._ordered_night_ids()))
+        nights_raw = [dev.engine.nights[nid].to_dict() for nid in ordered_ids]
+        return build_sleep_export(
+            device_meta={"mac": dev.mac, "name": dev.name, "model": dev.model},
+            nights_overview=nights_overview,
+            nights_raw=nights_raw,
+            fmt=fmt,
+        )
+
     async def async_load_storage(self) -> None:
-        if self._store is None or self._storage_loaded:
+        if self._storage_loaded:
+            return
+        if self._store is None and self._archive_store is None:
             return
         self._storage_loaded = True
-        data = await self._store.async_load()
+        archive_data: dict[str, Any] | None = None
+        archive_source = ""
+        if self._archive_store is not None and self.hass is not None:
+            archive_data, archive_source = await self.hass.async_add_executor_job(
+                self._archive_store.load_sync
+            )
+            self._archive_status = await self.hass.async_add_executor_job(
+                self._archive_store.status_sync
+            )
+
+        ha_data = await self._store.async_load() if self._store is not None else None
+        data: dict[str, Any] | None = archive_data if isinstance(archive_data, dict) else ha_data
         migrated_from = ""
         has_saved_devices = isinstance(data, dict) and bool(data.get("devices"))
         if not has_saved_devices and self.devices and self.hass is not None and Store is not None:
@@ -1113,6 +1220,12 @@ class OpenThingsHub:
                     break
         if not isinstance(data, dict):
             return
+
+        saved_ui = data.get("ui_settings")
+        if isinstance(saved_ui, dict):
+            ws_pref = str(saved_ui.get("week_start") or "").strip().lower()
+            if ws_pref in ("monday", "sunday"):
+                self.ui_settings["week_start"] = ws_pref
 
         saved_sessions = data.get("sessions")
         if isinstance(saved_sessions, dict):
@@ -1164,6 +1277,31 @@ class OpenThingsHub:
             dev.active_activity_id = _opt_int(state.get("active_activity_id"))
             if isinstance(state.get("calibration_profile"), dict):
                 dev.calibration_profile = dict(state["calibration_profile"])
+
+        # If archive was loaded alongside an HA .storage mirror, merge any missing
+        # nights from .storage (e.g. if a crash happened between mirror and archive).
+        if isinstance(archive_data, dict) and isinstance(ha_data, dict):
+            ha_devs = ha_data.get("devices")
+            if isinstance(ha_devs, dict):
+                for raw_mac, state in ha_devs.items():
+                    mac = normalize_mac(raw_mac)
+                    dev = self.devices.get(mac)
+                    if dev is None or not isinstance(state, dict) or not isinstance(state.get("engine"), dict):
+                        continue
+                    mirror_eng = SleepEngine.from_storage_dict(state["engine"])
+                    added = False
+                    for nid, mnight in mirror_eng.nights.items():
+                        cur_n = dev.engine.nights.get(nid)
+                        if cur_n is None or len(mnight.samples) > len(cur_n.samples):
+                            dev.engine.nights[nid] = mnight
+                            added = True
+                    if added:
+                        dev.engine._prune_nights()
+                        dev.engine._bump_rev()
+
+        # Bootstrap compressed redundant archive on first upgrade or migration
+        if self._archive_store is not None and (archive_data is None or archive_source != "primary" or migrated_from):
+            await self.async_save_storage()
 
         if migrated_from:
             _LOGGER.info("Migrated device history from %s into %s", migrated_from, STORAGE_KEY)
@@ -1311,11 +1449,7 @@ class OpenThingsHub:
                 pass
             self._udp_transport = None
             self._udp_protocol = None
-        if self._store is not None:
-            try:
-                await self._store.async_save(self._build_storage_payload())
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception("Failed saving OpenThings storage on stop")
+        await self.async_save_storage()
         if self._runner is not None:
             await self._runner.cleanup()
         self._runner = None

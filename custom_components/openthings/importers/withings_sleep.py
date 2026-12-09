@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import gzip
 import io
 import json
 import logging
@@ -25,7 +26,8 @@ from ..const import (
     SIGNAL_DEVICE_UPDATE,
     normalize_mac,
 )
-from ..sleep_engine import MinuteSample, NightSession
+from ..sleep_engine import MinuteSample, NightSession, _derive_night_metrics
+from ..storage import EXPORT_FORMAT_ID
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -406,14 +408,41 @@ def _parse_sleep_csv_text(text: str) -> list[ImportedSleepNight]:
 
         metrics: dict[str, float] = {}
         light_s = _safe_float(get_col(row, "light (s)", "light_sleep_duration", "lightsleepduration"))
+        if light_s is None:
+            _v = _safe_float(get_col(row, "light_min"))
+            light_s = _v * 60.0 if _v is not None else None
         deep_s = _safe_float(get_col(row, "deep (s)", "deep_sleep_duration", "deepsleepduration"))
+        if deep_s is None:
+            _v = _safe_float(get_col(row, "deep_min"))
+            deep_s = _v * 60.0 if _v is not None else None
         rem_s = _safe_float(get_col(row, "rem (s)", "rem_sleep_duration", "remsleepduration"))
+        if rem_s is None:
+            _v = _safe_float(get_col(row, "rem_min"))
+            rem_s = _v * 60.0 if _v is not None else None
         awake_s = _safe_float(get_col(row, "awake (s)", "wakeupduration", "total_time_awake"))
+        if awake_s is None:
+            _v = _safe_float(get_col(row, "awake_min"))
+            awake_s = _v * 60.0 if _v is not None else None
         to_sleep_s = _safe_float(get_col(row, "duration to sleep (s)", "durationtosleep", "sleep_latency"))
+        if to_sleep_s is None:
+            _v = _safe_float(get_col(row, "time_to_sleep_min"))
+            to_sleep_s = _v * 60.0 if _v is not None else None
         to_wake_s = _safe_float(get_col(row, "duration to wake up (s)", "durationtowakeup", "wake_up_latency"))
+        if to_wake_s is None:
+            _v = _safe_float(get_col(row, "time_to_wakeup_min"))
+            to_wake_s = _v * 60.0 if _v is not None else None
         snoring_s = _safe_float(get_col(row, "snoring (s)", "snoring"))
+        if snoring_s is None:
+            _v = _safe_float(get_col(row, "snoring_min"))
+            snoring_s = _v * 60.0 if _v is not None else None
         total_sleep_s = _safe_float(get_col(row, "total_sleep_time (s)", "total_sleep_time"))
+        if total_sleep_s is None:
+            _v = _safe_float(get_col(row, "total_sleep_min"))
+            total_sleep_s = _v * 60.0 if _v is not None else None
         in_bed_s = _safe_float(get_col(row, "total_time_in_bed (s)", "total_timeinbed", "time in bed (s)"))
+        if in_bed_s is None:
+            _v = _safe_float(get_col(row, "time_in_bed_min"))
+            in_bed_s = _v * 60.0 if _v is not None else None
 
         if light_s is not None:
             metrics["light_sleep"] = round(light_s / 60.0, 2)
@@ -439,7 +468,7 @@ def _parse_sleep_csv_text(text: str) -> list[ImportedSleepNight]:
             in_bed_s = float(end_ts - start_ts)
         metrics["time_in_bed"] = round(in_bed_s / 60.0, 2)
 
-        eff = _safe_float(get_col(row, "sleep efficiency", "sleep_efficiency"))
+        eff = _safe_float(get_col(row, "sleep efficiency", "sleep_efficiency", "efficiency_pct"))
         if eff is not None:
             metrics["sleep_efficiency"] = round(eff * 100.0 if 0.0 <= eff <= 1.0 else eff, 1)
         elif total_sleep_s is not None and in_bed_s > 0:
@@ -449,27 +478,31 @@ def _parse_sleep_csv_text(text: str) -> list[ImportedSleepNight]:
         if score is not None:
             metrics["sleep_score"] = round(score, 1)
 
-        wake_cnt = _safe_float(get_col(row, "wake up", "wakeups", "wakeupcount", "wake_up_count"))
+        wake_cnt = _safe_float(get_col(row, "wake up", "wakeups", "wakeupcount", "wake_up_count", "wakeup_count"))
         if wake_cnt is not None:
             metrics["wakeup_count"] = round(wake_cnt)
 
-        snore_cnt = _safe_float(get_col(row, "snoring episodes", "snoringepisodecount", "snoring_count"))
+        snore_cnt = _safe_float(get_col(row, "snoring episodes", "snoringepisodecount", "snoring_count", "snoring_episodes"))
         if snore_cnt is not None:
             metrics["snoring_episodes"] = round(snore_cnt)
 
-        hr_avg = _safe_float(get_col(row, "average heart rate", "hr_average", "average_heart_rate"))
+        hr_avg = _safe_float(get_col(row, "average heart rate", "hr_average", "average_heart_rate", "hr_avg_bpm"))
         if hr_avg is not None:
             metrics["average_heart_rate"] = round(hr_avg, 1)
-        hr_min = _safe_float(get_col(row, "heart rate (min)", "hr_min", "min_heart_rate"))
+        hr_min = _safe_float(get_col(row, "heart rate (min)", "hr_min", "min_heart_rate", "hr_min_bpm"))
         if hr_min is not None:
             metrics["minimum_heart_rate"] = round(hr_min, 1)
-        hr_max = _safe_float(get_col(row, "heart rate (max)", "hr_max", "max_heart_rate"))
+        hr_max = _safe_float(get_col(row, "heart rate (max)", "hr_max", "max_heart_rate", "hr_max_bpm"))
         if hr_max is not None:
             metrics["maximum_heart_rate"] = round(hr_max, 1)
 
-        rr_avg = _safe_float(get_col(row, "respiratory rate (avg)", "rr_average", "average_respiration_rate"))
+        rr_avg = _safe_float(get_col(row, "respiratory rate (avg)", "rr_average", "average_respiration_rate", "rr_avg_bpm"))
         if rr_avg is not None:
             metrics["average_respiratory_rate"] = round(rr_avg, 1)
+
+        hrv_rmssd = _safe_float(get_col(row, "hrv_rmssd_ms", "hrv_rmssd"))
+        if hrv_rmssd is not None and hrv_rmssd > 0:
+            metrics["hrv_rmssd"] = round(hrv_rmssd, 1)
 
         ahi = _safe_float(get_col(row, "apnea hypopnea index", "apnea_hypopnea_index", "ahi"))
         if ahi is not None and ahi >= 0:
@@ -591,8 +624,73 @@ def _attach_raw_series_to_nights(
                     sample.hrv_sdnn = int(round(val))
 
 
+def _parse_openthings_backup_json(raw_obj: dict[str, Any]) -> list[ImportedSleepNight]:
+    """Losslessly parse an OpenThings native sleep export JSON (`openthings_sleep_export_v1`)."""
+    raw_nights = raw_obj.get("nights")
+    if not isinstance(raw_nights, list):
+        return []
+    out: list[ImportedSleepNight] = []
+    for item in raw_nights:
+        if not isinstance(item, dict) or not item.get("start_ts"):
+            continue
+        ns = NightSession.from_dict(item)
+        if ns.end_ts <= ns.start_ts:
+            continue
+        m = _derive_night_metrics(ns)
+        metrics: dict[str, float] = {
+            "total_sleep_time": round(m["total_sleep_s"] / 60.0, 2),
+            "time_in_bed": round(m["time_in_bed_s"] / 60.0, 2),
+            "light_sleep": round(m["light_s"] / 60.0, 2),
+            "deep_sleep": round(m["deep_s"] / 60.0, 2),
+            "rem_sleep": round(m["rem_s"] / 60.0, 2),
+            "awake_duration": round(m["awake_s"] / 60.0, 2),
+            "wakeup_count": float(m["wakeup_count"]),
+            "snoring_duration": round(m["snoring_s"] / 60.0, 2),
+            "snoring_episodes": float(m["snoring_episodes"]),
+        }
+        if m["efficiency"] is not None:
+            metrics["sleep_efficiency"] = float(m["efficiency"])
+        if m["duration_to_sleep_s"] is not None:
+            metrics["time_to_sleep"] = round(m["duration_to_sleep_s"] / 60.0, 2)
+        if m["duration_to_wakeup_s"] is not None:
+            metrics["time_to_wakeup"] = round(m["duration_to_wakeup_s"] / 60.0, 2)
+        if m["hr_avg"] is not None:
+            metrics["average_heart_rate"] = float(m["hr_avg"])
+        if m["hr_min"] is not None:
+            metrics["minimum_heart_rate"] = float(m["hr_min"])
+        if m["hr_max"] is not None:
+            metrics["maximum_heart_rate"] = float(m["hr_max"])
+        if m["rr_avg"] is not None:
+            metrics["average_respiratory_rate"] = float(m["rr_avg"])
+        if m["hrv_rmssd"] is not None:
+            metrics["hrv_rmssd"] = float(m["hrv_rmssd"])
+        if m["hrv_sdnn"] is not None:
+            metrics["hrv_sdnn"] = float(m["hrv_sdnn"])
+        if m["hrv_recovery_delta"] is not None:
+            metrics["hrv_recovery_delta"] = float(m["hrv_recovery_delta"])
+        if m["ahi"] is not None:
+            metrics["apnea_hypopnea_index"] = float(m["ahi"])
+        if m["breathing_prob"] is not None:
+            metrics["breathing_disturbances"] = float(m["breathing_prob"])
+        ws_score = _safe_float((ns.withings_score or {}).get("score"))
+        if ws_score is not None:
+            metrics["sleep_score"] = ws_score
+        out.append(
+            ImportedSleepNight(
+                start_ts=ns.start_ts,
+                end_ts=ns.end_ts,
+                metrics=metrics,
+                samples=ns.samples,
+                source="openthings_json",
+            )
+        )
+    return out
+
+
 def _parse_json_export(raw_obj: Any) -> list[ImportedSleepNight]:
-    """Parse Withings API/JSON sleep summary dump (`body.series` or list of dicts)."""
+    """Parse OpenThings native backup JSON or Withings API/JSON sleep summary dump."""
+    if isinstance(raw_obj, dict) and raw_obj.get("format") == EXPORT_FORMAT_ID:
+        return _parse_openthings_backup_json(raw_obj)
     if isinstance(raw_obj, dict):
         body = raw_obj.get("body")
         if isinstance(body, dict) and isinstance(body.get("series"), list):
@@ -677,36 +775,57 @@ def _parse_export_bytes_sync(
     raw_series: dict[str, list[tuple[int, int, float]]] = {}
     low_name = (filename or "").strip().lower()
 
+    if low_name.endswith(".gz") or data[:2] == b"\x1f\x8b":
+        raw_decomp = gzip.decompress(data)
+        if len(raw_decomp) > MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise ValueError("Gzipped export uncompressed size exceeds safety limit (256 MB)")
+        data = raw_decomp
+        if low_name.endswith(".gz"):
+            low_name = low_name[:-3]
+
     if low_name.endswith(".zip") or data[:2] == b"PK":
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             total_uncompressed = sum(info.file_size for info in zf.infolist())
             if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
                 raise ValueError("ZIP archive uncompressed size exceeds safety limit (256 MB)")
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                base = info.filename.rsplit("/", 1)[-1].lower()
-                if base == "sleep.csv" or base.endswith("_sleep.csv"):
-                    txt = zf.read(info).decode("utf-8", errors="replace")
-                    nights.extend(_parse_sleep_csv_text(txt))
-                elif base.startswith("raw_bed_sleep-state") and base.endswith(".csv"):
-                    txt = zf.read(info).decode("utf-8", errors="replace")
-                    raw_series.setdefault("sleep_state", []).extend(_parse_raw_bed_series(txt))
-                elif base.startswith("raw_bed_hr") and "hrv" not in base and base.endswith(".csv"):
-                    txt = zf.read(info).decode("utf-8", errors="replace")
-                    raw_series.setdefault("hr", []).extend(_parse_raw_bed_series(txt))
-                elif base.startswith("raw_bed_respiratory") and base.endswith(".csv"):
-                    txt = zf.read(info).decode("utf-8", errors="replace")
-                    raw_series.setdefault("rr", []).extend(_parse_raw_bed_series(txt))
-                elif base.startswith("raw_bed_snoring") and base.endswith(".csv"):
-                    txt = zf.read(info).decode("utf-8", errors="replace")
-                    raw_series.setdefault("snoring", []).extend(_parse_raw_bed_series(txt))
-                elif base.startswith("raw_bed_sdnn") and base.endswith(".csv"):
-                    txt = zf.read(info).decode("utf-8", errors="replace")
-                    raw_series.setdefault("sdnn", []).extend(_parse_raw_bed_series(txt))
-                elif base == "sleep.json":
-                    obj = json.loads(zf.read(info).decode("utf-8", errors="replace"))
-                    nights.extend(_parse_json_export(obj))
+            ot_backup_info = next(
+                (
+                    info
+                    for info in zf.infolist()
+                    if not info.is_dir()
+                    and info.filename.rsplit("/", 1)[-1].lower() == "openthings_backup.json"
+                ),
+                None,
+            )
+            if ot_backup_info is not None:
+                obj = json.loads(zf.read(ot_backup_info).decode("utf-8", errors="replace"))
+                nights.extend(_parse_json_export(obj))
+            else:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    base = info.filename.rsplit("/", 1)[-1].lower()
+                    if base == "sleep.csv" or base.endswith("_sleep.csv"):
+                        txt = zf.read(info).decode("utf-8", errors="replace")
+                        nights.extend(_parse_sleep_csv_text(txt))
+                    elif base.startswith("raw_bed_sleep-state") and base.endswith(".csv"):
+                        txt = zf.read(info).decode("utf-8", errors="replace")
+                        raw_series.setdefault("sleep_state", []).extend(_parse_raw_bed_series(txt))
+                    elif base.startswith("raw_bed_hr") and "hrv" not in base and base.endswith(".csv"):
+                        txt = zf.read(info).decode("utf-8", errors="replace")
+                        raw_series.setdefault("hr", []).extend(_parse_raw_bed_series(txt))
+                    elif base.startswith("raw_bed_respiratory") and base.endswith(".csv"):
+                        txt = zf.read(info).decode("utf-8", errors="replace")
+                        raw_series.setdefault("rr", []).extend(_parse_raw_bed_series(txt))
+                    elif base.startswith("raw_bed_snoring") and base.endswith(".csv"):
+                        txt = zf.read(info).decode("utf-8", errors="replace")
+                        raw_series.setdefault("snoring", []).extend(_parse_raw_bed_series(txt))
+                    elif base.startswith("raw_bed_sdnn") and base.endswith(".csv"):
+                        txt = zf.read(info).decode("utf-8", errors="replace")
+                        raw_series.setdefault("sdnn", []).extend(_parse_raw_bed_series(txt))
+                    elif base == "sleep.json":
+                        obj = json.loads(zf.read(info).decode("utf-8", errors="replace"))
+                        nights.extend(_parse_json_export(obj))
     elif low_name.endswith(".json") or data.lstrip()[:1] in (b"{", b"["):
         obj = json.loads(data.decode("utf-8", errors="replace"))
         nights.extend(_parse_json_export(obj))
@@ -1462,3 +1581,49 @@ class OpenThingsImportUploadView(HomeAssistantView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("Withings export import failed")
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+
+class OpenThingsExportDownloadView(HomeAssistantView):
+    """Authenticated HTTP download endpoint for portable ZIP/CSV/JSON sleep exports."""
+
+    url = f"/api/{DOMAIN}/export"
+    name = f"api:{DOMAIN}:export"
+    requires_auth = True
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        hub = None
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            h = getattr(entry, "runtime_data", None)
+            if h is not None:
+                hub = h
+                break
+        if hub is None:
+            return web.json_response({"ok": False, "error": "OpenThings hub is not running"}, status=503)
+
+        req_mac = normalize_mac(request.query.get("mac") or "")
+        if not req_mac:
+            wsm = next((d for d in hub.devices.values() if d.model == MODEL_WSM02), None)
+            req_mac = wsm.mac if wsm is not None else ""
+        if not req_mac:
+            return web.json_response({"ok": False, "error": "No sleep mat configured"}, status=404)
+
+        fmt = str(request.query.get("format") or "zip").strip().lower()
+        try:
+            content, content_type, filename = await hass.async_add_executor_job(
+                lambda: hub.export_sleep_data(req_mac, fmt=fmt)
+            )
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.exception("Sleep data export failed")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+        return web.Response(
+            body=content,
+            headers={
+                "Content-Type": content_type,
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
