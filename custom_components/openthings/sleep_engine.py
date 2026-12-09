@@ -393,8 +393,13 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
                     return val
         return None
 
-    awake_s = _opt_int(summary.get("awake"))
-    if awake_s is None:
+    # When minute samples show pre-sleep lounging or false pre-sleep Light flickers,
+    # the firmware's raw activity_summary/night_events totals include that pre-sleep
+    # time as Awake, fake Light sleep, and extra wakeups — derive from samples instead.
+    prefer_samples_for_stages = bool(ordered and (presleep_flicker_count > 0 or is_presleep_lounging))
+
+    awake_s = None if prefer_samples_for_stages else _opt_int(summary.get("awake"))
+    if awake_s is None and not prefer_samples_for_stages:
         awake_s = _opt_int(events.get("wakeupduration"))
     if awake_s is None:
         if is_presleep_lounging and sleep_start_ts is not None:
@@ -404,20 +409,20 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         else:
             awake_s = (sum(1 for s in ordered if s.stage == 0) + presleep_flicker_count) * 60
 
-    light_s = _opt_int(summary.get("sleep_light"))
-    if light_s is None:
+    light_s = None if prefer_samples_for_stages else _opt_int(summary.get("sleep_light"))
+    if light_s is None and not prefer_samples_for_stages:
         light_s = _opt_int(events.get("lightsleepduration"))
     if light_s is None:
         light_s = sum(1 for s in asleep_samples if s.stage == 1) * 60
 
-    deep_s = _opt_int(summary.get("sleep_deep"))
-    if deep_s is None:
+    deep_s = None if prefer_samples_for_stages else _opt_int(summary.get("sleep_deep"))
+    if deep_s is None and not prefer_samples_for_stages:
         deep_s = _opt_int(events.get("deepsleepduration"))
     if deep_s is None:
         deep_s = sum(1 for s in asleep_samples if s.stage == 2) * 60
 
-    rem_s = _opt_int(summary.get("sleep_rem"))
-    if rem_s is None:
+    rem_s = None if prefer_samples_for_stages else _opt_int(summary.get("sleep_rem"))
+    if rem_s is None and not prefer_samples_for_stages:
         rem_s = _opt_int(events.get("remsleepduration"))
     if rem_s is None:
         rem_s = sum(1 for s in asleep_samples if s.stage == 3) * 60
@@ -451,7 +456,7 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
             else None
         )
 
-    wakeup_count = _pick_int("wakeupcount", min_val=0)
+    wakeup_count = None if prefer_samples_for_stages else _pick_int("wakeupcount", min_val=0)
     if wakeup_count is None and ordered:
         count = 0
         prev_asleep = False
