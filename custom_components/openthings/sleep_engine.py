@@ -273,23 +273,14 @@ class NightSession:
 
 PERSISTENT_SLEEP_MIN_EPOCHS = 15  # First sustained sleep block (>= 15 asleep min)
 PRE_SLEEP_LOUNGE_MIN_S = 35 * 60  # >35m awake in bed before onset = pre-sleep lounging
+PRE_EXIT_OUT_OF_BED_MIN_S = 20 * 60  # >=20m out-of-bed gap invalidates a short Light-only try
 
 
-def _find_persistent_sleep_onset(ordered: list[MinuteSample]) -> int | None:
-    """Return timestamp of first sustained sleep block (>= 15 asleep min in a contiguous span).
-
-    Prevents brief 2-8 minute false Light-sleep flickers while sitting still in bed
-    watching TV/projector or during pre-sleep activity from triggering premature sleep onset.
-    Falls back to the first asleep sample for short sessions (< 15 total asleep epochs).
-    """
-    asleep_all = [s for s in ordered if s.stage in (1, 2, 3)]
-    if not asleep_all:
-        return None
-    if len(asleep_all) < PERSISTENT_SLEEP_MIN_EPOCHS:
-        return asleep_all[0].t
-
+def _find_sustained_block_from(ordered: list[MinuteSample], start_idx: int) -> tuple[int, int] | None:
+    """Return (idx, ts) of the first sustained >=15-min asleep block at or after start_idx."""
     n = len(ordered)
-    for idx, s in enumerate(ordered):
+    for idx in range(start_idx, n):
+        s = ordered[idx]
         if s.stage not in (1, 2, 3):
             continue
         asleep_cnt = 0
@@ -303,12 +294,87 @@ def _find_persistent_sleep_onset(ordered: list[MinuteSample]) -> int | None:
             if cur.stage in (1, 2, 3):
                 asleep_cnt += 1
                 if asleep_cnt >= PERSISTENT_SLEEP_MIN_EPOCHS:
-                    return s.t
+                    return idx, s.t
             elif cur.stage == 0 and awake_blips == 0:
                 awake_blips += 1
             else:
                 break
-    return asleep_all[0].t
+    return None
+
+
+def _find_persistent_sleep_onset(ordered: list[MinuteSample]) -> int | None:
+    """Return timestamp of first sustained sleep block (>= 15 asleep min in a contiguous span).
+
+    Prevents brief 2-8 minute false Light-sleep flickers while sitting still in bed
+    watching TV/projector or during pre-sleep activity from triggering premature sleep onset.
+    Also ignores a short (< 30m) Light-only restless try immediately followed by an
+    extended (>= 20m) out-of-bed exit (e.g., getting up for snacks before really sleeping).
+    Falls back to the first asleep sample for short sessions (< 15 total asleep epochs).
+    """
+    asleep_all = [s for s in ordered if s.stage in (1, 2, 3)]
+    if not asleep_all:
+        return None
+    if len(asleep_all) < PERSISTENT_SLEEP_MIN_EPOCHS:
+        return asleep_all[0].t
+
+    n = len(ordered)
+    search_idx = 0
+    while search_idx < n:
+        cand = _find_sustained_block_from(ordered, search_idx)
+        if cand is None:
+            return None if search_idx > 0 else asleep_all[0].t
+        onset_idx, onset_ts = cand
+
+        # Check if an extended out-of-bed exit (>= 20m of stage=15 or missing-sample hole)
+        # occurs right after a short (< 30m) Light-only restless try.
+        asleep_before_exit = 0
+        has_deep_or_rem = False
+        max_mvt = 0
+        exit_resume_idx: int | None = None
+
+        j = onset_idx
+        while j < n:
+            cur = ordered[j]
+            # Check for missing-sample hole >= 20m
+            if j > onset_idx and (cur.t - ordered[j - 1].t) >= PRE_EXIT_OUT_OF_BED_MIN_S:
+                exit_resume_idx = j
+                break
+            # Check for contiguous stage=15 run (possibly spanning a missing hole) >= 20m
+            if cur.stage == 15:
+                k = j
+                while k + 1 < n and ordered[k + 1].stage == 15:
+                    k += 1
+                gap_end_t = ordered[k + 1].t if k + 1 < n else ordered[k].t
+                if (gap_end_t - cur.t) >= PRE_EXIT_OUT_OF_BED_MIN_S:
+                    exit_resume_idx = k + 1
+                    break
+                j = k + 1
+                continue
+            if cur.stage in (1, 2, 3):
+                asleep_before_exit += 1
+                if cur.stage in (2, 3):
+                    has_deep_or_rem = True
+                if cur.mvt_score is not None and cur.mvt_score > max_mvt:
+                    max_mvt = cur.mvt_score
+            elif cur.stage == 0 and cur.mvt_score is not None and cur.mvt_score > max_mvt:
+                max_mvt = cur.mvt_score
+            if asleep_before_exit >= 30 or has_deep_or_rem:
+                break
+            j += 1
+
+        if (
+            exit_resume_idx is not None
+            and not has_deep_or_rem
+            and asleep_before_exit < 30
+            and (max_mvt >= 35 or asleep_before_exit < 25)
+        ):
+            # Advance search past the extended out-of-bed break (e.g. snack break)
+            search_idx = exit_resume_idx
+            continue
+
+        return onset_ts
+
+    return None
 
 
 def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
@@ -994,8 +1060,13 @@ class SleepEngine:
             self.in_bed = False
             night = self._latest_night()
             if night is not None and ts >= night.start_ts:
-                night.end_ts = max(night.end_ts, ts)
-                self._recompute_night(night)
+                ref_end = self._last_occupied_ts(night) or night.end_ts
+                # Only extend end_ts when the exit belongs to this active session
+                # (within NEW_NIGHT_GAP_S of last occupied sample); never let
+                # daytime mat handling stretch an older or completed night.
+                if not night.completed and ts <= ref_end + NEW_NIGHT_GAP_S:
+                    night.end_ts = max(night.end_ts, ts)
+                    self._recompute_night(night)
         self._bump_rev()
 
     def ingest_maint_csv(self, csv_text: str) -> int:
