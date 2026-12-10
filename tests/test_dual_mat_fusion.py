@@ -520,3 +520,46 @@ def test_cuddle_gap_direct_entry_mirror_and_partner_exit_guard() -> None:
         assert view.night.samples[t0 + i * 60].stage == 1
     for i in range(26, 32):
         assert view.night.samples[t0 + i * 60].stage == 15
+
+
+def test_cuddle_gap_rejects_long_upload_hole_snack_break() -> None:
+    """Real out-of-bed snack break with a >5m upload hole and dropping partner pressure must not bridge."""
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession
+
+    t0 = 1796820000
+    self_eng = SleepEngine()
+    partner_eng = SleepEngine()
+    s_samples: dict[int, MinuteSample] = {}
+    p_samples: dict[int, MinuteSample] = {}
+
+    # Pre-exit: 10 min in bed (self 83 mmHg, partner 76 mmHg)
+    for i in range(10):
+        t = t0 + i * 60
+        s_samples[t] = MinuteSample(t=t, stage=1, hr=84.0, hr_filtered=84.0, rr=17.0, rr_filtered=17.0, hrrr_gain=120, press_mean=8300)
+        p_samples[t] = MinuteSample(t=t, stage=2, hr=75.0, hr_filtered=75.0, rr=16.0, rr_filtered=16.0, hrrr_gain=120, press_mean=7600)
+
+    # Exit (5 min EMP at 51 mmHg), then 25-min upload hole (15..40), then 4 min EMP at 45 mmHg before return
+    for i in list(range(10, 15)) + list(range(40, 44)):
+        t = t0 + i * 60
+        s_samples[t] = MinuteSample(t=t, stage=15, press_mean=4800)
+    for i in range(10, 56):
+        t = t0 + i * 60
+        # Partner actually dropped pressure during snack break (76 -> 65 mmHg), then rose when nudged back
+        pp = 6500 if i < 46 else 7300
+        p_samples[t] = MinuteSample(t=t, stage=2, hr=74.0, hr_filtered=74.0, rr=16.0, rr_filtered=16.0, hrrr_gain=120, press_mean=pp)
+
+    # Return to bed (12 min at 78 mmHg)
+    for i in range(44, 56):
+        t = t0 + i * 60
+        s_samples[t] = MinuteSample(t=t, stage=0, hr=78.0, hr_filtered=78.0, rr=17.0, rr_filtered=17.0, hrrr_gain=120, press_mean=7800)
+
+    sn = NightSession(night_id="2026-12-10_s", start_ts=t0, end_ts=t0 + 55 * 60, in_progress=False, completed=True, samples=s_samples)
+    pn = NightSession(night_id="2026-12-10_p", start_ts=t0, end_ts=t0 + 55 * 60, in_progress=False, completed=True, samples=p_samples)
+    self_eng.nights[sn.night_id] = sn
+    partner_eng.nights[pn.night_id] = pn
+
+    view = fuse_night_session(sn, partner_eng, LEFT_MAC)
+    assert view.crosstalk["cuddle_gap_epochs"] == 0
+    assert view.crosstalk["cuddle_gap_runs"] == 0
+    for i in list(range(10, 15)) + list(range(40, 44)):
+        assert view.night.samples[t0 + i * 60].stage == 15

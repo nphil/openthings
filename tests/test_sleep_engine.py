@@ -624,5 +624,57 @@ def test_persistent_sleep_onset_ignores_presleep_projector_and_activity_flickers
         assert det["series"]["stage"][idx] == 0
 
 
+def test_presnack_restless_try_resets_onset_and_daytime_exit_never_stretches_night() -> None:
+    """Short Light-only restless try before a >=20m out-of-bed break resets onset; daytime exit never stretches old night."""
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession
+
+    eng = SleepEngine()
+    t0 = 1796800000
+    samples: dict[int, MinuteSample] = {}
+
+    def add_run(start_min: int, length: int, stage: int, mvt: int = 2) -> None:
+        for i in range(length):
+            ts = t0 + (start_min + i) * 60
+            samples[ts] = MinuteSample(
+                t=ts, stage=stage, hr=72.0 if stage != 15 else None,
+                hr_filtered=72.0 if stage != 15 else None,
+                rr=16.0 if stage != 15 else None,
+                rr_filtered=16.0 if stage != 15 else None,
+                hrrr_gain=120 if stage != 15 else None,
+                press_mean=7500 if stage != 15 else 4500,
+                mvt_score=mvt,
+            )
+
+    # 10m awake, then 19m restless Light-only try (mvt=90), then 35m out-of-bed snack break (15-min EMP + 20m gap),
+    # then 10m awake, then 180m real sustained sleep (starting at minute 74)
+    add_run(0, 10, 0, mvt=5)
+    add_run(10, 19, 1, mvt=90)
+    add_run(29, 5, 15, mvt=0)
+    # 30-min missing-sample hole from min 34 -> min 64
+    add_run(64, 10, 0, mvt=4)
+    add_run(74, 180, 2, mvt=1)
+
+    night = NightSession(
+        night_id="2026-12-10_0000",
+        start_ts=t0,
+        end_ts=t0 + 253 * 60,
+        in_progress=False,
+        completed=False,
+        samples=samples,
+    )
+    eng.nights[night.night_id] = night
+    eng._recompute_night(night)
+
+    m = night.withings_score["metrics"]
+    assert m["sleep_start_ts"] == t0 + 74 * 60
+    assert m["total_sleep_s"] == 180 * 60
+
+    # Daytime mat handling (EVENT_OUT_OF_BED 12 hours later) must NOT stretch end_ts!
+    orig_end = night.end_ts
+    eng.ingest_event(75, orig_end + 12 * 3600)
+    assert night.end_ts == orig_end
+
+
+
 
 

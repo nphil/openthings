@@ -1,6 +1,6 @@
 [project]
 name = "openthings"
-version = "0.3.8"
+version = "0.3.9"
 description = "Fully local Home Assistant integration for Withings Sleep, Body+ Scale, and Thermo devices with custom open firmware and onboarding."
 readme = "README.md"
 license = { text = "MIT" }
