@@ -52,7 +52,8 @@ GHOST_MIN_CONSECUTIVE = 2
 
 # Rule 4: Shared-bed partner-side drift ("cuddle gap") bridging thresholds.
 CUDDLE_GAP_MIN_EPOCHS = 2
-CUDDLE_GAP_MAX_EPOCHS = 45
+CUDDLE_GAP_MAX_EPOCHS = 25
+CUDDLE_MAX_STEP_GAP_S = 300
 CUDDLE_SELF_DELTA_MIN_MMHG = 2.5
 CUDDLE_PARTNER_DELTA_MIN_MMHG = 2.5
 CUDDLE_PARTNER_IN_BED_MIN_RATIO = 0.75
@@ -263,11 +264,14 @@ def _detect_cuddle_gap_runs(
             continue
         s_idx = idx
         e_idx = idx
+        has_upload_hole = False
         while (
             e_idx + 1 < n
             and ordered[e_idx + 1].stage == 15
             and (ordered[e_idx + 1].t - ordered[s_idx].t) <= max_span_s
         ):
+            if (ordered[e_idx + 1].t - ordered[e_idx].t) > CUDDLE_MAX_STEP_GAP_S:
+                has_upload_hole = True
             e_idx += 1
         idx = e_idx + 1
 
@@ -281,6 +285,13 @@ def _detect_cuddle_gap_runs(
         if prev_occ.stage == 15 or next_occ.stage == 15:
             continue
         if (next_occ.t - prev_occ.t) > max_span_s:
+            continue
+        # Never bridge across a real out-of-bed idle period with a > 5 min upload hole.
+        if (
+            has_upload_hole
+            or (ordered[s_idx].t - prev_occ.t) > CUDDLE_MAX_STEP_GAP_S
+            or (next_occ.t - ordered[e_idx].t) > CUDDLE_MAX_STEP_GAP_S
+        ):
             continue
 
         gap_partners = [
@@ -356,8 +367,14 @@ def _detect_cuddle_gap_runs(
         if len(self_post_p) >= 2 and len(partner_post_p) >= 2:
             exit_self_rise = statistics.median(self_post_p) - self_gap_low
             exit_partner_drop = partner_gap_high - statistics.median(partner_post_p)
+            # Confirm partner did not actually lose pressure during the gap vs pre-gap
+            partner_not_lower = (
+                not partner_pre_p
+                or partner_gap_high >= statistics.median(partner_pre_p) - 1.5
+            )
             exit_mirror = (
-                exit_self_rise >= CUDDLE_SELF_DELTA_MIN_MMHG
+                partner_not_lower
+                and exit_self_rise >= CUDDLE_SELF_DELTA_MIN_MMHG
                 and exit_partner_drop >= CUDDLE_PARTNER_DELTA_MIN_MMHG
             )
 

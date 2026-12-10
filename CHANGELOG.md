@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.9
+
+### Fixes
+- **Tighter Cuddle-Gap Detection**: Caps shared-bed partner-side drift bridging to continuous gaps (`<= 25 min`, no `> 5 min` upload holes) and requires the partner's pressure not to drop below pre-gap baseline — preventing real out-of-bed snack/bathroom breaks from ever being bridged.
+- **Ignore Restless Pre-Exit Trying-to-Sleep**: Resets persistent sleep onset past an extended (`>= 20 min`) out-of-bed break when the prior stretch was only a short (`< 30 min`) Light-only restless try, while preserving genuine early Deep/REM sleep cycles.
+- **Protect Finished Nights From Daytime Mat Handling**: Guards `EVENT_OUT_OF_BED` so moving or unplugging a mat hours later never stretches a completed or prior night's `end_ts`.
+- **Marketplace Metadata**: Added `"categories": ["health_wellbeing"]` to `manifest.json` so HACS/Marketplace release validation passes with zero warnings.
+
 ## 0.3.8
 
 ### Fixes
