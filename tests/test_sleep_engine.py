@@ -757,6 +757,87 @@ def test_zero_sleep_awake_sitdown_filtered_and_pruned() -> None:
     assert list(reloaded.nights.keys()) == [real_night.night_id]
 
 
+def test_overnight_split_merges_and_preserves_afternoon_naps() -> None:
+    """Overnight sleep halves separated by <= 3h merge into one night, while afternoon naps (> 3h) stay separate."""
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession
+
+    eng = SleepEngine()
+    t0 = 1796963880  # main sleep start
+
+    # Part 1: 10m awake + 300m sleep (with stale single-part activity_summary)
+    part1_samples = {
+        t0 + i * 60: MinuteSample(
+            t=t0 + i * 60,
+            stage=0 if i < 10 else (2 if i < 110 else 1),
+            hr=58.0,
+            rr=14.0,
+            hrrr_gain=100,
+        )
+        for i in range(310)
+    }
+    part1 = NightSession(
+        night_id="2026-12-10_2338",
+        start_ts=t0,
+        end_ts=t0 + 309 * 60,
+        in_progress=False,
+        completed=True,
+        samples=part1_samples,
+        activity_summary={"sleep_light": 12000, "sleep_deep": 6000, "sleep_rem": 0, "awake": 600},
+    )
+
+    # Part 2: 2h 14m gap later, 10m awake + 46m sleep
+    t2 = t0 + (309 + 134) * 60
+    part2_samples = {
+        t2 + i * 60: MinuteSample(
+            t=t2 + i * 60,
+            stage=0 if i < 10 else 1,
+            hr=60.0,
+            rr=14.5,
+            hrrr_gain=100,
+        )
+        for i in range(56)
+    }
+    part2 = NightSession(
+        night_id="2026-12-11_0730",
+        start_ts=t2,
+        end_ts=t2 + 55 * 60,
+        in_progress=False,
+        completed=False,
+        samples=part2_samples,
+    )
+
+    # Afternoon nap 6 hours after part 2 ends (must stay separate)
+    t3 = part2.end_ts + 6 * 3600
+    nap_samples = {
+        t3 + i * 60: MinuteSample(t=t3 + i * 60, stage=1, hr=62.0, rr=15.0, hrrr_gain=100)
+        for i in range(40)
+    }
+    nap = NightSession(
+        night_id="2026-12-11_1435",
+        start_ts=t3,
+        end_ts=t3 + 39 * 60,
+        in_progress=False,
+        completed=True,
+        samples=nap_samples,
+    )
+
+    eng.nights[part1.night_id] = part1
+    eng.nights[part2.night_id] = part2
+    eng.nights[nap.night_id] = nap
+
+    reloaded = SleepEngine.from_storage_dict(eng.to_storage_dict())
+    ids = reloaded._ordered_sleep_history_ids()
+    assert ids == ["2026-12-10_2338", "2026-12-11_1435"]
+
+    merged = reloaded.nights["2026-12-10_2338"]
+    m = merged.withings_score["metrics"]
+    assert m["total_sleep_s"] == 346 * 60
+    assert merged.end_ts == part2.end_ts
+    assert merged.completed is True
+    assert m["efficiency"] >= 85.0
+
+
+
 
 
 
