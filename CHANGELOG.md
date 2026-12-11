@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.11
+
+### Fixes
+- **Auto-Merge Overnight Sleep Splits**: Automatically stitches adjacent sleep sessions separated by up to 3 hours (within a 14-hour overnight window) into one consolidated night so mid-night breaks or rolling back onto the mat in the morning never let a short chunk replace the whole night's sleep score, while keeping daytime naps separate.
+
 ## 0.3.10
 
 ### Fixes
