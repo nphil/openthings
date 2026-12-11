@@ -931,29 +931,73 @@ class SleepEngine:
             return True
         return False
 
+    @staticmethod
+    def _has_sleep(night: NightSession) -> bool:
+        """Return True when the session contains any actual sleep (Light/Deep/REM)."""
+        if any(s.stage in (1, 2, 3) for s in night.samples.values()):
+            return True
+        if any(
+            (_opt_int(night.activity_summary.get(k)) or 0) > 0
+            for k in ("sleep_light", "sleep_deep", "sleep_rem", "imported_sleep_score")
+        ):
+            return True
+        if any(
+            (_opt_int(night.night_events.get(k)) or 0) > 0
+            for k in ("lightsleepduration", "deepsleepduration", "remsleepduration")
+        ):
+            return True
+        return False
+
+    def _is_sleep_history_night(self, night: NightSession) -> bool:
+        """Keep sessions with actual sleep, plus the active live in-bed session."""
+        if not self._is_real_night(night):
+            return False
+        if self._has_sleep(night):
+            return True
+        if self.in_bed and night.night_id == self._active_night_id:
+            return True
+        return False
+
     def _ordered_night_ids(self) -> list[str]:
         return sorted(
             (nid for nid, n in self.nights.items() if self._is_real_night(n)),
             key=lambda nid: (self.nights[nid].start_ts, nid),
         )
 
+    def _ordered_sleep_history_ids(self) -> list[str]:
+        return sorted(
+            (nid for nid, n in self.nights.items() if self._is_sleep_history_night(n)),
+            key=lambda nid: (self.nights[nid].start_ts, nid),
+        )
+
     def _latest_night(self) -> NightSession | None:
-        ids = self._ordered_night_ids()
-        if not ids:
-            return None
         if (
-            self._active_night_id
+            self.in_bed
+            and self._active_night_id
             and self._active_night_id in self.nights
             and self._is_real_night(self.nights[self._active_night_id])
         ):
             return self.nights[self._active_night_id]
+        hist_ids = self._ordered_sleep_history_ids()
+        if hist_ids:
+            return self.nights[hist_ids[-1]]
+        ids = self._ordered_night_ids()
+        if not ids:
+            return None
         return self.nights[ids[-1]]
 
     def _drop_phantom_nights(self) -> None:
-        for nid in [k for k, n in self.nights.items() if not self._is_real_night(n)]:
-            self.nights.pop(nid, None)
-            if self._active_night_id == nid:
-                self._active_night_id = None
+        for nid in list(self.nights):
+            n = self.nights[nid]
+            is_stale_zero_sleep = (
+                not n.in_progress
+                and not self._has_sleep(n)
+                and (not self.in_bed or nid != self._active_night_id)
+            )
+            if not self._is_real_night(n) or is_stale_zero_sleep:
+                self.nights.pop(nid, None)
+                if self._active_night_id == nid:
+                    self._active_night_id = None
 
     def _prune_nights(self) -> None:
         ids = sorted(self.nights.keys(), key=lambda nid: (self.nights[nid].start_ts, nid))
@@ -1394,6 +1438,8 @@ class SleepEngine:
             self.in_bed = False
 
         self._recompute_night(target)
+        if target.completed and not target.in_progress and not self._has_sleep(target):
+            self._drop_phantom_nights()
         self._bump_rev()
         return activity_id
 
@@ -1677,7 +1723,7 @@ class SleepEngine:
 
     def get_overview(self, nights: int = 14) -> dict[str, Any]:
         """Return multi-night trends for WebSocket overview API."""
-        ids = self._ordered_night_ids()[-max(1, min(MAX_STORED_NIGHTS, nights)) :]
+        ids = self._ordered_sleep_history_ids()[-max(1, min(MAX_STORED_NIGHTS, nights)) :]
         history: list[dict[str, Any]] = []
         for nid in reversed(ids):
             n = self.nights[nid]
@@ -1816,7 +1862,8 @@ class SleepEngine:
         """Auto-complete in_progress nights once the mat has been empty past the gap."""
         if self.in_bed or ref_ts <= 0:
             return
-        for night in self.nights.values():
+        finalized = False
+        for night in list(self.nights.values()):
             if night.in_progress and not night.completed:
                 last_occ = self._last_occupied_ts(night)
                 anchor = last_occ if last_occ is not None else night.end_ts
@@ -1826,6 +1873,9 @@ class SleepEngine:
                     if last_occ is not None and night.end_ts > last_occ + 300:
                         night.end_ts = max(night.start_ts, last_occ)
                     self._recompute_night(night)
+                    finalized = True
+        if finalized:
+            self._drop_phantom_nights()
 
     def _trim_detached_blips(self, night: NightSession) -> bool:
         """Trim brief (<= 20 min) leading/trailing occupied blips separated from the
@@ -1945,6 +1995,7 @@ class SleepEngine:
             eng.nights[night.night_id] = night
         eng._drop_phantom_nights()
         eng._reconcile_trailing_idle()
+        eng._drop_phantom_nights()
         for nid in eng._ordered_night_ids():
             eng._recompute_night(eng.nights[nid])
         eng._prune_nights()

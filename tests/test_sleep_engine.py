@@ -675,6 +675,89 @@ def test_presnack_restless_try_resets_onset_and_daytime_exit_never_stretches_nig
     assert night.end_ts == orig_end
 
 
+def test_zero_sleep_awake_sitdown_filtered_and_pruned() -> None:
+    """Completed 0-minute awake-only sit-downs are excluded from history and pruned,
+    while an active live in-bed awake session remains visible."""
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession
+
+    eng = SleepEngine()
+    base = 1796870000
+
+    # Real completed sleep night
+    sleep_samples = {
+        base + i * 60: MinuteSample(t=base + i * 60, stage=2 if i >= 5 else 0, hr=56.0, rr=14.0, hrrr_gain=0)
+        for i in range(60)
+    }
+    real_night = NightSession(
+        night_id="2026-12-10_2338",
+        start_ts=base,
+        end_ts=base + 59 * 60,
+        in_progress=False,
+        completed=True,
+        samples=sleep_samples,
+    )
+    eng.nights[real_night.night_id] = real_night
+    eng._recompute_night(real_night)
+
+    # Active live in-bed awake sit-down (no sleep yet, user currently in bed)
+    sit_start = base + 8 * 3600
+    sit_samples = {
+        sit_start + i * 60: MinuteSample(t=sit_start + i * 60, stage=0, hr=72.0, rr=16.0, hrrr_gain=0)
+        for i in range(20)
+    }
+    sit_night = NightSession(
+        night_id="2026-12-11_0738",
+        start_ts=sit_start,
+        end_ts=sit_start + 19 * 60,
+        in_progress=True,
+        completed=False,
+        samples=sit_samples,
+    )
+    eng.nights[sit_night.night_id] = sit_night
+    eng._active_night_id = sit_night.night_id
+    eng.in_bed = True
+    eng.last_presence_ts = sit_night.end_ts
+    eng._recompute_night(sit_night)
+
+    # While actively in bed, live awake session stays visible
+    assert eng._latest_night().night_id == sit_night.night_id
+    live_ids = [item["night_id"] for item in eng.get_overview(nights=14)["nights"]]
+    assert sit_night.night_id in live_ids
+    assert real_night.night_id in live_ids
+
+    # User gets out of bed: _latest_night() immediately falls back to real sleep night
+    eng.in_bed = False
+    eng.last_presence_ts = sit_night.end_ts + 60
+    assert eng._latest_night().night_id == real_night.night_id
+    out_ids = [item["night_id"] for item in eng.get_overview(nights=14)["nights"]]
+    assert out_ids == [real_night.night_id]
+
+    # Once idle passes the gap, _finalize_stale_nights prunes the 0-sleep sit-down
+    eng._finalize_stale_nights(sit_night.end_ts + 3600)
+    assert sit_night.night_id not in eng.nights
+    assert real_night.night_id in eng.nights
+
+    # Reloading storage containing a completed 0-sleep sit-down also prunes it
+    stale_sit = NightSession(
+        night_id="2026-12-09_1921",
+        start_ts=base - 24 * 3600,
+        end_ts=base - 24 * 3600 + 600,
+        in_progress=False,
+        completed=True,
+        samples={
+            base - 24 * 3600 + i * 60: MinuteSample(
+                t=base - 24 * 3600 + i * 60, stage=0, hr=75.0, rr=17.0, hrrr_gain=0
+            )
+            for i in range(6)
+        },
+    )
+    eng.nights[stale_sit.night_id] = stale_sit
+    reloaded = SleepEngine.from_storage_dict(eng.to_storage_dict())
+    assert stale_sit.night_id not in reloaded.nights
+    assert list(reloaded.nights.keys()) == [real_night.night_id]
+
+
+
 
 
 

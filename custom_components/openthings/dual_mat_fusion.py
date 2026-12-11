@@ -935,7 +935,7 @@ def build_fused_overview(
     nights: int = 14,
 ) -> dict[str, Any]:
     """Build a multi-night get_overview payload enhanced with dual-mat fusion."""
-    ordered_ids = self_engine._ordered_night_ids()
+    ordered_ids = self_engine._ordered_sleep_history_ids()
     peers = [self_engine.nights[nid] for nid in ordered_ids]
     ids = ordered_ids[-max(1, min(MAX_STORED_NIGHTS, nights)) :]
     history: list[dict[str, Any]] = []

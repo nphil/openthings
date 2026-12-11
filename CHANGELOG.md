@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.10
+
+### Fixes
+- **Filter Completed 0-Minute Awake Sit-Downs**: Excludes completed or stale daytime sit-down and mat-adjustment sessions with zero sleep from sleep history, the Weekly Calendar, and latest-night selection, and automatically prunes them once finished or on reload while keeping live in-bed awake sessions visible.
+
 ## 0.3.9
 
 ### Fixes
