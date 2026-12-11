@@ -19,6 +19,8 @@ from .const import (
 )
 
 NEW_NIGHT_GAP_S = 45 * 60
+OVERNIGHT_MERGE_MAX_GAP_S = 3 * 3600
+OVERNIGHT_MERGE_MAX_SPAN_S = 14 * 3600
 
 
 def _opt_int(val: Any) -> int | None:
@@ -509,7 +511,10 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     )
 
     if is_presleep_lounging and sleep_start_ts is not None and sleep_end_ts is not None and sleep_end_ts > sleep_start_ts:
-        sleep_window_s = max(total_sleep_s + waso_s, sleep_end_ts - sleep_start_ts)
+        sleep_span_s = sleep_end_ts - sleep_start_ts
+        occupied_sleep_s = total_sleep_s + waso_s
+        use_sleep_span = occupied_sleep_s == 0 or sleep_span_s <= occupied_sleep_s + 3600
+        sleep_window_s = max(occupied_sleep_s, sleep_span_s if use_sleep_span else occupied_sleep_s)
         efficiency = (
             round(_clamp((total_sleep_s / sleep_window_s) * 100.0), 1)
             if sleep_window_s > 0
@@ -1201,6 +1206,7 @@ class SleepEngine:
             self.in_bed = latest_in_bed
 
         self._finalize_stale_nights(max(latest_ts, self.last_presence_ts, self.last_idle_ts))
+        self._merge_overnight_splits()
 
         if rows_added > 0 or touched:
             self._bump_rev()
@@ -1306,6 +1312,7 @@ class SleepEngine:
         for nid in touched:
             self._recompute_night(self.nights[nid])
         self._finalize_stale_nights(max(self.last_presence_ts, self.last_idle_ts))
+        self._merge_overnight_splits()
         if rows_added > 0 or touched:
             self._bump_rev()
         return rows_added
@@ -1440,6 +1447,7 @@ class SleepEngine:
         self._recompute_night(target)
         if target.completed and not target.in_progress and not self._has_sleep(target):
             self._drop_phantom_nights()
+        self._merge_overnight_splits()
         self._bump_rev()
         return activity_id
 
@@ -1877,6 +1885,65 @@ class SleepEngine:
         if finalized:
             self._drop_phantom_nights()
 
+    def _merge_overnight_splits(self) -> bool:
+        """Merge adjacent sleep sessions separated by <= 3h within a <= 14h window.
+
+        Prevents mid-night off-mat drift, bathroom/insomnia breaks, or rolling back
+        onto the mat in the morning from splitting one night into two separate
+        sessions where a short morning chunk replaces the full night's score.
+        Never merges afternoon naps (> 3h gap) or summary-only cloud imports.
+        """
+        ids = self._ordered_night_ids()
+        if len(ids) < 2:
+            return False
+        changed = False
+        i = 0
+        while i + 1 < len(ids):
+            prev_id = ids[i]
+            nxt_id = ids[i + 1]
+            prev = self.nights.get(prev_id)
+            nxt = self.nights.get(nxt_id)
+            if prev is None or nxt is None:
+                i += 1
+                continue
+            if (
+                not prev.samples
+                or not nxt.samples
+                or not self._has_sleep(prev)
+                or not self._has_sleep(nxt)
+            ):
+                i += 1
+                continue
+            prev_end = self._last_occupied_ts(prev) or prev.end_ts
+            nxt_start = self._first_occupied_ts(nxt) or nxt.start_ts
+            gap_s = nxt_start - prev_end
+            combined_start = min(prev.start_ts, nxt.start_ts)
+            combined_end = max(prev.end_ts, nxt.end_ts)
+            if (
+                -300 <= gap_s <= OVERNIGHT_MERGE_MAX_GAP_S
+                and (combined_end - combined_start) <= OVERNIGHT_MERGE_MAX_SPAN_S
+            ):
+                for ts, sample in nxt.samples.items():
+                    if ts not in prev.samples or prev.samples[ts].stage == 15:
+                        prev.samples[ts] = sample
+                prev.start_ts = combined_start
+                prev.end_ts = combined_end
+                prev.in_progress = nxt.in_progress
+                prev.completed = (not prev.in_progress) and (prev.completed or nxt.completed)
+                prev.activity_summary.clear()
+                prev.night_events.clear()
+                if nxt.activity_id is not None:
+                    prev.activity_id = nxt.activity_id
+                if self._active_night_id == nxt_id:
+                    self._active_night_id = prev_id
+                self.nights.pop(nxt_id, None)
+                self._recompute_night(prev)
+                ids.pop(i + 1)
+                changed = True
+                continue
+            i += 1
+        return changed
+
     def _trim_detached_blips(self, night: NightSession) -> bool:
         """Trim brief (<= 20 min) leading/trailing occupied blips separated from the
         main sleep block by >= 90 min of empty bed, plus any stale stage=15 padding."""
@@ -1996,6 +2063,7 @@ class SleepEngine:
         eng._drop_phantom_nights()
         eng._reconcile_trailing_idle()
         eng._drop_phantom_nights()
+        eng._merge_overnight_splits()
         for nid in eng._ordered_night_ids():
             eng._recompute_night(eng.nights[nid])
         eng._prune_nights()
