@@ -26,7 +26,40 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
 
 - **Executor Offload**: Certificate generation (`certs.py`), firmware binary scanning (`onboarding.py`), static `www/` directory checks (`__init__.py`), and GDPR ZIP/CSV parsing (`importers/withings_sleep.py`) execute off the Home Assistant event loop via `hass.async_add_executor_job`.
 - **Versioned Snapshot Cache**: Each mat exposes ~35 entities updated simultaneously on every check-in. `SleepEngine._rev` caches `current_snapshot()` per mutation so all entity reads share one calculation.
-- **Persistent State**: Device history and hardware settings persist via HA's async `Store` (`openthings.storage`) so state survives restarts without blocking startup.
+- **Persistent Redundant Archive (`storage.py`)**: Device history (up to 365 nights per mat), minute-level columnar samples, hardware settings, and UI preferences persist in a gzip-compressed delta-columnar archive under `<config>/openthings_data/hub_state.json.gz` with SHA-256 integrity checks, rolling `.bak1` backup, and 7 daily snapshots. Corrupt primary files auto-heal from backup or snapshots on load, and data exports/imports losslessly in standard ZIP, CSV, and JSON formats.
+
+## Sleep Engine Analytics (`sleep_engine.py`)
+
+`SleepEngine` derives sleep stages, latency, efficiency, Withings-equivalent Sleep Score, and Recovery Score from WSM02 minute-level biometric epochs (`MinuteSample`) and firmware summaries:
+
+- **Persistent Sleep Onset & Pre-Sleep Lounging Separation**: Requires at least 15 sustained asleep minutes before marking sleep onset, ignoring brief 2-8 minute false Light-sleep flickers while sitting still watching TV/projector or during pre-sleep activity. Pre-sleep lounging (`> 30 min` before sustained onset) is tracked separately (`pre_sleep_s`) so it does not crush sleep-window efficiency or wakeups.
+- **Pre-Exit Restless Try Reset**: If a short (`< 30 min`) restless Light-only attempt is immediately followed by an extended (`>= 20 min`) out-of-bed break (such as getting up for water or snacks), sleep onset resets past the break while preserving genuine early Deep/REM cycles.
+- **Zero-Sleep Awake Sit-Down Filtering**: Completed or stale daytime sit-downs and mat-adjustment sessions with zero sleep are excluded from sleep history, Weekly Calendar views, and latest-night selection (and pruned automatically once finalized or on load), while an active live `in_bed` awake session remains visible in real time.
+- **Overnight Split Merging**: Adjacent sleep sessions with minute samples separated by `<= 3 hours` within a `<= 14 hour` window are automatically consolidated into one night so mid-night breaks or rolling back onto the mat in the morning do not let a short morning stretch replace the night's score. Daytime naps (`> 3h` gap) and summary-only cloud imports remain separate.
+- **Partial Firmware Summary Protection**: Delayed single-chunk firmware `activity_summary` updates covering only part of a merged night (or reporting substantially less sleep than complete minute-level samples) are ignored in favor of the full minute-sample derivation, and `EVENT_OUT_OF_BED` events hours after a finished night never stretch `end_ts`.
+
+## Non-Destructive Dual-Mat Cross-Correlation Fusion (`dual_mat_fusion.py`)
+
+When two `WSM02` mats share a `bed_id` (`left` + `right`), `OpenThingsHub` pairs both `SleepEngine` instances read-only at query time, producing fused snapshots, hypnograms, and scores without mutating stored raw `MinuteSample` records:
+
+1. **Rule 1 - Snoring Attribution**: Compares acoustic energy (`mic_rms`) and breathing/coupling tie-breakers during overlapping snoring minutes so snoring is attributed to the primary snorer rather than penalizing both sleepers.
+2. **Rule 2 - Partner-Motion Crosstalk Dampening**: Suppresses isolated 1-minute awake blips and single-epoch HR/RR spikes on a calm sleeper (`mvt_score <= 12`) when the partner has a simultaneous large movement burst (`mvt_score >= 25`, `>= 2.5x` ratio).
+3. **Rule 3 - Ghost Heartbeat Rejection**: Rejects runs (`>= 2` epochs) where a weak/marginal sensor lock mirrors the partner's stronger HR (`<= 1.5 bpm`) and RR (`<= 1.0 rpm`).
+4. **Rule 4 - Shared-Bed Partner-Side Drift ("Cuddle Gap") Bridging**: Bridges short continuous empty-mat runs (`2-25 min`, zero `> 5 min` upload holes) when the partner remains in bed and entry/exit pressure shifts mirror in opposite directions (`>= 2.5 mmHg` drop on self while partner rises without dropping below pre-gap baseline).
+5. **Rule 5 - Partner-Cuddle HR-Lockout Recovery**: When a sleeping partner shifts partial weight onto the other mat, dual-body ballistocardiogram interference can blank out HR/RR extraction (`hr=None, rr=None`) and cause firmware to default to `Awake (0)`. Rule 5 recovers these epochs conservatively as `Light (1)` sleep only when **all seven independent physical gates pass**:
+   - Contiguous `stage=0` run of `10-90 min` with lost HR and RR lock and no `> 5 min` upload holes.
+   - Partner is actively asleep (`stage 1/2/3`) for `>= 80%` of the run (eliminates awake lounging, TV/projector, talking, and intimacy).
+   - Mirrored opposite-direction pressure transfer (`>= 3.0 mmHg` UP on self while partner drops `>= 3.0 mmHg` on entry and/or the reverse on exit), proving physical partner weight on the mat.
+   - Flat posture (interior pressure spread `p90 - p10 <= 3.0 mmHg`) and calm movement (interior median `mvt_score <= 12`, `>= 85% <= 25`, max `< 50`).
+   - Quiet room acoustics when microphone data is present (interior median `mic_rms <= 1200`).
+   - Immediately followed by confirmed sustained sleep (`>= 10` of the next 15 minutes asleep, preventing false recovery before waking up).
+   - Preceded by sleep (`>= 3` asleep epochs) or calm stillness (`>= 70%` of prior 15 occupied minutes with `mvt_score <= 12` and median `<= 6`).
+
+## Shared-Bed Placement Guidance
+
+- **Depth (Z-Height)**: Placing mats under a 3-4 inch comfort/latex layer (rather than directly under a thin 1-inch cover or pinched under a heavy full mattress frame) provides both strong presence contrast (`+30 to +45 mmHg`) and natural mechanical damping that eliminates mattress cross-talk.
+- **Horizontal Spacing**: Under a damped 3-4 inch topper, keeping `3-4 inches` of separation between the two mats (never touching) prevents mat-to-mat bleed while avoiding a wide center blind spot when a sleeper rolls inward.
+- **Calibration**: Factory calibration defaults perform reliably when occupied contrast is strong (`+25 mmHg` or higher); custom NVRAM calibration (`UDP 8446` Placement Studio) is mainly useful for thick mattresses with weak pressure delta or false empty-bed triggers.
 
 ## Recorder Statistics Safety (Zero Orphans)
 

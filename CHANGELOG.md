@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.13
+
+### Highlights
+- **Dual-Mat Fusion Rule 5 (Partner-Cuddle HR-Lockout Recovery)**: Recovers calm `Awake` epochs conservatively as `Light` sleep when a sleeping partner shifts weight onto the other mat and dual-body ballistocardiogram overlap blanks out HR/RR extraction. Protected by seven independent physical gates (10-90m HR/RR lockout, partner asleep `>= 80%`, mirrored opposite-direction `>= 3 mmHg` pressure shift, flat posture & calm movement, quiet acoustics, confirmed sleep immediately after, and sleep or calm stillness beforehand) so awake lounging, TV/projector watching, intimacy, or restless tossing never trigger false positives.
+- **Documentation Update**: Updated `docs/ARCHITECTURE.md` and `README.md` to document all five dual-mat fusion rules, sleep-engine onset/merging/filtering behavior, redundant 365-night archive storage, and shared-bed placement guidance.
+
 ## 0.3.12
 
 ### Fixes

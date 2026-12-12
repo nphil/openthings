@@ -59,6 +59,22 @@ CUDDLE_PARTNER_DELTA_MIN_MMHG = 2.5
 CUDDLE_PARTNER_IN_BED_MIN_RATIO = 0.75
 CUDDLE_FLANK_WINDOW = 8
 
+# Rule 5: Partner-cuddle HR-lockout recovery thresholds.
+CUDDLE_LOCKOUT_MIN_EPOCHS = 10
+CUDDLE_LOCKOUT_MAX_EPOCHS = 90
+CUDDLE_LOCKOUT_PARTNER_ASLEEP_MIN_RATIO = 0.80
+CUDDLE_LOCKOUT_DELTA_MIN_MMHG = 3.0
+CUDDLE_LOCKOUT_PRESSURE_SPREAD_MAX_MMHG = 3.0
+CUDDLE_LOCKOUT_MVT_MEDIAN_MAX = 12.0
+CUDDLE_LOCKOUT_MVT_CALM_MAX = 25
+CUDDLE_LOCKOUT_MVT_CALM_MIN_RATIO = 0.85
+CUDDLE_LOCKOUT_MVT_BURST_MAX = 50
+CUDDLE_LOCKOUT_MIC_MEDIAN_MAX = 1200.0
+CUDDLE_LOCKOUT_POST_ASLEEP_WINDOW = 15
+CUDDLE_LOCKOUT_POST_ASLEEP_MIN = 10
+CUDDLE_LOCKOUT_PRE_WINDOW = 15
+CUDDLE_LOCKOUT_FLANK_WINDOW = 10
+
 
 def _raw_valid_hr(sample: MinuteSample) -> float | None:
     val = sample.hr if sample.hr is not None else sample.hr_filtered
@@ -390,27 +406,229 @@ def _detect_cuddle_gap_runs(
     return targets, run_count
 
 
+def _detect_cuddle_hr_lockout_runs(
+    ordered: list[MinuteSample],
+    matched: list[MinuteSample | None],
+) -> tuple[dict[int, int], int]:
+    """Rule 5: Detect partner-cuddle HR-lockout runs falsely labeled Awake (stage 0).
+
+    When a sleeping partner shifts weight onto self's mat (cuddling/overlapping),
+    dual-body ballistocardiogram interference can blank out HR/RR extraction
+    (hr=None, rr=None), causing WSM02 firmware to default to Awake even though
+    both sleepers are still and asleep.
+
+    Requires ALL seven independent physical gates to avoid false positives on
+    awake lounging, TV/projector watching, intimacy, or restless insomnia:
+      1. Contiguous stage=0 run of 10-90 min with lost HR and RR lock (no >5m gaps).
+      2. Partner is actively asleep (stage 1/2/3) for >= 80% of the run.
+      3. Mirrored opposite-direction pressure shift (>= 3 mmHg) proving physical
+         partner weight transfer onto self's mat (self UP while partner DOWN).
+      4. Flat posture (interior pressure p90-p10 <= 3 mmHg) and calm movement
+         (interior median mvt <= 12, >= 85% <= 25, max < 50).
+      5. Quiet acoustics when mic data is present (interior median mic_rms <= 1200).
+      6. Directly followed by confirmed sustained sleep (>= 10 of next 15 min asleep).
+      7. Preceded by sleep (>= 3 asleep epochs) or calm stillness (>= 70% mvt <= 12
+         and median mvt <= 6 in the prior 15 occupied minutes).
+    """
+    n = len(ordered)
+    if n < CUDDLE_LOCKOUT_MIN_EPOCHS + CUDDLE_LOCKOUT_POST_ASLEEP_MIN:
+        return {}, 0
+
+    targets: dict[int, int] = {}
+    run_count = 0
+    idx = 0
+
+    def _is_lockout_epoch(s: MinuteSample) -> bool:
+        return s.stage == 0 and _raw_valid_hr(s) is None and _raw_valid_rr(s) is None
+
+    while idx < n:
+        if not _is_lockout_epoch(ordered[idx]):
+            idx += 1
+            continue
+        s_idx = idx
+        e_idx = idx
+        has_hole = False
+        while e_idx + 1 < n and _is_lockout_epoch(ordered[e_idx + 1]):
+            if (ordered[e_idx + 1].t - ordered[e_idx].t) > CUDDLE_MAX_STEP_GAP_S:
+                has_hole = True
+                break
+            e_idx += 1
+        idx = e_idx + 1
+
+        run_len = e_idx - s_idx + 1
+        if has_hole or run_len < CUDDLE_LOCKOUT_MIN_EPOCHS or run_len > CUDDLE_LOCKOUT_MAX_EPOCHS:
+            continue
+        if s_idx == 0 or e_idx >= n - 1:
+            continue
+
+        # Gate 2: Partner must be genuinely asleep during the overlap.
+        partner_asleep_cnt = 0
+        run_partner_p: list[float] = []
+        for i in range(s_idx, e_idx + 1):
+            ps = matched[i]
+            if ps is not None and ps.stage in (1, 2, 3):
+                partner_asleep_cnt += 1
+                if ps.press_mean is not None:
+                    run_partner_p.append(ps.press_mean / 100.0)
+        if partner_asleep_cnt / run_len < CUDDLE_LOCKOUT_PARTNER_ASLEEP_MIN_RATIO:
+            continue
+
+        # Interior skips the first transition tick (when partner rolls over and settles).
+        interior = ordered[s_idx + 1 : e_idx + 1] if run_len >= 4 else ordered[s_idx : e_idx + 1]
+        self_run_p = [s.press_mean / 100.0 for s in interior if s.press_mean is not None]
+        if len(self_run_p) < 4 or len(run_partner_p) < 4:
+            continue
+
+        # Gate 4: Flat posture + calm low movement inside the interior.
+        p_spread = _percentile(self_run_p, 0.90) - _percentile(self_run_p, 0.10)
+        if p_spread > CUDDLE_LOCKOUT_PRESSURE_SPREAD_MAX_MMHG:
+            continue
+        mvt_vals = [s.mvt_score for s in interior if s.mvt_score is not None]
+        if not mvt_vals:
+            continue
+        if (
+            statistics.median(mvt_vals) > CUDDLE_LOCKOUT_MVT_MEDIAN_MAX
+            or max(mvt_vals) >= CUDDLE_LOCKOUT_MVT_BURST_MAX
+            or (sum(1 for m in mvt_vals if m <= CUDDLE_LOCKOUT_MVT_CALM_MAX) / len(mvt_vals))
+            < CUDDLE_LOCKOUT_MVT_CALM_MIN_RATIO
+        ):
+            continue
+
+        # Gate 5: Quiet room acoustics (excludes TV/projector/talking/intimacy).
+        mic_vals = [s.mic_rms for s in interior if s.mic_rms is not None and s.mic_rms >= 0]
+        if mic_vals and statistics.median(mic_vals) > CUDDLE_LOCKOUT_MIC_MEDIAN_MAX:
+            continue
+
+        # Gate 6: Directly followed by confirmed sustained sleep.
+        post_slice = ordered[e_idx + 1 : min(n, e_idx + 1 + CUDDLE_LOCKOUT_POST_ASLEEP_WINDOW)]
+        if (
+            not post_slice
+            or (post_slice[0].t - ordered[e_idx].t) > NEIGHBOR_MAX_GAP_S
+            or post_slice[0].stage not in (1, 2, 3)
+        ):
+            continue
+        post_asleep_cnt = sum(1 for s in post_slice if s.stage in (1, 2, 3))
+        if post_asleep_cnt < CUDDLE_LOCKOUT_POST_ASLEEP_MIN:
+            continue
+
+        # Gate 7: Preceded by sleep or calm stillness (skip 1-2 rollover ticks right before s_idx).
+        pre_anchor = s_idx - 1
+        while pre_anchor >= 0 and (ordered[pre_anchor].mvt_score or 0) >= 40 and (s_idx - pre_anchor) <= 2:
+            pre_anchor -= 1
+        pre_occ: list[MinuteSample] = []
+        j = pre_anchor
+        while j >= 0 and len(pre_occ) < CUDDLE_LOCKOUT_PRE_WINDOW:
+            if ordered[j].stage != 15:
+                if pre_occ and (pre_occ[-1].t - ordered[j].t) > CUDDLE_MAX_STEP_GAP_S:
+                    break
+                pre_occ.append(ordered[j])
+            j -= 1
+        if len(pre_occ) < 5:
+            continue
+        pre_asleep = sum(1 for s in pre_occ if s.stage in (1, 2, 3))
+        pre_mvt = [s.mvt_score for s in pre_occ if s.mvt_score is not None]
+        pre_calm = bool(
+            pre_mvt
+            and statistics.median(pre_mvt) <= 6.0
+            and (sum(1 for m in pre_mvt if m <= SELF_CALM_MAX_MVT) / len(pre_mvt)) >= 0.70
+        )
+        if pre_asleep < 3 and not pre_calm:
+            continue
+
+        # Gate 3: Mirrored opposite-direction pressure shift on entry and/or exit.
+        self_run_med = statistics.median(self_run_p)
+        partner_run_med = statistics.median(run_partner_p)
+
+        self_pre_p: list[float] = []
+        partner_pre_p: list[float] = []
+        j = pre_anchor
+        while j >= 0 and len(self_pre_p) < CUDDLE_LOCKOUT_FLANK_WINDOW:
+            if ordered[j].stage == 15:
+                break
+            if j < pre_anchor and (ordered[j + 1].t - ordered[j].t) > NEIGHBOR_MAX_GAP_S:
+                break
+            if ordered[j].press_mean is not None:
+                self_pre_p.append(ordered[j].press_mean / 100.0)
+            pm = matched[j]
+            if pm is not None and pm.stage != 15 and pm.press_mean is not None:
+                partner_pre_p.append(pm.press_mean / 100.0)
+            j -= 1
+
+        # For post-run flank, advance past up to 4 min if HR is still locked out right after REM/Light starts.
+        post_anchor = e_idx + 1
+        while (
+            post_anchor < n
+            and (post_anchor - e_idx) <= 4
+            and (_raw_valid_hr(ordered[post_anchor]) is None or (ordered[post_anchor].mvt_score or 0) >= 40)
+        ):
+            post_anchor += 1
+        self_post_p: list[float] = []
+        partner_post_p: list[float] = []
+        j = post_anchor
+        while j < n and len(self_post_p) < CUDDLE_LOCKOUT_FLANK_WINDOW:
+            if ordered[j].stage == 15:
+                break
+            if j > post_anchor and (ordered[j].t - ordered[j - 1].t) > NEIGHBOR_MAX_GAP_S:
+                break
+            if ordered[j].press_mean is not None:
+                self_post_p.append(ordered[j].press_mean / 100.0)
+            pm = matched[j]
+            if pm is not None and pm.stage != 15 and pm.press_mean is not None:
+                partner_post_p.append(pm.press_mean / 100.0)
+            j += 1
+
+        entry_mirror = False
+        if len(self_pre_p) >= 3 and len(partner_pre_p) >= 3:
+            entry_self_rise = self_run_med - statistics.median(self_pre_p)
+            entry_partner_drop = statistics.median(partner_pre_p) - partner_run_med
+            entry_mirror = (
+                entry_self_rise >= CUDDLE_LOCKOUT_DELTA_MIN_MMHG
+                and entry_partner_drop >= CUDDLE_LOCKOUT_DELTA_MIN_MMHG
+            )
+
+        exit_mirror = False
+        if len(self_post_p) >= 3 and len(partner_post_p) >= 3:
+            exit_self_drop = self_run_med - statistics.median(self_post_p)
+            exit_partner_rise = statistics.median(partner_post_p) - partner_run_med
+            exit_mirror = (
+                exit_self_drop >= CUDDLE_LOCKOUT_DELTA_MIN_MMHG
+                and exit_partner_rise >= CUDDLE_LOCKOUT_DELTA_MIN_MMHG
+            )
+
+        if not (entry_mirror or exit_mirror):
+            continue
+
+        for i in range(s_idx, e_idx + 1):
+            targets[ordered[i].t] = 1
+        run_count += 1
+
+    return targets, run_count
+
+
 def _format_crosstalk_insight(
     snore_reassigned: int,
     motion_epochs: int,
     ghost_epochs: int,
     cuddle_epochs: int = 0,
+    cuddle_lockout_epochs: int = 0,
 ) -> str | None:
     """Build a concise human-readable insight line when crosstalk was filtered."""
-    total = snore_reassigned + motion_epochs + ghost_epochs + cuddle_epochs
+    total = snore_reassigned + motion_epochs + ghost_epochs + cuddle_epochs + cuddle_lockout_epochs
     if total <= 0:
         return None
     parts: list[str] = []
     if cuddle_epochs > 0:
         parts.append(f"{cuddle_epochs}m partner-side drift")
+    if cuddle_lockout_epochs > 0:
+        parts.append(f"{cuddle_lockout_epochs}m cuddle HR-lockout")
     if snore_reassigned > 0:
         parts.append(f"{snore_reassigned}m snoring")
     if motion_epochs > 0:
         parts.append(f"{motion_epochs}m motion")
     if ghost_epochs > 0:
         parts.append(f"{ghost_epochs}m ghost HR")
-    if cuddle_epochs > 0 and len(parts) == 1:
-        return f"Dual-mat fusion bridged {parts[0]}"
+    if (cuddle_epochs > 0 or cuddle_lockout_epochs > 0) and len(parts) == 1:
+        return f"Dual-mat fusion recovered {parts[0]}"
     return f"Dual-mat fusion filtered {', '.join(parts)}"
 
 
@@ -426,10 +644,13 @@ class FusedNightView:
     motion_stage_smoothed_ts: set[int]
     vital_suppressed_ts: set[int]
     cuddle_gap_bridged_ts: set[int] = None  # type: ignore[assignment]
+    cuddle_lockout_ts: set[int] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.cuddle_gap_bridged_ts is None:
             self.cuddle_gap_bridged_ts = set()
+        if self.cuddle_lockout_ts is None:
+            self.cuddle_lockout_ts = set()
 
 
 def fuse_night_session(
@@ -454,6 +675,8 @@ def fuse_night_session(
             "ghost_hr_epochs": 0,
             "cuddle_gap_epochs": 0,
             "cuddle_gap_runs": 0,
+            "cuddle_lockout_epochs": 0,
+            "cuddle_lockout_runs": 0,
             "total_filtered_epochs": 0,
             "raw_snoring_s": raw_m["snoring_s"],
             "fused_snoring_s": raw_m["snoring_s"],
@@ -569,10 +792,14 @@ def fuse_night_session(
     cuddle_stage_target, cuddle_run_count = _detect_cuddle_gap_runs(ordered, matched)
     cuddle_bridged_ts: set[int] = set(cuddle_stage_target)
 
+    # Rule 5: Partner-cuddle HR-lockout recovery (Awake -> Light when sleeping partner overlaps).
+    cuddle_lockout_target, cuddle_lockout_run_count = _detect_cuddle_hr_lockout_runs(ordered, matched)
+    cuddle_lockout_ts: set[int] = set(cuddle_lockout_target) - cuddle_bridged_ts - motion_stage_smoothed_ts
+
     motion_vital_ts = motion_hr_filtered_ts | motion_rr_filtered_ts
     motion_epochs_ts = motion_stage_smoothed_ts | motion_vital_ts
     vital_suppressed_ts = motion_vital_ts | ghost_hr_ts
-    filtered_ts = snore_reassigned_ts | motion_epochs_ts | ghost_hr_ts | cuddle_bridged_ts
+    filtered_ts = snore_reassigned_ts | motion_epochs_ts | ghost_hr_ts | cuddle_bridged_ts | cuddle_lockout_ts
 
     if not filtered_ts:
         crosstalk = {
@@ -585,6 +812,8 @@ def fuse_night_session(
             "ghost_hr_epochs": 0,
             "cuddle_gap_epochs": 0,
             "cuddle_gap_runs": 0,
+            "cuddle_lockout_epochs": 0,
+            "cuddle_lockout_runs": 0,
             "total_filtered_epochs": 0,
             "raw_snoring_s": raw_m["snoring_s"],
             "fused_snoring_s": raw_m["snoring_s"],
@@ -620,6 +849,10 @@ def fuse_night_session(
             target_st = cuddle_stage_target[s.t]
             cs.stage = target_st
             stage_add_s[target_st] += 60
+        if s.t in cuddle_lockout_ts:
+            target_st = cuddle_lockout_target[s.t]
+            cs.stage = target_st
+            stage_add_s[target_st] += 60
         if s.t in motion_hr_filtered_ts or s.t in ghost_hr_ts:
             cs.hr = None
             cs.hr_filtered = None
@@ -644,15 +877,19 @@ def fuse_night_session(
         cloned_summary.pop("snoring_episodes", None)
         cloned_events.pop("snoringepisodecount", None)
 
-    if motion_stage_smoothed_ts or cuddle_bridged_ts:
-        if motion_stage_smoothed_ts:
-            smoothed_s = len(motion_stage_smoothed_ts) * 60
+    if motion_stage_smoothed_ts or cuddle_bridged_ts or cuddle_lockout_ts:
+        awake_to_sleep_ts = motion_stage_smoothed_ts | cuddle_lockout_ts
+        if awake_to_sleep_ts:
+            smoothed_s = len(awake_to_sleep_ts) * 60
             if _opt_int(cloned_summary.get("awake")) is not None:
                 cloned_summary["awake"] = max(0, int(cloned_summary["awake"]) - smoothed_s)
             if _opt_int(cloned_events.get("wakeupduration")) is not None:
                 cloned_events["wakeupduration"] = max(
                     0, int(cloned_events["wakeupduration"]) - smoothed_s
                 )
+        if cuddle_lockout_ts:
+            cloned_summary.pop("durationtosleep", None)
+            cloned_events.pop("durationtosleep", None)
         if stage_add_s[0] > 0:
             if _opt_int(cloned_summary.get("awake")) is not None:
                 cloned_summary["awake"] = int(cloned_summary["awake"]) + stage_add_s[0]
@@ -710,6 +947,7 @@ def fuse_night_session(
         len(motion_epochs_ts),
         len(ghost_hr_ts),
         len(cuddle_bridged_ts),
+        len(cuddle_lockout_ts),
     )
     if insight_line:
         insights = list(fused_rs.get("insights") or [])
@@ -731,6 +969,8 @@ def fuse_night_session(
         "ghost_hr_epochs": len(ghost_hr_ts),
         "cuddle_gap_epochs": len(cuddle_bridged_ts),
         "cuddle_gap_runs": cuddle_run_count,
+        "cuddle_lockout_epochs": len(cuddle_lockout_ts),
+        "cuddle_lockout_runs": cuddle_lockout_run_count,
         "total_filtered_epochs": len(filtered_ts),
         "raw_snoring_s": raw_m["snoring_s"],
         "fused_snoring_s": fused_m["snoring_s"],
@@ -750,6 +990,7 @@ def fuse_night_session(
         motion_stage_smoothed_ts=motion_stage_smoothed_ts,
         vital_suppressed_ts=vital_suppressed_ts,
         cuddle_gap_bridged_ts=cuddle_bridged_ts,
+        cuddle_lockout_ts=cuddle_lockout_ts,
     )
 
 
@@ -772,6 +1013,8 @@ def build_fused_snapshot(
             "ghost_hr_epochs": 0,
             "cuddle_gap_epochs": 0,
             "cuddle_gap_runs": 0,
+            "cuddle_lockout_epochs": 0,
+            "cuddle_lockout_runs": 0,
             "total_filtered_epochs": 0,
             "raw_snoring_s": 0,
             "fused_snoring_s": 0,
