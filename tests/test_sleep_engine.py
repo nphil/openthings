@@ -836,6 +836,33 @@ def test_overnight_split_merges_and_preserves_afternoon_naps() -> None:
     assert merged.completed is True
     assert m["efficiency"] >= 85.0
 
+    # A delayed firmware activity update covering only the 46m morning chunk must NOT overwrite the merged 346m total
+    reloaded.ingest_activity(
+        "update",
+        {
+            "activityid": merged.activity_id or 42,
+            "startdate": t2,
+            "enddate": part2.end_ts,
+            "sleep_light": 2760,
+            "sleep_deep": 0,
+            "sleep_rem": 0,
+            "awake": 600,
+            "completed": 1,
+        },
+        activity_id=merged.activity_id or 42,
+    )
+    assert reloaded.nights["2026-12-10_2338"].withings_score["metrics"]["total_sleep_s"] == 346 * 60
+
+    # Even if a partial summary was already stored on disk before this fix, loading heals it from samples
+    reloaded.nights["2026-12-10_2338"].activity_summary.update(
+        {"sleep_light": 2760, "sleep_deep": 0, "sleep_rem": 0, "awake": 600}
+    )
+    healed = SleepEngine.from_storage_dict(reloaded.to_storage_dict())
+    hm = healed.nights["2026-12-10_2338"].withings_score["metrics"]
+    assert hm["total_sleep_s"] == 346 * 60
+    assert hm["efficiency"] >= 85.0
+
+
 
 
 
