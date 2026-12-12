@@ -55,12 +55,13 @@
   - **Factory-New or Reset Mats (`NOAUTH`)**: Hold the side pinhole for 5 seconds and OpenThings discovers the mat, extracts its hardware secret over BLE, flashes `v104` custom firmware, configures Wi-Fi and local sync, provisions a fresh `kl_secret`, clears factory mode, and reboots with **zero USB replugging**.
   - **Already-Paired Mats**: Keep an existing pairing by authenticating with `kl_secret` and following the guided replug checkpoint.
   - **Resumable Checkpoints**: Firmware flashing completion (`flash_completed`) is latched so fixing a Wi-Fi typo never re-flashes the mat.
-- **Shared King Bed & Separate Bed Topologies**:
+- **Shared King Bed, Dual-Mat Fusion & Smart Sleep Analytics**:
   - Pair two mats under a shared bed (`left` and `right` sides) with unified Left/Right visualization, automatic HA area inheritance, and aggregated **`Anyone in bed`** / **`Both in bed`** binary sensors.
+  - Non-destructive 5-rule hub-side cross-correlation fusion (snoring attribution, partner-motion dampening, ghost-HR rejection, partner-side drift bridging, and 7-gate partner-cuddle HR-lockout recovery) plus persistent sleep-onset filtering, 0-minute sit-down pruning, and automatic overnight split merging (see [Architecture Overview](docs/ARCHITECTURE.md)).
   - Standalone mats keep individual separate-bed placement (`single`).
-- **Built-in Withings Sleep Statistics Importer**:
-  - Pull long-term sleep history from **Home Assistant's native Cloud `withings` integration** (`Cloud API + Recorder`), from **HA Recorder history**, or from an uploaded **Withings GDPR `.zip` / `sleep.csv` / `.json` export**.
-  - Writes Home Assistant Long-Term Statistics strictly for live enabled OpenThings entities (zero orphaned statistics) and backfills the interactive 30-night Sleep Card.
+- **Redundant 365-Night Archive & Withings Importer**:
+  - Stores up to 365 nights per mat in a gzip-compressed delta-columnar archive with SHA-256 checksums, rolling backup, daily snapshots, an interactive Weekly Sleep Calendar, and lossless ZIP/CSV/JSON export & import.
+  - Pull long-term sleep history from **Home Assistant's native Cloud `withings` integration** (`Cloud API + Recorder`), from **HA Recorder history**, or from an uploaded **Withings GDPR `.zip` / `sleep.csv` / `.json` export**, writing Home Assistant Long-Term Statistics strictly for live enabled OpenThings entities (zero orphaned statistics).
 - **Tested Hardware & Compatibility**:
   - **Verified End-to-End Hardware**: Withings Sleep / Sleep Analyzer (**`WSM02`**, model `63`, Bootloader 6) - end-to-end BLE onboarding, custom `v104` firmware flashing, dual-mat shared King bed pairing, daily local HTTPS telemetry, and `UDP 8446` live calibration have been **tested only on `WSM02`** hardware.
   - **Untested Protocol-Parity Models**: Withings Body+ Scale (**`WBS05`**, model `5`) and Withings Thermo (**`SCT01`**, model `70`) payload/entity handlers are included from shared WPP/HTTP protocol parity, but have **not yet been hardware-tested** inside OpenThings. Revisions using Bootloader 8 (such as newer `WBS05S`) are not supported by BL6 patches.
