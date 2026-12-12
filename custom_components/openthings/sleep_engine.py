@@ -445,7 +445,30 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         else 0
     )
 
+    sample_sleep_s = len(asleep_samples) * 60
+    summary_light_s = _opt_int(summary.get("sleep_light"))
+    if summary_light_s is None:
+        summary_light_s = _opt_int(events.get("lightsleepduration"))
+    summary_deep_s = _opt_int(summary.get("sleep_deep"))
+    if summary_deep_s is None:
+        summary_deep_s = _opt_int(events.get("deepsleepduration"))
+    summary_rem_s = _opt_int(summary.get("sleep_rem"))
+    if summary_rem_s is None:
+        summary_rem_s = _opt_int(events.get("remsleepduration"))
+    summary_sleep_parts = [v for v in (summary_light_s, summary_deep_s, summary_rem_s) if v is not None and v >= 0]
+    summary_sleep_s = sum(summary_sleep_parts) if summary_sleep_parts else None
+    # If minute samples contain substantially more sleep than the firmware summary
+    # (e.g. a delayed single-part summary uploaded after merging a split night),
+    # ignore the partial summary and derive all metrics from the complete samples.
+    summary_is_partial = bool(
+        sample_sleep_s > 0
+        and summary_sleep_s is not None
+        and summary_sleep_s + 900 < sample_sleep_s
+    )
+
     def _pick_int(*keys: str, min_val: int | None = None) -> int | None:
+        if summary_is_partial:
+            return None
         for src in (events, summary):
             for key in keys:
                 val = _opt_int(src.get(key))
@@ -454,6 +477,8 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         return None
 
     def _pick_float(*keys: str, min_val: float | None = None) -> float | None:
+        if summary_is_partial:
+            return None
         for src in (events, summary):
             for key in keys:
                 val = _opt_float(src.get(key))
@@ -461,10 +486,12 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
                     return val
         return None
 
-    # When minute samples show pre-sleep lounging or false pre-sleep Light flickers,
-    # the firmware's raw activity_summary/night_events totals include that pre-sleep
-    # time as Awake, fake Light sleep, and extra wakeups - derive from samples instead.
-    prefer_samples_for_stages = bool(ordered and (presleep_flicker_count > 0 or is_presleep_lounging))
+    # When minute samples show pre-sleep lounging, false pre-sleep Light flickers,
+    # or a partial single-chunk firmware summary on a merged night, derive stages
+    # and wakeups from minute samples instead of the raw firmware summary.
+    prefer_samples_for_stages = bool(
+        ordered and (presleep_flicker_count > 0 or is_presleep_lounging or summary_is_partial)
+    )
 
     awake_s = None if prefer_samples_for_stages else _opt_int(summary.get("awake"))
     if awake_s is None and not prefer_samples_for_stages:
@@ -1417,23 +1444,28 @@ class SleepEngine:
             "ahi_asleep_sum",
             "ahi_awake_sum",
         )
-        for key in summary_keys:
-            if key in params and params[key] != "":
-                num = _opt_float(params[key])
-                target.activity_summary[key] = (
-                    int(num)
-                    if (num is not None and num.is_integer())
-                    else (num if num is not None else params[key])
-                )
+        is_partial_summary = bool(
+            (first_occ is not None and start_ts is not None and start_ts > first_occ + NEW_NIGHT_GAP_S)
+            or (last_occ is not None and end_ts is not None and end_ts < last_occ - NEW_NIGHT_GAP_S)
+        )
+        if not is_partial_summary:
+            for key in summary_keys:
+                if key in params and params[key] != "":
+                    num = _opt_float(params[key])
+                    target.activity_summary[key] = (
+                        int(num)
+                        if (num is not None and num.is_integer())
+                        else (num if num is not None else params[key])
+                    )
 
-        raw_events = params.get("night_events")
-        if isinstance(raw_events, str) and raw_events.strip().startswith("{"):
-            try:
-                raw_events = json.loads(raw_events)
-            except ValueError:
-                raw_events = None
-        if isinstance(raw_events, dict):
-            target.night_events.update(raw_events)
+            raw_events = params.get("night_events")
+            if isinstance(raw_events, str) and raw_events.strip().startswith("{"):
+                try:
+                    raw_events = json.loads(raw_events)
+                except ValueError:
+                    raw_events = None
+            if isinstance(raw_events, dict):
+                target.night_events.update(raw_events)
 
         if (
             target.completed

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.12
+
+### Fixes
+- **Protect Merged Nights From Partial Firmware Summaries**: Ignores delayed single-chunk `activity_summary` payloads covering only part of a merged overnight session (both on ingest and when loading stored history), deriving complete sleep metrics from the merged minute-level samples instead.
+
 ## 0.3.11
 
 ### Fixes
