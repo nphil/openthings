@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +20,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import BRAND_NAME, DOMAIN, MODEL_WSM02, SIGNAL_DEVICE_NEW, SIGNAL_DEVICE_UPDATE
 from .entity import OpenThingsEntity, register_platform_devices
 from .hub import OpenThingsHub
+from .presence import shared_bed_available, shared_bed_in_bed
 
 PARALLEL_UPDATES = 0
 
@@ -59,6 +61,7 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
     """Live push binary sensor backed by WSM02 sleep engine."""
 
     entity_description: OpenThingsBinaryDescription
+    _expires_when_stale = True
 
     def __init__(
         self,
@@ -93,11 +96,7 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
         if dev.last_seen == 0 and not dev.engine.nights and dev.engine.last_presence_ts == 0:
             if self._restored_state is not None:
                 return self._restored_state == "on"
-            return (
-                False
-                if self.entity_description.snapshot_key in ("in_bed", "asleep", "snoring_active")
-                else None
-            )
+            return None
         snap = self.hub.get_sleep_snapshot(self.mac)
         return bool(snap.get(self.entity_description.snapshot_key, False))
 
@@ -133,7 +132,13 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
 
     @property
     def available(self) -> bool:
-        return len(self._member_macs()) >= 2
+        macs = self._member_macs()
+        devs = [d for d in (self.hub.devices.get(m) for m in macs) if d is not None]
+        if len(devs) != len(macs):
+            return False
+        return shared_bed_available(
+            [(d.last_seen, bool(d.engine.in_bed)) for d in devs], len(macs), time.time()
+        )
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -149,14 +154,10 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
         macs = self._member_macs()
         if len(macs) < 2:
             return None
-        states = [
-            bool(self.hub.devices[m].engine.in_bed)
-            for m in macs
-            if m in self.hub.devices
-        ]
-        if not states:
-            return None
-        return any(states) if self._mode == "anyone" else (len(states) >= 2 and all(states))
+        return shared_bed_in_bed(
+            self._mode,
+            [bool(self.hub.devices[m].engine.in_bed) for m in macs if m in self.hub.devices],
+        )
 
     @callback
     def _subscribe_members(self) -> None:
