@@ -69,6 +69,7 @@ CUDDLE_LOCKOUT_MVT_MEDIAN_MAX = 12.0
 CUDDLE_LOCKOUT_MVT_CALM_MAX = 25
 CUDDLE_LOCKOUT_MVT_CALM_MIN_RATIO = 0.85
 CUDDLE_LOCKOUT_MVT_BURST_MAX = 50
+CUDDLE_LOCKOUT_MVT_COVERAGE_MIN_RATIO = 0.80
 CUDDLE_LOCKOUT_MIC_MEDIAN_MAX = 1200.0
 CUDDLE_LOCKOUT_POST_ASLEEP_WINDOW = 15
 CUDDLE_LOCKOUT_POST_ASLEEP_MIN = 10
@@ -163,8 +164,10 @@ def _should_reassign_snoring(self_s: MinuteSample, partner_s: MinuteSample) -> b
         )
 
     # Fallback when mic_rms is unavailable: require strong breathing + better coupling.
-    s_bp = self_s.breathing_prob or 0
-    p_bp = partner_s.breathing_prob or 0
+    if self_s.breathing_prob is None or partner_s.breathing_prob is None:
+        return False
+    s_bp = self_s.breathing_prob
+    p_bp = partner_s.breathing_prob
     if (
         p_bp >= 40
         and s_bp <= 10
@@ -183,7 +186,9 @@ def _is_partner_motion_burst(self_s: MinuteSample, partner_s: MinuteSample) -> b
     p_mvt = partner_s.mvt_score
     if p_mvt is None or p_mvt < PARTNER_MOTION_MIN_SCORE:
         return False
-    s_mvt = self_s.mvt_score if self_s.mvt_score is not None else 0
+    s_mvt = self_s.mvt_score
+    if s_mvt is None:
+        return False
     if s_mvt > SELF_CALM_MAX_MVT:
         return False
     return float(p_mvt) >= max(float(PARTNER_MOTION_MIN_SCORE), PARTNER_MOTION_RATIO * max(1.0, float(s_mvt)))
@@ -216,7 +221,7 @@ def _is_ghost_bleed_candidate(self_s: MinuteSample, partner_s: MinuteSample) -> 
 
     s_rr = _effective_rr(self_s)
     p_rr = _effective_rr(partner_s)
-    if s_rr is not None and p_rr is not None and abs(s_rr - p_rr) > GHOST_RR_DIFF_MAX:
+    if s_rr is None or p_rr is None or abs(s_rr - p_rr) > GHOST_RR_DIFF_MAX:
         return False
     return True
 
@@ -456,7 +461,12 @@ def _detect_cuddle_hr_lockout_runs(
         idx = e_idx + 1
 
         run_len = e_idx - s_idx + 1
-        if has_hole or run_len < CUDDLE_LOCKOUT_MIN_EPOCHS or run_len > CUDDLE_LOCKOUT_MAX_EPOCHS:
+        run_span_s = ordered[e_idx].t - ordered[s_idx].t + 60
+        if (
+            has_hole
+            or run_len < CUDDLE_LOCKOUT_MIN_EPOCHS
+            or run_span_s > CUDDLE_LOCKOUT_MAX_EPOCHS * 60
+        ):
             continue
         if s_idx == 0 or e_idx >= n - 1:
             continue
@@ -484,7 +494,7 @@ def _detect_cuddle_hr_lockout_runs(
         if p_spread > CUDDLE_LOCKOUT_PRESSURE_SPREAD_MAX_MMHG:
             continue
         mvt_vals = [s.mvt_score for s in interior if s.mvt_score is not None]
-        if not mvt_vals:
+        if not mvt_vals or len(mvt_vals) / len(interior) < CUDDLE_LOCKOUT_MVT_COVERAGE_MIN_RATIO:
             continue
         if (
             statistics.median(mvt_vals) > CUDDLE_LOCKOUT_MVT_MEDIAN_MAX
@@ -500,7 +510,12 @@ def _detect_cuddle_hr_lockout_runs(
             continue
 
         # Gate 6: Directly followed by confirmed sustained sleep.
-        post_slice = ordered[e_idx + 1 : min(n, e_idx + 1 + CUDDLE_LOCKOUT_POST_ASLEEP_WINDOW)]
+        post_deadline = ordered[e_idx].t + CUDDLE_LOCKOUT_POST_ASLEEP_WINDOW * 60
+        post_slice = [
+            s
+            for s in ordered[e_idx + 1 : min(n, e_idx + 1 + CUDDLE_LOCKOUT_POST_ASLEEP_WINDOW)]
+            if s.t <= post_deadline
+        ]
         if (
             not post_slice
             or (post_slice[0].t - ordered[e_idx].t) > NEIGHBOR_MAX_GAP_S
@@ -518,6 +533,8 @@ def _detect_cuddle_hr_lockout_runs(
         pre_occ: list[MinuteSample] = []
         j = pre_anchor
         while j >= 0 and len(pre_occ) < CUDDLE_LOCKOUT_PRE_WINDOW:
+            if (ordered[pre_anchor].t - ordered[j].t) > CUDDLE_LOCKOUT_PRE_WINDOW * 60:
+                break
             if ordered[j].stage != 15:
                 if pre_occ and (pre_occ[-1].t - ordered[j].t) > CUDDLE_MAX_STEP_GAP_S:
                     break
@@ -746,7 +763,9 @@ def fuse_night_session(
                 neigh_hr = [
                     raw_hrs[j]
                     for j in range(max(0, idx - 2), min(len(ordered), idx + 3))
-                    if j != idx and raw_hrs[j] is not None
+                    if j != idx
+                    and raw_hrs[j] is not None
+                    and abs(ordered[j].t - s.t) <= 2 * NEIGHBOR_MAX_GAP_S
                 ]
                 if len(neigh_hr) >= 2:
                     med_hr = statistics.median(neigh_hr)
@@ -758,7 +777,9 @@ def fuse_night_session(
                 neigh_rr = [
                     raw_rrs[j]
                     for j in range(max(0, idx - 2), min(len(ordered), idx + 3))
-                    if j != idx and raw_rrs[j] is not None
+                    if j != idx
+                    and raw_rrs[j] is not None
+                    and abs(ordered[j].t - s.t) <= 2 * NEIGHBOR_MAX_GAP_S
                 ]
                 if len(neigh_rr) >= 2:
                     med_rr = statistics.median(neigh_rr)
@@ -888,8 +909,9 @@ def fuse_night_session(
                     0, int(cloned_events["wakeupduration"]) - smoothed_s
                 )
         if cuddle_lockout_ts:
-            cloned_summary.pop("durationtosleep", None)
-            cloned_events.pop("durationtosleep", None)
+            for k in ("durationtosleep", "wakeupcount"):
+                cloned_summary.pop(k, None)
+                cloned_events.pop(k, None)
         if stage_add_s[0] > 0:
             if _opt_int(cloned_summary.get("awake")) is not None:
                 cloned_summary["awake"] = int(cloned_summary["awake"]) + stage_add_s[0]
@@ -1089,6 +1111,12 @@ def build_fused_snapshot(
             "rem_sleep_minutes": round(m["rem_s"] / 60.0, 1),
             "awake_minutes": round(m["awake_s"] / 60.0, 1),
             "wakeup_count": m["wakeup_count"],
+            "time_to_sleep_minutes": round(m["duration_to_sleep_s"] / 60.0, 1)
+            if m["duration_to_sleep_s"] is not None
+            else None,
+            "time_to_wakeup_minutes": round(m["duration_to_wakeup_s"] / 60.0, 1)
+            if m["duration_to_wakeup_s"] is not None
+            else None,
             "heart_rate": cur_hr if self_engine.in_bed else (cur_hr if cur_hr is not None else m["hr_avg"]),
             "average_heart_rate": m["hr_avg"],
             "minimum_heart_rate": m["hr_min"],

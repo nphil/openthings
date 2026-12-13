@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+### Reliability
+- **Stale mats go unavailable, never stay "in bed"**: a mat silent for more than 45 min while occupied (10 min while empty) turns `In bed`, `Asleep`, `Snoring detected`, `Sleep stage` and the shared-bed sensors `unavailable` instead of freezing their last value. A never-seen mat reports unknown.
+- **Presence ordering**: both upload formats share one rule, explicit bed events win timestamp ties, and delayed historical uploads can no longer take over the live night. Startup restores the newer presence state from the storage mirror.
+- **No lost sleep on restart**: load-time cleanup never deletes minutes containing sleep.
+- **History accuracy**: delayed maintenance summaries go to the night they describe; overnight merging no longer wipes firmware totals when minute data is sparse; rejected sleep attempts are not counted; Regularity only compares with earlier nights (stored scores may shift by a few points once).
+- **Dual-mat fusion**: Rule 5 windows use elapsed time and require movement coverage, recounts wake-ups after recovery, and the live `Time to sleep` sensor now matches the report. Rules 1-3 no longer treat missing breathing or movement data as evidence.
+
 ## 0.3.13
 
 ### Highlights

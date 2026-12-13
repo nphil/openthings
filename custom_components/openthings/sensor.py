@@ -37,6 +37,7 @@ class OpenThingsSensorDescription(SensorEntityDescription):
     value_fn: Callable[[OpenThingsDevice, dict[str, Any]], Any]
     attrs_fn: Callable[[OpenThingsDevice, dict[str, Any]], dict[str, Any] | None] | None = None
     numeric: bool = True
+    expires_when_stale: bool = False
 
 
 def _ts_to_dt(ts: float | int | None) -> datetime | None:
@@ -79,6 +80,7 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         options=["awake", "light", "deep", "rem", "not_in_bed"],
         icon="mdi:bed",
         numeric=False,
+        expires_when_stale=True,
         value_fn=lambda _d, s: s.get("sleep_stage"),
     ),
     OpenThingsSensorDescription(
@@ -458,6 +460,7 @@ class OpenThingsSensor(OpenThingsEntity, SensorEntity):
     ) -> None:
         super().__init__(hub, mac, description.key)
         self.entity_description = description
+        self._expires_when_stale = description.expires_when_stale
 
     @property
     def native_value(self) -> Any:

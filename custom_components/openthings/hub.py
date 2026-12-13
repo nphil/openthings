@@ -71,21 +71,25 @@ from .dual_mat_fusion import (
     build_fused_overview,
     build_fused_snapshot,
 )
+from .presence import mat_is_stale, newer_presence
 from .sleep_engine import SleepEngine, _opt_float, _opt_int
 from .storage import RedundantSleepStore, build_sleep_export
 
 try:
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.dispatcher import async_dispatcher_send
+    from homeassistant.helpers.event import async_track_time_interval
     from homeassistant.helpers.storage import Store
 except ImportError:  # pragma: no cover - allows standalone hub testing
     HomeAssistant = Any  # type: ignore[assignment,misc]
     async_dispatcher_send = None  # type: ignore[assignment]
+    async_track_time_interval = None  # type: ignore[assignment]
     Store = None  # type: ignore[assignment]
 
 _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 WIFI_OTA_TTL_S = 7200
+STALE_CHECK_INTERVAL = timedelta(seconds=60)
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 DEFAULT_HW_SETTINGS: dict[str, bool] = {
     "microphone_snoring": True,
@@ -267,6 +271,8 @@ class OpenThingsHub:
         self._calib_ack_waiters: dict[tuple[str, int], Any] = {}
         self._calib_next_sub_id: int = 1
         self._fusion_snap_cache: dict[str, tuple[tuple[int, str, int], dict[str, Any]]] = {}
+        self._stale_state: dict[str, bool] = {}
+        self._stale_unsub: Callable[[], None] | None = None
         self.ui_settings: dict[str, Any] = dict(DEFAULT_UI_SETTINGS)
         self._storage_loaded: bool = False
         self._archive_save_handle: Any = None
@@ -493,6 +499,23 @@ class OpenThingsHub:
         return build_fused_overview(
             dev.engine, partner.engine, partner.mac, nights=nights
         )
+
+    def is_mat_stale(self, mac: str) -> bool:
+        """True when a sleep mat seen before has stopped reporting (see presence.py)."""
+        dev = self.devices.get(normalize_mac(mac))
+        if dev is None or dev.model != MODEL_WSM02:
+            return False
+        return mat_is_stale(dev.last_seen, bool(dev.engine.in_bed), time.time())
+
+    async def _check_mat_staleness(self, _now: datetime) -> None:
+        """Rewrite entity states when a mat's stale status flips (no packet arrives then)."""
+        for mac, dev in self.devices.items():
+            if dev.model != MODEL_WSM02:
+                continue
+            stale = self.is_mat_stale(mac)
+            if stale != self._stale_state.get(mac, False):
+                self._stale_state[mac] = stale
+                self._notify_update(mac)
 
     def _notify_new(self, mac: str) -> None:
         if self.hass is not None and async_dispatcher_send is not None:
@@ -1290,6 +1313,14 @@ class OpenThingsHub:
                         continue
                     mirror_eng = SleepEngine.from_storage_dict(state["engine"])
                     added = False
+                    presence = newer_presence(
+                        dev.engine.last_presence_ts,
+                        mirror_eng.last_presence_ts,
+                        mirror_eng.in_bed,
+                    )
+                    if presence is not None:
+                        dev.engine.in_bed, dev.engine.last_presence_ts = presence
+                        added = True
                     for nid, mnight in mirror_eng.nights.items():
                         cur_n = dev.engine.nights.get(nid)
                         if cur_n is None or len(mnight.samples) > len(cur_n.samples):
@@ -1430,7 +1461,15 @@ class OpenThingsHub:
             self.lan_host,
         )
 
+        if self.hass is not None and async_track_time_interval is not None:
+            self._stale_unsub = async_track_time_interval(
+                self.hass, self._check_mat_staleness, STALE_CHECK_INTERVAL
+            )
+
     async def async_stop(self) -> None:
+        if self._stale_unsub is not None:
+            self._stale_unsub()
+            self._stale_unsub = None
         for mac in list(self._calib_keepalive_tasks):
             task = self._calib_keepalive_tasks.pop(mac, None)
             if task is not None and not task.done():

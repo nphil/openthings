@@ -21,6 +21,9 @@ class OpenThingsEntity(RestoreEntity):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
+    # True for live presence entities that must read unavailable (never off)
+    # once the mat stops reporting; see presence.mat_is_stale.
+    _expires_when_stale = False
 
     def __init__(self, hub: OpenThingsHub, mac: str, key: str) -> None:
         self.hub = hub
@@ -35,7 +38,9 @@ class OpenThingsEntity(RestoreEntity):
 
     @property
     def available(self) -> bool:
-        return self.mac in self.hub.devices
+        if self.mac not in self.hub.devices:
+            return False
+        return not (self._expires_when_stale and self.hub.is_mat_stale(self.mac))
 
     @property
     def device_info(self) -> DeviceInfo:
