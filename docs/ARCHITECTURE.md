@@ -35,25 +35,36 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
 - **Persistent Sleep Onset & Pre-Sleep Lounging Separation**: Requires at least 15 sustained asleep minutes before marking sleep onset, ignoring brief 2-8 minute false Light-sleep flickers while sitting still watching TV/projector or during pre-sleep activity. Pre-sleep lounging (`> 30 min` before sustained onset) is tracked separately (`pre_sleep_s`) so it does not crush sleep-window efficiency or wakeups.
 - **Pre-Exit Restless Try Reset**: If a short (`< 30 min`) restless Light-only attempt is immediately followed by an extended (`>= 20 min`) out-of-bed break (such as getting up for water or snacks), sleep onset resets past the break while preserving genuine early Deep/REM cycles.
 - **Zero-Sleep Awake Sit-Down Filtering**: Completed or stale daytime sit-downs and mat-adjustment sessions with zero sleep are excluded from sleep history, Weekly Calendar views, and latest-night selection (and pruned automatically once finalized or on load), while an active live `in_bed` awake session remains visible in real time.
-- **Overnight Split Merging**: Adjacent sleep sessions with minute samples separated by `<= 3 hours` within a `<= 14 hour` window are automatically consolidated into one night so mid-night breaks or rolling back onto the mat in the morning do not let a short morning stretch replace the night's score. Daytime naps (`> 3h` gap) and summary-only cloud imports remain separate.
-- **Partial Firmware Summary Protection**: Delayed single-chunk firmware `activity_summary` updates covering only part of a merged night (or reporting substantially less sleep than complete minute-level samples) are ignored in favor of the full minute-sample derivation, and `EVENT_OUT_OF_BED` events hours after a finished night never stretch `end_ts`.
+- **Overnight Split Merging**: Adjacent sleep sessions with minute samples separated by `<= 3 hours` within a `<= 14 hour` window are automatically consolidated into one night so mid-night breaks or rolling back onto the mat in the morning do not let a short morning stretch replace the night's score. Daytime naps (`> 3h` gap) and summary-only cloud imports remain separate. The merge is skipped when either session's firmware sleep total exceeds its minute-sample sleep by more than 15 min, so sparse minute data never wipes a recorded total.
+- **Partial Firmware Summary Protection**: Delayed single-chunk firmware `activity_summary` updates covering only part of a merged night (or reporting substantially less sleep than complete minute-level samples) are ignored in favor of the full minute-sample derivation, and `EVENT_OUT_OF_BED` events hours after a finished night never stretch `end_ts`. Maintenance (type 1) summaries carrying `startdate`/`enddate` are routed to the night they describe and dropped when none matches.
+- **No Rejected Sleep**: When no sustained onset is found, no minutes count as sleep.
+- **Restart Safety**: Load-time cleanup never removes a sample cluster that contains Light/Deep/REM, and never trims the active night while someone is in bed.
+- **Stable Regularity**: The Regularity pillar compares a night only with earlier nights, so stored scores do not change when later nights arrive.
+
+## Live Presence Ordering & Staleness
+
+- **One presence rule for both upload formats** (`/maint` CSV and `storewamhf`): an empty (`stage=15`) row only clears `in_bed` after occupied minutes since the last event or 3 min after it, and an explicit `in_bed`/`out_of_bed` event wins over a sample with the same timestamp.
+- **Delayed historical uploads never become the live night**: a night is only made active when it starts at or after `last_presence_ts - 45 min`.
+- **Stale mats read `unavailable`, never `off`** (`presence.py`): after more than 45 min without contact while occupied (a sleeping WSM02 only reports every 30-33 min) or 10 min while empty, the `In bed`, `Asleep`, `Snoring detected` and `Sleep stage` entities and both shared-bed sensors go unavailable. A 60 s hub timer rewrites state when this flips. Score and history sensors stay available. A never-seen mat reports unknown.
+- **Live sleep latency is a firmware property**: once the mat classifies sleep it uploads only every ~30 min with data ~10 min old, so the live `Asleep` sensor trails the morning report's onset by about 40 min. History is unaffected.
 
 ## Non-Destructive Dual-Mat Cross-Correlation Fusion (`dual_mat_fusion.py`)
 
 When two `WSM02` mats share a `bed_id` (`left` + `right`), `OpenThingsHub` pairs both `SleepEngine` instances read-only at query time, producing fused snapshots, hypnograms, and scores without mutating stored raw `MinuteSample` records:
 
-1. **Rule 1 - Snoring Attribution**: Compares acoustic energy (`mic_rms`) and breathing/coupling tie-breakers during overlapping snoring minutes so snoring is attributed to the primary snorer rather than penalizing both sleepers.
-2. **Rule 2 - Partner-Motion Crosstalk Dampening**: Suppresses isolated 1-minute awake blips and single-epoch HR/RR spikes on a calm sleeper (`mvt_score <= 12`) when the partner has a simultaneous large movement burst (`mvt_score >= 25`, `>= 2.5x` ratio).
-3. **Rule 3 - Ghost Heartbeat Rejection**: Rejects runs (`>= 2` epochs) where a weak/marginal sensor lock mirrors the partner's stronger HR (`<= 1.5 bpm`) and RR (`<= 1.0 rpm`).
+1. **Rule 1 - Snoring Attribution**: Compares acoustic energy (`mic_rms`) and breathing/coupling tie-breakers during overlapping snoring minutes so snoring is attributed to the primary snorer rather than penalizing both sleepers. Without microphone data, snoring is only reassigned when both mats report a breathing probability.
+2. **Rule 2 - Partner-Motion Crosstalk Dampening**: Suppresses isolated 1-minute awake blips and single-epoch HR/RR spikes on a calm sleeper (`mvt_score <= 12`, a missing movement reading is not calm) when the partner has a simultaneous large movement burst (`mvt_score >= 25`, `>= 2.5x` ratio). Spike checks only compare neighbours within 6 min.
+3. **Rule 3 - Ghost Heartbeat Rejection**: Rejects runs (`>= 2` epochs) where a weak/marginal sensor lock mirrors the partner's stronger HR (`<= 1.5 bpm`) and RR (`<= 1.0 rpm`); both mats must report RR for the match.
 4. **Rule 4 - Shared-Bed Partner-Side Drift ("Cuddle Gap") Bridging**: Bridges short continuous empty-mat runs (`2-25 min`, zero `> 5 min` upload holes) when the partner remains in bed and entry/exit pressure shifts mirror in opposite directions (`>= 2.5 mmHg` drop on self while partner rises without dropping below pre-gap baseline).
 5. **Rule 5 - Partner-Cuddle HR-Lockout Recovery**: When a sleeping partner shifts partial weight onto the other mat, dual-body ballistocardiogram interference can blank out HR/RR extraction (`hr=None, rr=None`) and cause firmware to default to `Awake (0)`. Rule 5 recovers these epochs conservatively as `Light (1)` sleep only when **all seven independent physical gates pass**:
-   - Contiguous `stage=0` run of `10-90 min` with lost HR and RR lock and no `> 5 min` upload holes.
+   - Contiguous `stage=0` run spanning `10-90 min` of elapsed time with lost HR and RR lock and no `> 5 min` upload holes.
    - Partner is actively asleep (`stage 1/2/3`) for `>= 80%` of the run (eliminates awake lounging, TV/projector, talking, and intimacy).
    - Mirrored opposite-direction pressure transfer (`>= 3.0 mmHg` UP on self while partner drops `>= 3.0 mmHg` on entry and/or the reverse on exit), proving physical partner weight on the mat.
-   - Flat posture (interior pressure spread `p90 - p10 <= 3.0 mmHg`) and calm movement (interior median `mvt_score <= 12`, `>= 85% <= 25`, max `< 50`).
+   - Flat posture (interior pressure spread `p90 - p10 <= 3.0 mmHg`) and calm movement (movement readings on `>= 80%` of interior minutes, median `mvt_score <= 12`, `>= 85% <= 25`, max `< 50`).
    - Quiet room acoustics when microphone data is present (interior median `mic_rms <= 1200`).
-   - Immediately followed by confirmed sustained sleep (`>= 10` of the next 15 minutes asleep, preventing false recovery before waking up).
-   - Preceded by sleep (`>= 3` asleep epochs) or calm stillness (`>= 70%` of prior 15 occupied minutes with `mvt_score <= 12` and median `<= 6`).
+   - Immediately followed by confirmed sustained sleep (`>= 10` asleep minutes within the 15 minutes after the run, by timestamp).
+   - Preceded by sleep (`>= 3` asleep epochs) or calm stillness (`>= 70%` of occupied minutes in the 15 minutes before the run with `mvt_score <= 12` and median `<= 6`).
+   - When Rule 5 fires, the firmware wake-up count is dropped and recounted from the corrected minutes, and the live `Time to sleep` / `Time to wake up` sensors use the corrected values.
 
 ## Shared-Bed Placement Guidance
 

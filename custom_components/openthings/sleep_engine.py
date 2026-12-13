@@ -386,11 +386,11 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     ordered = [night.samples[t] for t in sorted(night.samples)]
     in_bed_samples = [s for s in ordered if s.stage != 15]
     sleep_start_ts = _find_persistent_sleep_onset(ordered)
-    asleep_samples = [
-        s
-        for s in ordered
-        if s.stage in (1, 2, 3) and (sleep_start_ts is None or s.t >= sleep_start_ts)
-    ]
+    asleep_samples = (
+        []
+        if sleep_start_ts is None
+        else [s for s in ordered if s.stage in (1, 2, 3) and s.t >= sleep_start_ts]
+    )
     sleep_end_ts = asleep_samples[-1].t if asleep_samples else None
     presleep_flicker_count = (
         sum(
@@ -726,7 +726,9 @@ def _regularity_score(night: NightSession, peer_nights: list[NightSession]) -> f
     others = [
         n
         for n in peer_nights
-        if n.night_id != night.night_id and (n.end_ts - n.start_ts) >= 3600
+        if n.night_id != night.night_id
+        and n.start_ts < night.start_ts
+        and (n.end_ts - n.start_ts) >= 3600
     ][-7:]
     if not others:
         return 85.0
@@ -1082,7 +1084,9 @@ class SleepEngine:
             suffix += 1
         night = NightSession(night_id=night_id, start_ts=epoch, end_ts=epoch, in_progress=True)
         self.nights[night_id] = night
-        self._active_night_id = night_id
+        # A delayed upload of an old minute must not become the live night.
+        if epoch >= self.last_presence_ts - NEW_NIGHT_GAP_S:
+            self._active_night_id = night_id
         self._prune_nights()
         return night
 
@@ -1145,6 +1149,26 @@ class SleepEngine:
                     self._recompute_night(night)
         self._bump_rev()
 
+    def _apply_row_presence(self, ts: int, stage: int | None, night: NightSession | None) -> None:
+        """Shared presence rule for sample rows (maint CSV and high-frequency uploads).
+
+        Explicit events win ties: an occupied row must be strictly newer than the
+        last presence timestamp. An empty row only ends the bed session after an
+        occupied sample since the last event, or 3 minutes after it.
+        """
+        if stage in (0, 1, 2, 3):
+            if ts > self.last_presence_ts:
+                self.last_presence_ts = ts
+                self.in_bed = True
+        elif stage == 15 and ts >= self.last_presence_ts:
+            had_occupied_since_event = night is None or any(
+                t >= self.last_presence_ts and t < ts and s.stage != 15
+                for t, s in night.samples.items()
+            )
+            if had_occupied_since_event or ts >= self.last_presence_ts + 180:
+                self.last_presence_ts = ts
+                self.in_bed = False
+
     def ingest_maint_csv(self, csv_text: str) -> int:
         """Ingest 19-column WSM02 maint?action=store&type=4 CSV rows."""
         if not csv_text or not csv_text.strip():
@@ -1154,7 +1178,6 @@ class SleepEngine:
         rows_added = 0
         touched: set[str] = set()
         latest_ts: int = -1
-        latest_in_bed: bool = self.in_bed
 
         for row in reader:
             if not row or len(row) < 12:
@@ -1207,7 +1230,6 @@ class SleepEngine:
 
             if ts > latest_ts:
                 latest_ts = ts
-                latest_in_bed = sample.stage != 15
 
             if sample.stage == 15:
                 existing_night = self._find_existing_real_night_for_ts(ts, max_gap_s=300)
@@ -1217,20 +1239,18 @@ class SleepEngine:
                         existing_night.end_ts = ts
                     existing_night.samples[ts] = sample
                     touched.add(existing_night.night_id)
+                self._apply_row_presence(ts, 15, existing_night)
                 rows_added += 1
                 continue
 
             night = self._ensure_night_for_ts(ts)
             night.samples[ts] = sample
+            self._apply_row_presence(ts, sample.stage, night)
             touched.add(night.night_id)
             rows_added += 1
 
         for nid in touched:
             self._recompute_night(self.nights[nid])
-
-        if latest_ts >= self.last_presence_ts:
-            self.last_presence_ts = latest_ts
-            self.in_bed = latest_in_bed
 
         self._finalize_stale_nights(max(latest_ts, self.last_presence_ts, self.last_idle_ts))
         self._merge_overnight_splits()
@@ -1301,9 +1321,8 @@ class SleepEngine:
                 if is_idle_row:
                     night = self._find_existing_real_night_for_ts(ts, max_gap_s=300)
                     if night is None:
-                        if parsed_fields.get("stage") == 15 and ts >= self.last_presence_ts:
-                            self.last_presence_ts = ts
-                            self.in_bed = False
+                        if parsed_fields.get("stage") == 15:
+                            self._apply_row_presence(ts, 15, None)
                         rows_added += 1
                         continue
                 else:
@@ -1318,21 +1337,9 @@ class SleepEngine:
                     setattr(sample, attr, parsed)
 
                 night.samples[ts] = sample
-                if parsed_fields.get("stage") in (0, 1, 2, 3) and ts >= self.last_presence_ts:
-                    self.last_presence_ts = ts
-                    self.in_bed = True
-                elif (
-                    is_idle_row
-                    and parsed_fields.get("stage") == 15
-                    and ts >= self.last_presence_ts
-                ):
-                    had_occupied_since_event = any(
-                        t >= self.last_presence_ts and t < ts and s.stage != 15
-                        for t, s in night.samples.items()
-                    )
-                    if had_occupied_since_event or ts >= self.last_presence_ts + 180:
-                        self.last_presence_ts = ts
-                        self.in_bed = False
+                stage_val = parsed_fields.get("stage")
+                if stage_val in (0, 1, 2, 3) or (is_idle_row and stage_val == 15):
+                    self._apply_row_presence(ts, stage_val, night)
                 touched.add(night.night_id)
                 rows_added += 1
 
@@ -1485,8 +1492,7 @@ class SleepEngine:
 
     def ingest_maint_summary(self, data_raw: str) -> None:
         """Ingest maint?action=store&type=1 supplementary key/value or JSON fields."""
-        night = self._latest_night()
-        if night is None or not data_raw:
+        if not data_raw:
             return
         parsed: dict[str, Any] = {}
         stripped = data_raw.strip()
@@ -1498,6 +1504,20 @@ class SleepEngine:
             except ValueError:
                 return
         if parsed:
+            night = None
+            start_raw = _opt_int(parsed.get("startdate"))
+            end_raw = _opt_int(parsed.get("enddate"))
+            if start_raw is not None or end_raw is not None:
+                # Route a (possibly delayed) summary to the night it describes.
+                for ref in (start_raw, end_raw):
+                    if ref is not None:
+                        night = self._find_existing_real_night_for_ts(ref, max_gap_s=NEW_NIGHT_GAP_S)
+                        if night is not None:
+                            break
+            else:
+                night = self._latest_night()
+            if night is None:
+                return
             night.activity_summary.update(parsed)
             completed_raw = _opt_int(parsed.get("completed"))
             in_prog_raw = _opt_int(parsed.get("inprogress") or parsed.get("in_progress"))
@@ -1954,6 +1974,7 @@ class SleepEngine:
             if (
                 -300 <= gap_s <= OVERNIGHT_MERGE_MAX_GAP_S
                 and (combined_end - combined_start) <= OVERNIGHT_MERGE_MAX_SPAN_S
+                and not self._merge_would_lose_firmware_totals(prev, nxt)
             ):
                 for ts, sample in nxt.samples.items():
                     if ts not in prev.samples or prev.samples[ts].stage == 15:
@@ -1976,6 +1997,21 @@ class SleepEngine:
             i += 1
         return changed
 
+    @staticmethod
+    def _firmware_sleep_s(night: NightSession) -> int:
+        return sum(
+            _opt_int(night.activity_summary.get(k)) or 0
+            for k in ("sleep_light", "sleep_deep", "sleep_rem")
+        )
+
+    def _merge_would_lose_firmware_totals(self, prev: NightSession, nxt: NightSession) -> bool:
+        """True when merging would discard firmware totals that minute samples cannot replace."""
+        for n in (prev, nxt):
+            minutes_s = 60 * sum(1 for s in n.samples.values() if s.stage in (1, 2, 3))
+            if self._firmware_sleep_s(n) > minutes_s + 15 * 60:
+                return True
+        return False
+
     def _trim_detached_blips(self, night: NightSession) -> bool:
         """Trim brief (<= 20 min) leading/trailing occupied blips separated from the
         main sleep block by >= 90 min of empty bed, plus any stale stage=15 padding."""
@@ -1995,12 +2031,25 @@ class SleepEngine:
         changed = False
         if len(clusters) > 1:
             main_len = max(len(c) for c in clusters)
-            if main_len >= 60:
-                # Drop brief leading/trailing detached blips (<= 20 occupied minutes)
-                while len(clusters) > 1 and len(clusters[0]) <= 20:
+            active = self.in_bed and night is self._latest_night()
+            if main_len >= 60 and not active:
+                # Drop brief leading/trailing detached blips (<= 20 occupied minutes),
+                # never one that holds a Light/Deep/REM sample (raw sleep data).
+                def _has_sleep_sample(cluster: list[int]) -> bool:
+                    return any(night.samples[t].stage in (1, 2, 3) for t in cluster)
+
+                while (
+                    len(clusters) > 1
+                    and len(clusters[0]) <= 20
+                    and not _has_sleep_sample(clusters[0])
+                ):
                     clusters.pop(0)
                     changed = True
-                while len(clusters) > 1 and len(clusters[-1]) <= 20:
+                while (
+                    len(clusters) > 1
+                    and len(clusters[-1]) <= 20
+                    and not _has_sleep_sample(clusters[-1])
+                ):
                     clusters.pop()
                     changed = True
 
