@@ -8,8 +8,8 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.4.0"
-TARGET_YOW_FIRMWARE_VERSION = 104
+VERSION = "0.5.0"
+TARGET_YOW_FIRMWARE_VERSION = 105
 
 DEFAULT_TLS_PORT = 8445
 DEFAULT_HTTP_PORT = 8085
@@ -77,6 +77,13 @@ SLEEP_STAGE_MAP: dict[int, str] = {
 
 EVENT_IN_BED = 74  # WSM02 firmware 0x4a ({"startdate": epoch})
 EVENT_OUT_OF_BED = 75  # WSM02 firmware 0x4b ({"enddate": epoch})
+# Firmware >= 105: the mat's real-time asleep flag, sent only on a change while
+# in bed (epoch = minute timestamp). Mats on <= 104 never send these.
+EVENT_ASLEEP = 76
+EVENT_AWAKE = 77
+SLEEP_PUSH_MIN_FIRMWARE = 105
+ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
+AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
 
 MAX_STORED_NIGHTS = 365
 HA_STORAGE_MIRROR_NIGHTS = 30

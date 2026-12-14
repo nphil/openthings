@@ -289,6 +289,15 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         value_fn=lambda _d, s: s.get("breathing_disturbances"),
     ),
     OpenThingsSensorDescription(
+        key="afib_probability",
+        name="AFib probability",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:heart-flash",
+        value_fn=lambda _d, s: s.get("afib_probability"),
+        attrs_fn=lambda _d, s: {"high_minutes": s.get("afib_high_minutes", 0)},
+    ),
+    OpenThingsSensorDescription(
         key="apnea_hypopnea_index",
         name="Apnea-hypopnea index",
         native_unit_of_measurement="events/h",

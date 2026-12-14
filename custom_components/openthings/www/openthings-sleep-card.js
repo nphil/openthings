@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.4.0";
-import "./openthings-onboarding-wizard.js?v=0.4.0";
+import { OT_BRAND } from "./openthings-brand.js?v=0.5.0";
+import "./openthings-onboarding-wizard.js?v=0.5.0";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -40,6 +40,23 @@ function fmtTime(epoch) {
   if (!epoch || epoch <= 0) return "--:--";
   const d = new Date(Number(epoch) * 1000);
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+// Instant sleep status for one sleeper. Returns null when the data predates the instant-sleep fields
+// (likely_asleep / sleep_signal), so older data renders exactly as before.
+const AFIB_FLAG_PCT = 50;
+function liveSleepState(snap) {
+  if (!snap || (snap.likely_asleep === undefined && snap.sleep_signal === undefined)) return null;
+  if (!snap.in_bed) return { key: "away", label: "Away" };
+  if (snap.asleep) {
+    const ts = Number(snap.asleep_since_ts);
+    return {
+      key: "asleep",
+      label: Number.isFinite(ts) && ts > 0 ? `Asleep since ${fmtTime(ts)}` : "Asleep",
+    };
+  }
+  if (snap.likely_asleep) return { key: "falling", label: "Falling asleep" };
+  return { key: "inbed", label: "In bed" };
 }
 
 function fmtDateShort(epoch) {
@@ -1728,9 +1745,13 @@ export class OpenThingsSleepCard extends HTMLElement {
   _renderHeader(dev, beds) {
     if (this._config.show_header === false) return "";
     const statusPill = dev
-      ? dev.in_bed
-        ? `<span class="ot-live-pill on"><i class="ot-dot-live"></i> In Bed · ${fmtAgo(dev.last_seen)}</span>`
-        : `<span class="ot-live-pill"><i class="ot-dot-live"></i> Out of Bed · fw ${dev.firmware_version ?? "--"} · synced ${fmtAgo(dev.last_seen)}</span>`
+      ? (() => {
+          const live = liveSleepState(this._data?.current);
+          if (dev.in_bed) {
+            return `<span class="ot-live-pill on"><i class="ot-dot-live"></i> ${live ? esc(live.label) : "In Bed"} · ${fmtAgo(dev.last_seen)}</span>`;
+          }
+          return `<span class="ot-live-pill"><i class="ot-dot-live"></i> ${live ? esc(live.label) : "Out of Bed"} · fw ${dev.firmware_version ?? "--"} · synced ${fmtAgo(dev.last_seen)}</span>`;
+        })()
       : `<span class="ot-live-pill">No sleep mat configured yet</span>`;
 
     const bedPills =
@@ -1919,7 +1940,10 @@ export class OpenThingsSleepCard extends HTMLElement {
     const online = Number(member?.last_seen || 0) > 0 || pressVal !== null;
     const snoring = Boolean(inBed && snap?.snoring_active);
     const asleep = Boolean(inBed && (snap?.asleep || stageRaw === "deep" || stageRaw === "rem" || stageRaw === "light"));
-    return { inBed, asleep, snoring, online, stageMeta, hrVal, rrVal, pressVal, pressMmhg, hrDur, rrDur, pressScale };
+    // Live sleep status: only when the mat/backend reports the instant-sleep fields; otherwise unchanged.
+    const live = liveSleepState(snap);
+    const stageMetaOut = live ? { ...stageMeta, label: live.label } : stageMeta;
+    return { inBed, asleep, snoring, online, stageMeta: stageMetaOut, hrVal, rrVal, pressVal, pressMmhg, hrDur, rrDur, pressScale };
   }
 
   _renderSvgMatZone(x, y, w, h, clipId, member, metrics, isSelected, palette) {
@@ -2323,7 +2347,8 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (idx === null || idx < 0 || idx >= (series?.t?.length || 0)) {
       return defaultText;
     }
-    const stLabel = STAGE_META[series.stage[idx]]?.label || "Away";
+    const stLabel =
+      (STAGE_META[series.stage[idx]]?.label || "Away") + (Number(series.estimated?.[idx] || 0) > 0 ? " (estimated)" : "");
     const valNow = valsRaw[idx];
     const unit =
       this._curveMetric === "rr"
@@ -2378,8 +2403,14 @@ export class OpenThingsSleepCard extends HTMLElement {
       const x = (i / len) * W;
       const bandH = stageH / 4;
       const y = stageTop + meta.row * bandH;
-      bars.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw + 0.4).toFixed(1)}" height="${(bandH - 1.5).toFixed(1)}" rx="1.5" fill="${meta.color}" opacity="0.92" />`);
+      const est = Number(series.estimated?.[i] || 0) > 0;
+      bars.push(
+        est
+          ? `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw + 0.4).toFixed(1)}" height="${(bandH - 1.5).toFixed(1)}" rx="1.5" fill="${meta.color}" opacity="0.4" stroke="${meta.color}" stroke-width="0.8" stroke-dasharray="2 1.5" />`
+          : `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw + 0.4).toFixed(1)}" height="${(bandH - 1.5).toFixed(1)}" rx="1.5" fill="${meta.color}" opacity="0.92" />`,
+      );
     }
+    const hasEst = (series.estimated || []).some((v) => Number(v) > 0);
 
     const valsRaw = this._getCurveSeries(series);
     const valid = valsRaw.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number);
@@ -2421,6 +2452,33 @@ export class OpenThingsSleepCard extends HTMLElement {
       return fmtTime(series.t[i]);
     });
 
+    // Minutes where irregular rhythm was flagged: thin marks under the curve, merged into runs.
+    let afibMarks = "";
+    let hasAfibMarks = false;
+    if (Array.isArray(series.afib)) {
+      let runStart = -1;
+      const runs = [];
+      for (let i = 0; i <= len; i++) {
+        const v = i < len ? Number(series.afib[i]) : NaN;
+        const hit = Number.isFinite(v) && v >= AFIB_FLAG_PCT;
+        if (hit && runStart < 0) runStart = i;
+        if (!hit && runStart >= 0) {
+          runs.push([runStart, i]);
+          runStart = -1;
+        }
+      }
+      if (runs.length) {
+        hasAfibMarks = true;
+        afibMarks = runs
+          .map(([a, b]) => {
+            const x = (a / len) * W;
+            const w = Math.max(2, ((b - a) / len) * W);
+            return `<rect x="${x.toFixed(1)}" y="${H - 10}" width="${w.toFixed(1)}" height="6" rx="2" fill="#f59e0b"><title>Irregular rhythm flagged</title></rect>`;
+          })
+          .join("");
+      }
+    }
+
     return `
       <div class="ot-chart-head">
         <div class="ot-seg-inline">
@@ -2435,6 +2493,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         ${bars.join("")}
         <line x1="0" y1="${curveTop - 6}" x2="${W}" y2="${curveTop - 6}" stroke="currentColor" stroke-opacity="0.12" />
         ${curvePath ? `<path d="${curvePath}" fill="none" stroke="${curveColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+        ${afibMarks}
         <line id="ot-scrub-line" x1="${scrubX.toFixed(1)}" y1="4" x2="${scrubX.toFixed(1)}" y2="${H - 4}" stroke="currentColor" stroke-opacity="0.65" stroke-dasharray="3 3" style="visibility:${scrubVis}" />
       </svg>
       <div class="ot-time-axis num">${ticks.map((tk) => `<span>${esc(tk)}</span>`).join("")}</div>
@@ -2443,6 +2502,8 @@ export class OpenThingsSleepCard extends HTMLElement {
         <span><i style="background:#8b5cf6"></i>REM</span>
         <span><i style="background:#0ea5e9"></i>Light</span>
         <span><i style="background:#f59e0b"></i>Awake</span>
+        ${hasEst ? `<span title="Estimated: partner on your mat hid your heartbeat; sleep inferred from stillness"><i style="background:rgba(14,165,233,0.4);outline:1px dashed #0ea5e9;outline-offset:-1px"></i>Estimated</span>` : ""}
+        ${hasAfibMarks ? `<span title="Screening hint from the mat, not a diagnosis"><i style="background:#f59e0b;height:4px;border-radius:2px;align-self:center"></i>Irregular rhythm flagged</span>` : ""}
       </div>
     `;
   }
@@ -2485,6 +2546,11 @@ export class OpenThingsSleepCard extends HTMLElement {
       : "Rest Needed";
 
     const totalSleepMin = activeNight ? activeNight.total_sleep_s / 60 : snap.total_sleep_minutes;
+    const estSleepS = Number((activeNight ? activeNight.estimated_sleep_s : matchingDetail?.estimated_sleep_s) || 0);
+    const estNote =
+      estSleepS >= 60
+        ? `<div class="ot-muted-text num" style="opacity:0.82" title="Estimated: partner on your mat hid your heartbeat; sleep inferred from stillness">includes ${esc(fmtDurMin(estSleepS / 60))} estimated</div>`
+        : "";
     const deepMin = activeNight ? activeNight.deep_s / 60 : snap.deep_sleep_minutes;
     const remMin = activeNight ? activeNight.rem_s / 60 : snap.rem_sleep_minutes;
     const lightMin = activeNight ? activeNight.light_s / 60 : snap.light_sleep_minutes;
@@ -2626,6 +2692,39 @@ export class OpenThingsSleepCard extends HTMLElement {
           }`
         : "";
 
+    const afibSeries = matchingDetail?.series?.afib;
+    const afibSeriesVals = Array.isArray(afibSeries)
+      ? afibSeries.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number)
+      : [];
+    const afibMaxRaw = activeNight?.afib_max;
+    const afibMax =
+      afibMaxRaw !== null && afibMaxRaw !== undefined && Number.isFinite(Number(afibMaxRaw))
+        ? Number(afibMaxRaw)
+        : afibSeriesVals.length
+        ? Math.max(...afibSeriesVals)
+        : null;
+    const afibMinsRaw = activeNight?.afib_high_minutes;
+    const afibMins =
+      afibMinsRaw !== null && afibMinsRaw !== undefined && Number.isFinite(Number(afibMinsRaw))
+        ? Number(afibMinsRaw)
+        : afibSeriesVals.filter((v) => v >= AFIB_FLAG_PCT).length;
+    let rhythmTile = "";
+    if (afibMax !== null) {
+      const flagged = afibMins > 0 || afibMax >= AFIB_FLAG_PCT;
+      rhythmTile = `
+      <section class="ot-rhythm ${flagged ? "is-flagged" : "is-calm"} ${this._isDarkTheme() ? "is-dark" : ""}" title="Screening hint from the mat, not a diagnosis">
+        <div class="ot-rhythm-line">
+          ${svgIco("heart", 14)}
+          <span>${
+            flagged
+              ? `Irregular rhythm flagged for ${esc(afibMins)} min (peak ${Math.round(afibMax)}%)`
+              : "No irregular rhythm signs"
+          }</span>
+        </div>
+        <small>Screening hint from the mat, not a diagnosis</small>
+      </section>`;
+    }
+
     return `
       <div class="ot-night-bar">
         <button
@@ -2662,6 +2761,7 @@ export class OpenThingsSleepCard extends HTMLElement {
               <div class="ot-metric-big num">${fmtDurMin(totalSleepMin)}</div>
               <span class="ot-tier-badge">${esc(scoreTier)}</span>
             </div>
+            ${estNote}
             <div class="ot-muted-text num">${esc(primaryRangeLine)}</div>
             ${bedContextLine ? `<div class="ot-muted-text num" style="opacity:0.82">${esc(bedContextLine)}</div>` : ""}
             <div class="ot-stage-stack" title="Sleep stages: Deep, REM, Light, Awake">
@@ -2711,6 +2811,8 @@ export class OpenThingsSleepCard extends HTMLElement {
           <span>${snoreEp !== null && snoreEp !== undefined ? `${snoreEp} episodes` : "Quiet"} · ${wakeupCount ?? 0} wakeups</span>
         </div>
       </section>
+
+      ${rhythmTile}
 
       <section class="ot-chart-box">${this._renderHypnogramSvg(matchingDetail || detail)}</section>
 
@@ -3299,6 +3401,7 @@ export class OpenThingsSleepCard extends HTMLElement {
             <div><span>Sync Latency</span><strong>${curFull.last_sync_latency_ms ? `${Math.round(curFull.last_sync_latency_ms)} ms` : "--"}</strong></div>
             <div><span>Local Hub</span><strong>${esc(this._deviceList?.hub?.lan_host || "--")}:${esc(this._deviceList?.hub?.tls_port || 8445)}</strong></div>
           </div>
+          ${curFull.supports_sleep_push === false ? `<div class="ot-muted-text">Instant sleep detection needs mat firmware v105</div>` : ""}
           <div class="ot-foot">
             <button class="ot-btn ot-btn-soft" data-action="cmd-ble">Enable BLE Mode (65s)</button>
             <button class="ot-btn ot-btn-soft" data-action="cmd-reboot">Reboot Mat</button>
@@ -4522,6 +4625,15 @@ export class OpenThingsSleepCard extends HTMLElement {
         .ot-kpi small { font-size: 11px; color: var(--ot-muted); font-weight: 600; }
         .ot-kpi strong { font-size: 18px; font-weight: 700; }
         .ot-kpi span { font-size: 11px; color: var(--ot-muted); }
+        .ot-rhythm { display: flex; flex-direction: column; gap: 3px; background: var(--ot-surface); border: 1px solid var(--ot-border); border-radius: 12px; padding: 10px 12px; }
+        .ot-rhythm-line { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+        .ot-rhythm-line svg { flex-shrink: 0; }
+        .ot-rhythm small { font-size: 11px; color: var(--ot-muted); }
+        .ot-rhythm.is-flagged { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.1); }
+        .ot-rhythm.is-flagged .ot-rhythm-line { color: #b45309; }
+        .ot-rhythm.is-calm .ot-rhythm-line { color: #047857; }
+        .ot-rhythm.is-dark.is-flagged .ot-rhythm-line { color: #fbbf24; }
+        .ot-rhythm.is-dark.is-calm .ot-rhythm-line { color: #34d399; }
         .ot-chart-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
         .ot-live-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ot-muted); }
         .ot-dot-live { width: 7px; height: 7px; border-radius: 999px; background: var(--ot-muted); display: inline-block; }

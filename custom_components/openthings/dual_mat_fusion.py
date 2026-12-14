@@ -1072,9 +1072,12 @@ def build_fused_snapshot(
         if (self_engine.in_bed and sample_is_fresh)
         else ("awake" if self_engine.in_bed else "not_in_bed")
     )
-    asleep = bool(
+    # Push-capable mats keep the engine's confirmed/likely asleep values; only
+    # sample-based mats take the fused latest-sample value.
+    sample_asleep = bool(
         self_engine.in_bed and sample_is_fresh and latest_sample is not None and latest_sample.stage in (1, 2, 3)
     )
+    asleep_fields = self_engine._sleep_signal_fields(sample_asleep)
     snoring_now = bool(
         self_engine.in_bed
         and sample_is_fresh
@@ -1095,7 +1098,7 @@ def build_fused_snapshot(
 
     base_snap.update(
         {
-            "asleep": asleep,
+            **asleep_fields,
             "snoring_active": snoring_now,
             "sleep_stage": cur_stage,
             "sleep_score": ws.get("score"),
@@ -1126,9 +1129,21 @@ def build_fused_snapshot(
             "snoring_minutes": round(m["snoring_s"] / 60.0, 1),
             "snoring_episodes": m["snoring_episodes"],
             "hr_dip_pct": m["hr_dip_pct"],
+            "afib_probability": m.get("afib_max"),
+            "afib_high_minutes": m.get("afib_high_minutes", 0),
         }
     )
     return base_snap
+
+
+def _estimated_sleep_ts(view: Any) -> set[int]:
+    """Minutes whose sleep stage was guessed by Rule 4 (gap) or Rule 5 (HR lockout)."""
+    return set(view.cuddle_gap_bridged_ts or ()) | set(view.cuddle_lockout_ts or ())
+
+
+def _estimated_sleep_s(view: Any) -> int:
+    est = _estimated_sleep_ts(view)
+    return 60 * sum(1 for t, s in view.night.samples.items() if t in est and s.stage in (1, 2, 3))
 
 
 def build_fused_night_detail(
@@ -1147,6 +1162,14 @@ def build_fused_night_detail(
     ordered = [fn.samples[t] for t in sorted(fn.samples)]
     m = view.withings_score.get("metrics") or _derive_night_metrics(fn)
     sleep_start_ts = m.get("sleep_start_ts")
+    est_ts = _estimated_sleep_ts(view)
+    stages = [
+        0
+        if (sleep_start_ts is not None and s.t < sleep_start_ts and s.stage in (1, 2, 3))
+        else s.stage
+        for s in ordered
+    ]
+    estimated = [1 if (s.t in est_ts and st in (1, 2, 3)) else 0 for s, st in zip(ordered, stages)]
     return {
         "night_id": fn.night_id,
         "start_ts": fn.start_ts,
@@ -1160,14 +1183,11 @@ def build_fused_night_detail(
         "withings_score": view.withings_score,
         "recovery_score": view.recovery_score,
         "crosstalk": view.crosstalk,
+        "estimated_sleep_s": sum(estimated) * 60,
         "series": {
             "t": [s.t for s in ordered],
-            "stage": [
-                0
-                if (sleep_start_ts is not None and s.t < sleep_start_ts and s.stage in (1, 2, 3))
-                else s.stage
-                for s in ordered
-            ],
+            "stage": stages,
+            "estimated": estimated,
             "hr": [
                 s.hr_filtered
                 if s.hr_filtered is not None
@@ -1195,6 +1215,7 @@ def build_fused_night_detail(
             "press_mean": [s.press_mean for s in ordered],
             "mcu_temp": [s.mcu_temp for s in ordered],
             "mvt_score": [s.mvt_score for s in ordered],
+            "afib": [s.afib_proba for s in ordered],
         },
     }
 
@@ -1229,6 +1250,7 @@ def build_fused_overview(
                 "recovery_pillars": rs.get("pillars"),
                 "recovery_insights": rs.get("insights"),
                 "total_sleep_s": m["total_sleep_s"],
+                "estimated_sleep_s": _estimated_sleep_s(view),
                 "time_in_bed_s": m["time_in_bed_s"],
                 "sleep_start_ts": m.get("sleep_start_ts"),
                 "sleep_end_ts": m.get("sleep_end_ts"),
@@ -1256,6 +1278,8 @@ def build_fused_overview(
                 "snoring_s": m["snoring_s"],
                 "snoring_episodes": m["snoring_episodes"],
                 "ahi": m["ahi"],
+                "afib_max": m.get("afib_max"),
+                "afib_high_minutes": m.get("afib_high_minutes", 0),
                 "crosstalk": view.crosstalk,
             }
         )

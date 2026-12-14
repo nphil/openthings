@@ -47,6 +47,8 @@ from .const import (
     DEFAULT_UDP_PORT,
     DEFAULT_UI_SETTINGS,
     DOMAIN,
+    EVENT_ASLEEP,
+    EVENT_AWAKE,
     EVENT_IN_BED,
     EVENT_OUT_OF_BED,
     HA_STORAGE_MIRROR_NIGHTS,
@@ -58,6 +60,7 @@ from .const import (
     NONCE_HISTORY_LIMIT,
     SCALE_MEASURE_TYPES,
     SIGNAL_DEVICE_NEW,
+    SLEEP_PUSH_MIN_FIRMWARE,
     SIGNAL_DEVICE_UPDATE,
     STORAGE_KEY,
     THERMO_MEASURE_TYPES,
@@ -507,15 +510,30 @@ class OpenThingsHub:
             return False
         return mat_is_stale(dev.last_seen, bool(dev.engine.in_bed), time.time())
 
+    def _tick_sleep(self, dev: OpenThingsDevice) -> bool:
+        """Sync push capability from the firmware version and advance the asleep latch."""
+        if dev.model != MODEL_WSM02:
+            return False
+        dev.engine.set_sleep_push_supported(
+            (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE
+        )
+        return dev.engine.tick(int(time.time()))
+
     async def _check_mat_staleness(self, _now: datetime) -> None:
-        """Rewrite entity states when a mat's stale status flips (no packet arrives then)."""
+        """Rewrite entity states when a mat's stale status flips or its asleep latch
+        confirms (no packet arrives then)."""
         for mac, dev in self.devices.items():
             if dev.model != MODEL_WSM02:
                 continue
+            latch_changed = self._tick_sleep(dev)
             stale = self.is_mat_stale(mac)
             if stale != self._stale_state.get(mac, False):
                 self._stale_state[mac] = stale
                 self._notify_update(mac)
+                if latch_changed:
+                    self._notify_device_and_partner(mac)
+            elif latch_changed:
+                self._notify_device_and_partner(mac)
 
     def _notify_new(self, mac: str) -> None:
         if self.hass is not None and async_dispatcher_send is not None:
@@ -1290,6 +1308,7 @@ class OpenThingsHub:
             dev.last_ip = str(state.get("last_ip", ""))
             dev.last_sync_latency_ms = float(state.get("last_sync_latency_ms", 0.0))
             dev.firmware_version = _opt_int(state.get("firmware_version"))
+            self._tick_sleep(dev)
             dev.bootloader_version = _opt_int(state.get("bootloader_version"))
             if state.get("mfg_id"):
                 dev.mfg_id = str(state["mfg_id"]).strip()
@@ -1602,6 +1621,7 @@ class OpenThingsHub:
             fw = _opt_int(params.get("currentfw"))
             if fw is not None:
                 dev.firmware_version = fw
+                self._tick_sleep(dev)
             if params.get("mfgid"):
                 dev.mfg_id = str(params["mfgid"]).strip()
             sess_model = _opt_int(params.get("model"))
@@ -1715,12 +1735,15 @@ class OpenThingsHub:
         ev_type = _opt_int(params.get("type"))
         epoch = _opt_int(params.get("epoch")) or int(time.time())
         if ev_type is not None:
+            self._tick_sleep(dev)
             dev.engine.ingest_event(ev_type, epoch)
-        ev_label = (
-            "in_bed"
-            if ev_type == EVENT_IN_BED
-            else ("out_of_bed" if ev_type == EVENT_OUT_OF_BED else "telemetry")
-        )
+            self._tick_sleep(dev)
+        ev_label = {
+            EVENT_IN_BED: "in_bed",
+            EVENT_OUT_OF_BED: "out_of_bed",
+            EVENT_ASLEEP: "asleep",
+            EVENT_AWAKE: "awake",
+        }.get(ev_type, "telemetry")
         self._touch_device(dev, request, t0)
         _LOGGER.info(
             "Event ingested mac=%s type=%s (%s) epoch=%s in_bed=%s latency_ms=%.2f",
@@ -1753,6 +1776,7 @@ class OpenThingsHub:
             rows = dev.engine.ingest_maint_csv(data_str)
         elif mtype == 1 and data_str:
             dev.engine.ingest_maint_summary(data_str)
+        self._tick_sleep(dev)
         self._touch_device(dev, request, t0)
         _LOGGER.info(
             "Maint ingested mac=%s type=%s rows=%d in_bed=%s",

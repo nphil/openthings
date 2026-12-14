@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+### New
+- **Instant sleep detection (mat firmware v105)**: the mat now tells Home Assistant the minute it thinks you fell asleep or woke, instead of the data arriving about 40 minutes later. New `Likely asleep` sensor (instant) per mat; `Asleep` now means confirmed (asleep for 10 steady minutes, awake for 5, or out of bed). New shared-bed `Anyone asleep` and `Both asleep` sensors. Mats on older firmware behave as before.
+- **AFib probability**: new sensor and a heart-rhythm line on the Sleep Card ("No irregular rhythm signs" or the flagged minutes). A screening hint from the mat, not a diagnosis.
+- **Sleep Card**: live status per sleeper (Away, In bed, Falling asleep, Asleep since ...), and sleep minutes the software inferred are drawn as "Estimated".
+- **Firmware v105** build, tests and analysis tools (`firmware/wsm02_v105/`, `firmware/tools/fwdis.py`); firmware research documents why live sleep data is late and which mat signals are still unused.
+
 ## 0.4.0
 
 ### Reliability
