@@ -58,6 +58,7 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 FIRMWARE_CANDIDATE_FILENAMES = (
+    "wsm02_yow_105.bin",
     "wsm02_yow_104.bin",
     "wsm02_yow_103.bin",
     "wsm02_yow_latest.bin",

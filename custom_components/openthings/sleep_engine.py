@@ -12,12 +12,17 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .const import (
+    ASLEEP_CONFIRM_S,
+    AWAKE_CONFIRM_S,
+    EVENT_ASLEEP,
+    EVENT_AWAKE,
     EVENT_IN_BED,
     EVENT_OUT_OF_BED,
     MAX_STORED_NIGHTS,
     SLEEP_STAGE_MAP,
 )
 
+AFIB_HIGH_PROBA = 50  # afib_proba (0-100) counted as "high" in asleep minutes
 NEW_NIGHT_GAP_S = 45 * 60
 OVERNIGHT_MERGE_MAX_GAP_S = 3 * 3600
 OVERNIGHT_MERGE_MAX_SPAN_S = 14 * 3600
@@ -656,6 +661,8 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         mvt_avg = round(statistics.fmean(mvt_vals), 1)
 
     mic_vals = [s.mic_rms for s in ordered if s.mic_rms is not None and s.mic_rms >= 0]
+    # Asleep minutes only: awake/handling minutes legitimately spike to 75-99.
+    afib_vals = [s.afib_proba for s in asleep_samples if s.afib_proba is not None]
 
     hrv_rmssd_med = (
         round(statistics.median(rmssd_vals), 1)
@@ -718,6 +725,8 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         "hrv_recovery_delta": hrv_delta,
         "in_bed_minutes": len(in_bed_samples),
         "asleep_minutes": len(asleep_samples),
+        "afib_max": max(afib_vals) if afib_vals else None,
+        "afib_high_minutes": sum(1 for v in afib_vals if v >= AFIB_HIGH_PROBA),
     }
 
 
@@ -940,6 +949,12 @@ class SleepEngine:
         self._rev: int = 0
         self._snapshot_cache_rev: int = -1
         self._snapshot_cache: dict[str, Any] | None = None
+        # Push-based sleep state (firmware >= 105 sends v2/event 76/77).
+        self.push_supported: bool = False
+        self.push_asleep: bool | None = None  # None = no push since last bed exit
+        self.push_ts: int = 0  # epoch of the newest push event (stale-order gate)
+        self.push_since: int = 0  # epoch the current push state started
+        self.asleep_latch: bool = False  # confirmed asleep (debounced)
 
     def _bump_rev(self) -> None:
         self._rev += 1
@@ -1118,6 +1133,9 @@ class SleepEngine:
 
     def ingest_event(self, event_type: int, epoch: int) -> None:
         """Process real-time v2/event presence fire with monotonic epoch gating."""
+        if event_type in (EVENT_ASLEEP, EVENT_AWAKE):
+            self.ingest_sleep_event(event_type == EVENT_ASLEEP, epoch)
+            return
         if event_type not in (EVENT_IN_BED, EVENT_OUT_OF_BED):
             return
         ts = int(epoch)
@@ -1128,6 +1146,8 @@ class SleepEngine:
         self.last_presence_ts = ts
 
         if event_type == EVENT_IN_BED:
+            if not prev_in_bed:
+                self._clear_push_state()
             self.in_bed = True
             gap = ts - prev_ts if prev_ts > 0 else NEW_NIGHT_GAP_S + 1
             force_new = not prev_in_bed and gap >= NEW_NIGHT_GAP_S
@@ -1138,6 +1158,7 @@ class SleepEngine:
             self._recompute_night(night)
         elif event_type == EVENT_OUT_OF_BED:
             self.in_bed = False
+            self._clear_push_state()
             night = self._latest_night()
             if night is not None and ts >= night.start_ts:
                 ref_end = self._last_occupied_ts(night) or night.end_ts
@@ -1148,6 +1169,97 @@ class SleepEngine:
                     night.end_ts = max(night.end_ts, ts)
                     self._recompute_night(night)
         self._bump_rev()
+
+    def set_sleep_push_supported(self, supported: bool) -> None:
+        """Set whether the mat's firmware sends sleep push events."""
+        supported = bool(supported)
+        if supported != self.push_supported:
+            self.push_supported = supported
+            self._bump_rev()
+
+    def _clear_push_state(self) -> None:
+        # push_ts is kept so late, older events are still rejected.
+        self.push_asleep = None
+        self.push_since = 0
+        self.asleep_latch = False
+
+    def ingest_sleep_event(self, asleep: bool, epoch: int) -> None:
+        """Apply a real-time asleep (76) / awake (77) push; older events are ignored."""
+        ts = int(epoch)
+        if ts < self.push_ts or not self.in_bed:
+            return
+        self.push_ts = ts
+        asleep = bool(asleep)
+        if self.push_asleep is not asleep:
+            self.push_asleep = asleep
+            self.push_since = ts
+        self._bump_rev()
+
+    def _heal_push_from_samples(self) -> bool:
+        """Recover a lost push from the newest occupied minute sample."""
+        night = self._latest_night()
+        if night is None or not night.samples:
+            return False
+        s = night.samples[max(night.samples)]
+        if s.stage == 15 or s.t <= self.push_ts or s.t < self.last_presence_ts - 60:
+            return False
+        if s.still_awake == 1:
+            new_state = False
+        elif s.still_awake == 0 and s.stage in (1, 2, 3):
+            new_state = True
+        else:
+            return False
+        self.push_ts = s.t
+        if self.push_asleep is not new_state:
+            self.push_asleep = new_state
+            self.push_since = s.t
+        return True
+
+    def tick(self, now: int) -> bool:
+        """Advance the confirmed-asleep latch; True when anything changed."""
+        if not self.push_supported:
+            return False
+        changed = False
+        if not self.in_bed:
+            if self.push_asleep is not None or self.asleep_latch:
+                self._clear_push_state()
+                changed = True
+        else:
+            changed = self._heal_push_from_samples()
+            if (
+                self.push_asleep is True
+                and not self.asleep_latch
+                and now - self.push_since >= ASLEEP_CONFIRM_S
+            ):
+                self.asleep_latch = True
+                changed = True
+            elif (
+                self.push_asleep is False
+                and self.asleep_latch
+                and now - self.push_since >= AWAKE_CONFIRM_S
+            ):
+                self.asleep_latch = False
+                changed = True
+        if changed:
+            self._bump_rev()
+        return changed
+
+    def _sleep_signal_fields(self, sample_asleep: bool) -> dict[str, Any]:
+        """likely_asleep / asleep / asleep_since_ts / sleep_signal for snapshots."""
+        if not self.push_supported:
+            return {
+                "likely_asleep": bool(sample_asleep),
+                "asleep": bool(sample_asleep),
+                "asleep_since_ts": None,
+                "sleep_signal": "samples",
+            }
+        likely = self.in_bed and self.push_asleep is True
+        return {
+            "likely_asleep": likely,
+            "asleep": self.in_bed and self.asleep_latch,
+            "asleep_since_ts": self.push_since if likely else None,
+            "sleep_signal": "push",
+        }
 
     def _apply_row_presence(self, ts: int, stage: int | None, night: NightSession | None) -> None:
         """Shared presence rule for sample rows (maint CSV and high-frequency uploads).
@@ -1599,6 +1711,11 @@ class SleepEngine:
             snap: dict[str, Any] = {
                 "in_bed": self.in_bed,
                 "asleep": False,
+                "likely_asleep": False,
+                "asleep_since_ts": None,
+                "sleep_signal": "push" if self.push_supported else "samples",
+                "afib_probability": None,
+                "afib_high_minutes": 0,
                 "snoring_active": False,
                 "sleep_stage": "not_in_bed" if not self.in_bed else "awake",
                 "sleep_score": None,
@@ -1637,7 +1754,9 @@ class SleepEngine:
             if (self.in_bed and sample_is_fresh)
             else ("awake" if self.in_bed else "not_in_bed")
         )
-        asleep = self.in_bed and sample_is_fresh and latest_sample.stage in (1, 2, 3)
+        sample_asleep = bool(
+            self.in_bed and sample_is_fresh and latest_sample.stage in (1, 2, 3)
+        )
         snoring_now = bool(
             self.in_bed and sample_is_fresh and (latest_sample.snoring or 0) > 0
         )
@@ -1729,7 +1848,7 @@ class SleepEngine:
         snap = {
             "night_id": night.night_id,
             "in_bed": self.in_bed,
-            "asleep": asleep,
+            **self._sleep_signal_fields(sample_asleep),
             "snoring_active": snoring_now,
             "sleep_stage": cur_stage,
             "sleep_score": ws.get("score"),
@@ -1776,6 +1895,8 @@ class SleepEngine:
             "mat_temperature": temp_level,
             "hr_dip_pct": m["hr_dip_pct"],
             "sample_count": len(night.samples),
+            "afib_probability": m.get("afib_max"),
+            "afib_high_minutes": m.get("afib_high_minutes", 0),
         }
         self._snapshot_cache = snap
         self._snapshot_cache_rev = self._rev
@@ -1830,6 +1951,8 @@ class SleepEngine:
                     "snoring_s": m["snoring_s"],
                     "snoring_episodes": m["snoring_episodes"],
                     "ahi": m["ahi"],
+                    "afib_max": m.get("afib_max"),
+                    "afib_high_minutes": m.get("afib_high_minutes", 0),
                 }
             )
         return {
@@ -1895,6 +2018,7 @@ class SleepEngine:
                 "press_mean": [s.press_mean for s in ordered],
                 "mcu_temp": [s.mcu_temp for s in ordered],
                 "mvt_score": [s.mvt_score for s in ordered],
+                "afib": [s.afib_proba for s in ordered],
             },
         }
 
@@ -1915,6 +2039,10 @@ class SleepEngine:
             "last_idle_ts": self.last_idle_ts,
             "active_night_id": self._active_night_id,
             "next_activity_id": self._next_activity_id,
+            "push_asleep": self.push_asleep,
+            "push_ts": self.push_ts,
+            "push_since": self.push_since,
+            "asleep_latch": self.asleep_latch,
             "nights": [self.nights[nid].to_dict() for nid in ids],
         }
 
@@ -2138,6 +2266,11 @@ class SleepEngine:
         eng.last_idle_ts = int(raw.get("last_idle_ts", 0))
         eng._active_night_id = raw.get("active_night_id")
         eng._next_activity_id = int(raw.get("next_activity_id", 1000))
+        pa = raw.get("push_asleep")
+        eng.push_asleep = None if pa is None else bool(pa)
+        eng.push_ts = int(raw.get("push_ts", 0) or 0)
+        eng.push_since = int(raw.get("push_since", 0) or 0)
+        eng.asleep_latch = bool(raw.get("asleep_latch", False))
         for item in raw.get("nights", []):
             night = NightSession.from_dict(item)
             eng.nights[night.night_id] = night

@@ -1,0 +1,184 @@
+"""Push-based sleep state (firmware >= 105 events 76/77) in the pure engine."""
+
+from __future__ import annotations
+
+from custom_components.openthings.const import (
+    ASLEEP_CONFIRM_S,
+    AWAKE_CONFIRM_S,
+    EVENT_ASLEEP,
+    EVENT_AWAKE,
+    EVENT_IN_BED,
+    EVENT_OUT_OF_BED,
+)
+from custom_components.openthings.sleep_engine import MinuteSample, SleepEngine
+
+T0 = 1_800_000_000
+
+
+def _in_bed(push: bool = True, t: int = T0) -> SleepEngine:
+    eng = SleepEngine()
+    eng.set_sleep_push_supported(push)
+    eng.ingest_event(EVENT_IN_BED, t)
+    return eng
+
+
+def _add_sample(eng: SleepEngine, t: int, stage: int, still_awake: int | None) -> None:
+    night = eng._latest_night()
+    assert night is not None
+    night.samples[t] = MinuteSample(t=t, stage=stage, still_awake=still_awake, hr=60.0, rr=14.0)
+    eng._bump_rev()
+
+
+def test_push_asleep_likely_at_once_confirmed_after_600s() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0 + 120)
+    snap = eng.current_snapshot()
+    assert snap["likely_asleep"] is True
+    assert snap["asleep"] is False
+    assert snap["asleep_since_ts"] == T0 + 120
+    assert snap["sleep_signal"] == "push"
+
+    assert eng.tick(T0 + 120 + ASLEEP_CONFIRM_S - 1) is False
+    assert eng.current_snapshot()["asleep"] is False
+    assert eng.tick(T0 + 120 + ASLEEP_CONFIRM_S) is True
+    snap = eng.current_snapshot()
+    assert snap["asleep"] is True and snap["likely_asleep"] is True
+    assert eng.tick(T0 + 120 + ASLEEP_CONFIRM_S + 60) is False
+
+
+def test_short_false_start_never_confirms() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0 + 60)
+    eng.ingest_event(EVENT_AWAKE, T0 + 60 + 420)
+    eng.tick(T0 + 60 + ASLEEP_CONFIRM_S + 600)
+    snap = eng.current_snapshot()
+    assert snap["asleep"] is False and snap["likely_asleep"] is False
+
+
+def test_awake_push_turns_off_after_300s() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    wake = T0 + 2000
+    eng.ingest_event(EVENT_AWAKE, wake)
+    snap = eng.current_snapshot()
+    assert snap["likely_asleep"] is False
+    assert snap["asleep"] is True  # still latched until 300 s
+    assert snap["asleep_since_ts"] is None
+    assert eng.tick(wake + AWAKE_CONFIRM_S - 1) is False
+    assert eng.tick(wake + AWAKE_CONFIRM_S) is True
+    assert eng.current_snapshot()["asleep"] is False
+
+
+def test_brief_awake_blip_keeps_latch() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    eng.ingest_event(EVENT_AWAKE, T0 + 1000)
+    eng.ingest_event(EVENT_ASLEEP, T0 + 1100)
+    eng.tick(T0 + 1000 + AWAKE_CONFIRM_S + 60)
+    assert eng.current_snapshot()["asleep"] is True
+
+
+def test_bed_exit_clears_at_once() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    assert eng.current_snapshot()["asleep"] is True
+    eng.ingest_event(EVENT_OUT_OF_BED, T0 + 900)
+    snap = eng.current_snapshot()
+    assert snap["asleep"] is False and snap["likely_asleep"] is False
+    assert eng.push_asleep is None
+
+
+def test_stale_order_events_ignored() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_AWAKE, T0 + 600)
+    eng.ingest_event(EVENT_ASLEEP, T0 + 300)  # older than the last event
+    assert eng.push_asleep is False
+    eng.ingest_event(EVENT_ASLEEP, T0 + 900)
+    assert eng.push_asleep is True and eng.push_since == T0 + 900
+    eng.ingest_event(EVENT_ASLEEP, T0 + 960)  # duplicate state keeps its start
+    assert eng.push_since == T0 + 900
+
+
+def test_events_after_bed_exit_do_not_resurrect() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.ingest_event(EVENT_OUT_OF_BED, T0 + 100)
+    eng.ingest_event(EVENT_ASLEEP, T0 + 50)  # older and out of bed
+    eng.tick(T0 + 5000)
+    snap = eng.current_snapshot()
+    assert snap["likely_asleep"] is False and snap["asleep"] is False
+
+
+def test_self_heal_awake_sample() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    assert eng.current_snapshot()["asleep"] is True
+    _add_sample(eng, T0 + 1200, 0, 1)  # the awake push was lost
+    assert eng.tick(T0 + 1200 + 10) is True
+    assert eng.push_asleep is False and eng.push_since == T0 + 1200
+    assert eng.current_snapshot()["likely_asleep"] is False
+    eng.tick(T0 + 1200 + AWAKE_CONFIRM_S)
+    assert eng.current_snapshot()["asleep"] is False
+
+
+def test_self_heal_asleep_sample() -> None:
+    eng = _in_bed()
+    _add_sample(eng, T0 + 600, 1, 0)  # asleep push was lost
+    assert eng.tick(T0 + 700) is True
+    assert eng.push_asleep is True and eng.push_since == T0 + 600
+    assert eng.current_snapshot()["likely_asleep"] is True
+    eng.tick(T0 + 600 + ASLEEP_CONFIRM_S)
+    assert eng.current_snapshot()["asleep"] is True
+
+
+def test_self_heal_ignores_older_samples_and_empty_minutes() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_AWAKE, T0 + 1000)
+    _add_sample(eng, T0 + 900, 2, 0)  # older than the push
+    assert eng.tick(T0 + 1100) is False
+    assert eng.push_asleep is False
+    _add_sample(eng, T0 + 1500, 15, 0)  # empty bed row never counts
+    assert eng.tick(T0 + 1600) is False
+
+
+def test_persistence_round_trip() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0 + 30)
+    eng.tick(T0 + 30 + ASLEEP_CONFIRM_S)
+    clone = SleepEngine.from_storage_dict(eng.to_storage_dict())
+    clone.set_sleep_push_supported(True)
+    assert (clone.push_asleep, clone.push_ts, clone.push_since, clone.asleep_latch) == (
+        True,
+        T0 + 30,
+        T0 + 30,
+        True,
+    )
+    snap = clone.current_snapshot()
+    assert snap["asleep"] is True and snap["asleep_since_ts"] == T0 + 30
+    clone.ingest_event(EVENT_AWAKE, T0 + 10)  # older than the restored push
+    assert clone.push_asleep is True
+
+
+def test_firmware_104_behaves_as_before() -> None:
+    eng = _in_bed(push=False)
+    eng.ingest_event(EVENT_ASLEEP, T0 + 60)  # never sent by <= 104, must not matter
+    assert eng.tick(T0 + 10_000) is False
+    _add_sample(eng, T0 + 120, 2, 0)
+    snap = eng.current_snapshot()
+    assert snap["sleep_signal"] == "samples"
+    assert snap["asleep"] is True and snap["likely_asleep"] is True
+    assert snap["asleep_since_ts"] is None
+    _add_sample(eng, T0 + 180, 0, 1)
+    snap = eng.current_snapshot()
+    assert snap["asleep"] is False and snap["likely_asleep"] is False
+
+
+def test_capability_change_bumps_snapshot() -> None:
+    eng = _in_bed(push=False)
+    assert eng.current_snapshot()["sleep_signal"] == "samples"
+    eng.set_sleep_push_supported(True)
+    assert eng.current_snapshot()["sleep_signal"] == "push"

@@ -20,7 +20,7 @@ const STAGE_INDEX = Object.freeze({
 const CHECK_ORDER = [
   { key: "ble_reachable", label: "Bluetooth Connection" },
   { key: "auth_ready", label: "Device Authorization" },
-  { key: "firmware_file", label: "Local v104 Firmware Image" },
+  { key: "firmware_file", label: "Local v105 Firmware Image" },
   { key: "firmware_ready", label: "Custom Firmware Boot" },
   { key: "wifi_provisioned", label: "2.4 GHz Wi-Fi & Local Target" },
   { key: "hub_registered", label: "Home Assistant Registration" },
@@ -732,8 +732,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   _renderStepDiscover() {
     const fwBadge = this._firmwareReady
-      ? `<span class="ot-pill ot-ok">${svgIcon("check", 14)} ${escHtml(this._firmwareInfo?.filename || "v104")} ready</span>`
-      : `<span class="ot-pill ot-warn">${svgIcon("warn", 14)} Missing wsm02_yow_104.bin</span>`;
+      ? `<span class="ot-pill ot-ok">${svgIcon("check", 14)} ${escHtml(this._firmwareInfo?.filename || "v105")} ready</span>`
+      : `<span class="ot-pill ot-warn">${svgIcon("warn", 14)} Missing wsm02_yow_105.bin</span>`;
     const fwUploadLabel = this._fwUploading ? "Uploading..." : this._firmwareReady ? "Replace .bin" : "Upload .bin";
 
     const listHtml = this._loading
@@ -776,7 +776,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         </div>
         <div class="ot-head-actions">
           ${fwBadge}
-          <label class="ot-btn ot-btn-secondary ot-upload-btn" title="Upload wsm02_yow_104.bin directly into Home Assistant">
+          <label class="ot-btn ot-btn-secondary ot-upload-btn" title="Upload wsm02_yow_105.bin directly into Home Assistant">
             ${svgIcon("upload", 15)} ${fwUploadLabel}
             <input id="ot-fw-upload" type="file" accept=".bin" ${this._fwUploading ? "disabled" : ""} />
           </label>
@@ -784,7 +784,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         </div>
       </div>
       ${this._fwNotice ? `<div class="ot-alert ot-alert-info"><div class="ot-alert-head">${svgIcon("check", 16)} <strong>${escHtml(this._fwNotice)}</strong></div></div>` : ""}
-      ${!this._firmwareReady ? `<p class="ot-muted-text">First-time setup requires a built <code>wsm02_yow_104.bin</code> image. Click <strong>Upload .bin</strong> above or copy it into <code>openthings_firmware/</code>.</p>` : ""}
+      ${!this._firmwareReady ? `<p class="ot-muted-text">First-time setup requires a built <code>wsm02_yow_105.bin</code> image. Click <strong>Upload .bin</strong> above or copy it into <code>openthings_firmware/</code>.</p>` : ""}
       ${listHtml}
       <label class="ot-toggle-line">
         <input id="ot-all-ble" type="checkbox" ${this._includeAllBle ? "checked" : ""} />
@@ -1014,10 +1014,10 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   _formatCkptText(job) {
     if (job.stage === "waiting_reboot") {
-      return `Checkpoint: v${job.target_fw || 104} streamed; verifying reboot...`;
+      return `Checkpoint: v${job.target_fw || 105} streamed; verifying reboot...`;
     }
     if (job.flash_completed && job.stage !== "flashing") {
-      return `Checkpoint: custom v${job.target_fw || 104} firmware verified`;
+      return `Checkpoint: custom v${job.target_fw || 105} firmware verified`;
     }
     return "";
   }

@@ -1,8 +1,14 @@
 # Sleep Dashboard & Fallback Guide
 
-OpenThings bundles and automatically registers `custom:openthings-sleep-card` inside Home Assistant (`<ha>/openthings/openthings-sleep-card.js`), so the main King/Single bed hero, sleep score breakdown, hypnogram, recent trends, onboarding wizard, Withings importer, and Live Placement & Calibration Studio (`UDP 8446` on `fw 104`, with `fw 103` snapshot fallback) work **with zero third-party custom cards installed**.
+OpenThings bundles and automatically registers `custom:openthings-sleep-card` inside Home Assistant (`<ha>/openthings/openthings-sleep-card.js`), so the main King/Single bed hero, sleep score breakdown, hypnogram, recent trends, onboarding wizard, Withings importer, and Live Placement & Calibration Studio (`UDP 8446` on `fw 104` or newer, with `fw 103` snapshot fallback) work **with zero third-party custom cards installed**.
 
-Even without creating any custom dashboard view, every mat creates standard Home Assistant `binary_sensor`, `sensor`, `switch`, and `button` entities (plus shared-bed `anyone_in_bed` / `both_in_bed` occupancy sensors), which render natively on the Device page, Area cards, and standard built-in cards.
+Sleep minutes that dual-mat fusion guessed (partner hid your heartbeat; sleep inferred from stillness) appear dashed and faded in the hypnogram, with an "Estimated" legend entry and an "includes Nm estimated" note beside total sleep. Nights with none look unchanged.
+
+**Live sleep status.** Each sleeper on the bed (both sides of a shared bed) shows one of four plain states under their name and in the header: "Away", "In bed", "Falling asleep" (the mat sees you settling, not yet confirmed) and "Asleep since 2:07 AM" (confirmed after about ten steady minutes; just "Asleep" if the start time is unknown). On mats with firmware older than v105 the card keeps its older stage labels, and Settings > Firmware shows one quiet line: "Instant sleep detection needs mat firmware v105".
+
+**Heart rhythm.** Under the night's heart, breathing and HRV tiles, a calm line reads "No irregular rhythm signs" on a normal night. If the mat flagged an irregular rhythm, an amber line reads "Irregular rhythm flagged for N min (peak P%)" and those minutes are marked as small amber bars under the heart-rate chart. It always carries the note "Screening hint from the mat, not a diagnosis". Nights without rhythm data (older mats or older history) show no heart-rhythm line at all.
+
+Even without creating any custom dashboard view, every mat creates standard Home Assistant `binary_sensor`, `sensor`, `switch`, and `button` entities (plus shared-bed `anyone_in_bed` / `both_in_bed` and `anyone_asleep` / `both_asleep` sensors), which render natively on the Device page, Area cards, and standard built-in cards. For automations use `Asleep` (confirmed) or `Both asleep`; `Likely asleep` is the instant, unconfirmed signal for anything that should react sooner and can be undone.
 
 ---
 

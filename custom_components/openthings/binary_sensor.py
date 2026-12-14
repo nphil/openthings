@@ -17,7 +17,14 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import BRAND_NAME, DOMAIN, MODEL_WSM02, SIGNAL_DEVICE_NEW, SIGNAL_DEVICE_UPDATE
+from .const import (
+    BRAND_NAME,
+    DOMAIN,
+    MODEL_WSM02,
+    SIGNAL_DEVICE_NEW,
+    SIGNAL_DEVICE_UPDATE,
+    SLEEP_PUSH_MIN_FIRMWARE,
+)
 from .entity import OpenThingsEntity, register_platform_devices
 from .hub import OpenThingsHub
 from .presence import shared_bed_available, shared_bed_in_bed
@@ -30,6 +37,7 @@ class OpenThingsBinaryDescription(BinarySensorEntityDescription):
     """Description for one OpenThings mat binary sensor."""
 
     snapshot_key: str
+    requires_sleep_push: bool = False
 
 
 BINARY_DESCRIPTIONS: tuple[OpenThingsBinaryDescription, ...] = (
@@ -46,6 +54,13 @@ BINARY_DESCRIPTIONS: tuple[OpenThingsBinaryDescription, ...] = (
         name="Asleep",
         device_class=BinarySensorDeviceClass.OCCUPANCY,
         icon="mdi:sleep",
+    ),
+    OpenThingsBinaryDescription(
+        key="likely_asleep",
+        snapshot_key="likely_asleep",
+        name="Likely asleep",
+        icon="mdi:sleep",
+        requires_sleep_push=True,
     ),
     OpenThingsBinaryDescription(
         key="snoring_active",
@@ -71,6 +86,15 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
     ) -> None:
         super().__init__(hub, mac, description.key)
         self.entity_description = description
+
+    @property
+    def available(self) -> bool:
+        if not super().available:
+            return False
+        if self.entity_description.requires_sleep_push:
+            dev = self.hub.devices.get(self.mac)
+            return bool(dev and (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE)
+        return True
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
@@ -101,6 +125,9 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
         return bool(snap.get(self.entity_description.snapshot_key, False))
 
 
+_SHARED_KINDS = ("in_bed", "asleep")
+
+
 class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
     """Aggregated occupancy sensor for a shared bed with 2+ mats."""
 
@@ -114,14 +141,20 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
         bed_id: str,
         bed_name: str,
         mode: str,
+        kind: str = "in_bed",
     ) -> None:
         self.hub = hub
         self.bed_id = bed_id
         self._bed_name = bed_name
         self._mode = mode
-        self._attr_unique_id = f"bed_{bed_id}_{mode}_in_bed"
-        self._attr_name = "Anyone in bed" if mode == "anyone" else "Both in bed"
-        self._attr_icon = "mdi:bed" if mode == "anyone" else "mdi:bed-king"
+        self._kind = kind
+        self._attr_unique_id = f"bed_{bed_id}_{mode}_{kind}"
+        if kind == "asleep":
+            self._attr_name = "Anyone asleep" if mode == "anyone" else "Both asleep"
+            self._attr_icon = "mdi:sleep"
+        else:
+            self._attr_name = "Anyone in bed" if mode == "anyone" else "Both in bed"
+            self._attr_icon = "mdi:bed" if mode == "anyone" else "mdi:bed-king"
         self._subscribed_macs: set[str] = set()
 
     def _member_macs(self) -> list[str]:
@@ -154,10 +187,15 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
         macs = self._member_macs()
         if len(macs) < 2:
             return None
-        return shared_bed_in_bed(
-            self._mode,
-            [bool(self.hub.devices[m].engine.in_bed) for m in macs if m in self.hub.devices],
-        )
+        if self._kind == "asleep":
+            states = [
+                bool(self.hub.get_sleep_snapshot(m).get("asleep", False))
+                for m in macs
+                if m in self.hub.devices
+            ]
+        else:
+            states = [bool(self.hub.devices[m].engine.in_bed) for m in macs if m in self.hub.devices]
+        return shared_bed_in_bed(self._mode, states)
 
     @callback
     def _subscribe_members(self) -> None:
@@ -195,12 +233,13 @@ def build_shared_bed_entities(hub: OpenThingsHub) -> list[OpenThingsSharedBedBin
     entities: list[OpenThingsSharedBedBinarySensor] = []
     for bed in hub.list_beds():
         if len(bed["device_macs"]) >= 2:
-            entities.append(
-                OpenThingsSharedBedBinarySensor(hub, bed["bed_id"], bed["bed_name"], "anyone")
-            )
-            entities.append(
-                OpenThingsSharedBedBinarySensor(hub, bed["bed_id"], bed["bed_name"], "both")
-            )
+            for kind in _SHARED_KINDS:
+                for mode in ("anyone", "both"):
+                    entities.append(
+                        OpenThingsSharedBedBinarySensor(
+                            hub, bed["bed_id"], bed["bed_name"], mode, kind
+                        )
+                    )
     return entities
 
 
@@ -229,12 +268,13 @@ async def async_setup_entry(
             bed_id = bed["bed_id"]
             if len(bed["device_macs"]) >= 2 and bed_id not in added_beds:
                 added_beds.add(bed_id)
-                new_entities.append(
-                    OpenThingsSharedBedBinarySensor(hub, bed_id, bed["bed_name"], "anyone")
-                )
-                new_entities.append(
-                    OpenThingsSharedBedBinarySensor(hub, bed_id, bed["bed_name"], "both")
-                )
+                for kind in _SHARED_KINDS:
+                    for mode in ("anyone", "both"):
+                        new_entities.append(
+                            OpenThingsSharedBedBinarySensor(
+                                hub, bed_id, bed["bed_name"], mode, kind
+                            )
+                        )
         if new_entities:
             async_add_entities(new_entities)
 
