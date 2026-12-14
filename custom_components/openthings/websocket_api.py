@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from pathlib import Path
 from typing import Any
 
+from aiohttp import web
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
+from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import (
     area_registry as ar,
@@ -50,6 +53,7 @@ from .const import (
     slugify_bed_id,
 )
 from .debug_streams import SECTION_NAMES
+from .snore_clips import SNORE_CLIPS_MIN_FIRMWARE, valid_epoch
 from .importers import (
     async_discover_sleep_sources,
     async_import_from_ha_withings,
@@ -201,6 +205,9 @@ def _serialize_device_summary(
         "bed_side": dev.bed_side,
         "firmware_version": dev.firmware_version,
         "supports_live_calibration": dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104,
+        "supports_snore_clips": dev.model == MODEL_WSM02
+        and (dev.firmware_version or 0) >= SNORE_CLIPS_MIN_FIRMWARE,
+        "snore_clip_count": hub.snore_clip_count(dev.mac) if hub is not None else 0,
         "supports_sleep_push": dev.model == MODEL_WSM02
         and (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE,
         "sleep_push_evidence": dict(getattr(dev, "sleep_push_evidence", {}) or {}),
@@ -927,6 +934,7 @@ async def ws_update_bed_assignment(
                 "apnea_detection",
                 "high_frequency_sync",
                 "debug_streams",
+                "snore_clips",
             ]
         ),
         vol.Required("value"): bool,
@@ -1000,6 +1008,110 @@ async def ws_get_debug_streams(
             "sections": sections,
         },
     )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/list_snore_clips",
+        vol.Required("mac"): str,
+        vol.Optional("start_ts"): int,
+        vol.Optional("end_ts"): int,
+    }
+)
+@websocket_api.async_response
+async def ws_list_snore_clips(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Stored snoring clips of one mat (admin only): epoch, duration_s, aborted, size."""
+    hub, _entry = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    norm_mac = normalize_mac(msg["mac"])
+    if norm_mac not in hub.devices:
+        connection.send_error(msg["id"], "not_found", f"Unknown device: {norm_mac}")
+        return
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "mac": norm_mac,
+            "clips": hub.list_snore_clips(norm_mac, msg.get("start_ts"), msg.get("end_ts")),
+        },
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/delete_snore_clips",
+        vol.Required("mac"): str,
+        vol.Optional("epoch"): int,
+    }
+)
+@websocket_api.async_response
+async def ws_delete_snore_clips(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Delete one stored clip (`epoch`) or every clip of the mat (admin only)."""
+    hub, _entry = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    norm_mac = normalize_mac(msg["mac"])
+    if norm_mac not in hub.devices:
+        connection.send_error(msg["id"], "not_found", f"Unknown device: {norm_mac}")
+        return
+    epoch = msg.get("epoch")
+    if epoch is not None:
+        try:
+            epoch = valid_epoch(epoch)
+        except ValueError:
+            connection.send_error(msg["id"], "invalid_format", "Invalid clip time")
+            return
+    deleted = await hub.async_delete_snore_clips(norm_mac, epoch)
+    connection.send_result(msg["id"], {"ok": True, "mac": norm_mac, "deleted": deleted})
+
+
+_CLIP_URL_MAC_RE = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}|[0-9a-fA-F]{12}")
+_CLIP_URL_EPOCH_RE = re.compile(r"\d{1,10}")
+
+
+class OpenThingsSnoreClipView(HomeAssistantView):
+    """One stored snoring clip as audio/wav. Admin only; the path is validated strictly."""
+
+    url = f"/api/{DOMAIN}/snore_clip/{{mac}}/{{epoch}}"
+    name = f"api:{DOMAIN}:snore_clip"
+    requires_auth = True
+
+    async def get(self, request: web.Request, mac: str, epoch: str) -> web.Response:
+        user = request.get("hass_user")
+        if user is None or not user.is_admin:
+            return web.Response(status=403)
+        if not _CLIP_URL_MAC_RE.fullmatch(mac) or not _CLIP_URL_EPOCH_RE.fullmatch(epoch):
+            return web.Response(status=400)
+        hub, _entry = _get_hub_and_entry(request.app["hass"])
+        if hub is None:
+            return web.Response(status=503)
+        norm_mac = normalize_mac(mac)
+        if norm_mac not in hub.devices:
+            return web.Response(status=404)
+        try:
+            wav = await hub.async_read_snore_clip(norm_mac, valid_epoch(epoch))
+        except ValueError:
+            return web.Response(status=400)
+        if wav is None:
+            return web.Response(status=404)
+        return web.Response(
+            body=wav,
+            content_type="audio/wav",
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 @websocket_api.websocket_command(
@@ -1335,6 +1447,8 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_get_sleep_history,
         ws_get_night_detail,
         ws_get_debug_streams,
+        ws_list_snore_clips,
+        ws_delete_snore_clips,
         ws_list_devices,
         ws_ping_device,
         ws_ble_discover,
@@ -1360,3 +1474,5 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_record_live_stream,
     ):
         websocket_api.async_register_command(hass, cmd)
+    if getattr(hass, "http", None) is not None:
+        hass.http.register_view(OpenThingsSnoreClipView())

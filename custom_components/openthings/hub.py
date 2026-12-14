@@ -88,6 +88,12 @@ from .sleep_engine import (
     compute_withings_score,
 )
 from .storage import DebugStreamStore, RedundantSleepStore, build_sleep_export
+from .snore_clips import (
+    KEEP_SECONDS as CLIP_KEEP_SECONDS,
+    MAGIC as CLIP_MAGIC,
+    SNORE_CLIPS_MIN_FIRMWARE,
+    SnoreClipStore,
+)
 
 try:
     from homeassistant.core import HomeAssistant
@@ -111,6 +117,7 @@ DEFAULT_HW_SETTINGS: dict[str, bool] = {
     "apnea_detection": True,
     "high_frequency_sync": True,
     "debug_streams": False,
+    "snore_clips": False,
 }
 
 
@@ -316,6 +323,9 @@ class OpenThingsHub:
         self._nonces: deque[str] = deque(maxlen=NONCE_HISTORY_LIMIT)
         self._sessions: dict[str, str] = {}
         self._pending_cmds: dict[str, str] = {}
+        # One-shot `clips_on` / `clips_off` per mat; kept apart from `_pending_cmds` so it
+        # never replaces (or is replaced by) reboot/ble/live. Delivered on the next response.
+        self._pending_clips: dict[str, str] = {}
         self._wifi_ota: dict[str, dict[str, Any]] = {}
         # MACs whose hardware settings changed since their last session (in-memory only).
         self._settings_refresh: set[str] = set()
@@ -359,6 +369,16 @@ class OpenThingsHub:
             else None
         )
         self._debug_locks: dict[str, asyncio.Lock] = {}
+        # Opt-in snoring audio clips (WSM02 v107+): the store does disk I/O in the executor,
+        # the index is the in-memory list the event loop reads ({mac: [{epoch, duration_s, ...}]}).
+        self._clip_store: SnoreClipStore | None = (
+            SnoreClipStore(Path(hass.config.path("openthings_data")) / "snore_clips")
+            if hass is not None
+            else None
+        )
+        self._clip_index: dict[str, list[dict[str, Any]]] = {}
+        self._clip_locks: dict[str, asyncio.Lock] = {}
+        self._clip_purge_at: float = time.monotonic()
         # In-memory night-detail view of each mat's debug file ({mac: {NAME: {ts: row}}}),
         # replaced wholesale (never edited in place) so reads on the event loop never touch disk.
         self._debug_rows: dict[str, dict[str, dict[int, dict[str, int]]]] = {}
@@ -558,6 +578,16 @@ class OpenThingsHub:
     def get_night_detail(
         self, mac: str, night_id: str | None = None
     ) -> dict[str, Any] | None:
+        """Night detail, plus the snoring clips recorded inside the night (key only when any)."""
+        result = self._night_detail_with_streams(mac, night_id)
+        if result is None:
+            return None
+        clips = self._clips_in_night(normalize_mac(mac), result)
+        return {**result, "snore_clips": clips} if clips else result
+
+    def _night_detail_with_streams(
+        self, mac: str, night_id: str | None = None
+    ) -> dict[str, Any] | None:
         """Return night time-series detail, applying dual-mat fusion on shared beds."""
         norm = normalize_mac(mac)
         dev = self.devices.get(norm)
@@ -744,6 +774,7 @@ class OpenThingsHub:
                     self._notify_device_and_partner(mac)
             elif latch_changed:
                 self._notify_device_and_partner(mac)
+        await self._purge_snore_clips_if_due()
 
     def _notify_new(self, mac: str) -> None:
         if self.hass is not None and async_dispatcher_send is not None:
@@ -1431,7 +1462,7 @@ class OpenThingsHub:
         if dev is None:
             return None
         headers: dict[str, str] = {}
-        cmd = self._pending_cmds.pop(dev.mac, None)
+        cmd = self._pending_cmds.pop(dev.mac, None) or self._pending_clips.pop(dev.mac, None)
         if not cmd and self._calib_subs.get(dev.mac):
             meta = self._calib_rx_meta.get(dev.mac) or {}
             last_rx = float(meta.get("last_rx_monotonic", 0.0))
@@ -1713,15 +1744,170 @@ class OpenThingsHub:
         dev = self.devices.get(normalize_mac(mac))
         if dev is None:
             return
-        if dev.hardware_settings.get(key) != bool(value):
+        changed = dev.hardware_settings.get(key) != bool(value)
+        if changed:
             self._settings_refresh.add(dev.mac)
         dev.hardware_settings[key] = bool(value)
+        if changed and key in ("snore_clips", "microphone_snoring"):
+            self._queue_clips_command(dev)
         self._notify_update(dev.mac)
         self._schedule_save()
+
+    # -- opt-in snoring audio clips (see snore_clips.py and docs/ARCHITECTURE.md) --
+
+    @staticmethod
+    def supports_snore_clips(dev: OpenThingsDevice) -> bool:
+        return (
+            dev.model == MODEL_WSM02
+            and (dev.firmware_version or 0) >= SNORE_CLIPS_MIN_FIRMWARE
+        )
+
+    @staticmethod
+    def _clips_allowed(dev: OpenThingsDevice) -> bool:
+        """Clips need both their own setting and the snoring microphone (the master kill)."""
+        hw = dev.hardware_settings
+        return bool(hw.get("snore_clips", False)) and bool(hw.get("microphone_snoring", True))
+
+    def _queue_clips_command(self, dev: OpenThingsDevice) -> None:
+        """Queue the mat's current clips state for its next response (v107+ only)."""
+        if not self.supports_snore_clips(dev):
+            return
+        cmd = "clips_on" if self._clips_allowed(dev) else "clips_off"
+        self._pending_clips[dev.mac] = cmd
+        _LOGGER.debug("Queued remote command mac=%s cmd=%s", dev.mac, cmd)
+
+    def snore_clip_count(self, mac: str) -> int:
+        return len(self._live_clips(normalize_mac(mac)))
+
+    def _live_clips(self, mac: str) -> list[dict[str, Any]]:
+        """Indexed clips of a mat that are still inside the retention time."""
+        keep = self._clip_store.keep_seconds if self._clip_store else CLIP_KEEP_SECONDS
+        cutoff = int(time.time()) - keep
+        return [c for c in self._clip_index.get(mac, ()) if c["epoch"] >= cutoff]
+
+    def list_snore_clips(
+        self, mac: str, start_ts: int | None = None, end_ts: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Clips of one mat (oldest first), optionally limited to a time range (inclusive)."""
+        return [
+            dict(c)
+            for c in self._live_clips(normalize_mac(mac))
+            if (start_ts is None or c["epoch"] >= start_ts)
+            and (end_ts is None or c["epoch"] <= end_ts)
+        ]
+
+    def _clips_in_night(self, mac: str, detail: dict[str, Any]) -> list[dict[str, Any]]:
+        """Clips that start inside one night's window, as `{epoch, duration_s}`."""
+        if not self._clip_index.get(mac):
+            return []
+        t = detail.get("series", {}).get("t") or []
+        start = detail.get("start_ts")
+        if start is None and t:
+            start = t[0]
+        end = detail.get("end_ts")
+        if end is None and t:
+            end = t[-1] + 60
+        if start is None or end is None:
+            return []
+        return [
+            {"epoch": c["epoch"], "duration_s": c["duration_s"]}
+            for c in self._live_clips(mac)
+            if start <= c["epoch"] <= end
+        ]
+
+    async def _load_snore_clips(self) -> None:
+        """Startup: apply retention to every stored clip folder and build the index."""
+        store = self._clip_store
+        if store is None:
+            return
+        try:
+            by_key = await self._run_blocking(store.load_all_sync, int(time.time()))
+        except Exception:  # noqa: BLE001 - clips are optional; never block startup
+            _LOGGER.warning("Could not load snoring clips", exc_info=True)
+            return
+        for mac in self.devices:
+            clips = by_key.get(mac.replace(":", ""))
+            if clips:
+                self._clip_index[mac] = clips
+
+    async def _purge_snore_clips_if_due(self) -> None:
+        """Hourly retention pass, so clips expire even when no new clip ever arrives."""
+        store = self._clip_store
+        if store is None or time.monotonic() - self._clip_purge_at < 3600:
+            return
+        self._clip_purge_at = time.monotonic()
+        for mac in list(self._clip_index):
+            try:
+                async with self._clip_locks.setdefault(mac, asyncio.Lock()):
+                    self._clip_index[mac] = await self._run_blocking(
+                        store.purge_sync, mac, int(time.time())
+                    )
+            except Exception:  # noqa: BLE001
+                _LOGGER.warning("Snoring clip retention pass failed mac=%s", mac, exc_info=True)
+
+    async def _handle_clip_upload(self, dev: OpenThingsDevice, body: bytes) -> None:
+        """Store one uploaded clip, or drop it. Never raises and never logs the contents."""
+        store = self._clip_store
+        if store is None or not self._clips_allowed(dev):
+            _LOGGER.info(
+                "Snoring clip acknowledged and dropped mac=%s bytes=%d (clips=%s, microphone=%s)",
+                dev.mac,
+                len(body),
+                dev.hardware_settings.get("snore_clips", False),
+                dev.hardware_settings.get("microphone_snoring", True),
+            )
+            return
+        try:
+            async with self._clip_locks.setdefault(dev.mac, asyncio.Lock()):
+                result = await self._run_blocking(
+                    store.ingest_sync, dev.mac, body, int(time.time())
+                )
+        except Exception:  # noqa: BLE001 - the mat must still get status 0
+            _LOGGER.warning(
+                "Snoring clip mac=%s bytes=%d could not be stored",
+                dev.mac,
+                len(body),
+                exc_info=True,
+            )
+            return
+        self._clip_index[dev.mac] = result["index"]
+        if result["stored"]:
+            _LOGGER.info("Snoring clip stored mac=%s bytes=%d", dev.mac, len(body))
+            self._notify_update(dev.mac)
+        else:
+            _LOGGER.warning(
+                "Snoring clip rejected mac=%s bytes=%d: %s",
+                dev.mac,
+                len(body),
+                result["reason"],
+            )
+
+    async def async_delete_snore_clips(self, mac: str, epoch: int | None = None) -> int:
+        """Delete one clip or all clips of a mat; returns how many files were removed."""
+        store = self._clip_store
+        norm = normalize_mac(mac)
+        if store is None:
+            return 0
+        async with self._clip_locks.setdefault(norm, asyncio.Lock()):
+            result = await self._run_blocking(store.delete_sync, norm, epoch)
+        self._clip_index[norm] = result["index"]
+        self._notify_update(norm)
+        return int(result["deleted"])
+
+    async def async_read_snore_clip(self, mac: str, epoch: int) -> bytes | None:
+        """WAV bytes of one stored clip (None when it is gone or past retention)."""
+        store = self._clip_store
+        if store is None:
+            return None
+        norm = normalize_mac(mac)
+        if not any(c["epoch"] == epoch for c in self._live_clips(norm)):
+            return None
+        return await self._run_blocking(store.read_wav_sync, norm, epoch)
 
     async def async_start(self) -> None:
         await self.async_load_storage()
         await self._load_debug_rows()
+        await self._load_snore_clips()
 
         if self.hass is not None:
             ssl_ctx = await self.hass.async_add_executor_job(
@@ -1946,6 +2132,7 @@ class OpenThingsHub:
             self._touch_device(dev, request, t0)
 
             self._settings_refresh.discard(dev.mac)
+            self._queue_clips_command(dev)
             hw = dev.hardware_settings
             syp_obj: dict[str, Any] = {"utc": int(time.time())}
             staged = self._wifi_ota.get(dev.mac)
@@ -2131,7 +2318,9 @@ class OpenThingsHub:
 
         mtype = _opt_int(request.query.get("type"))
         body = await request.read()
-        if (
+        if mtype == 9 and body[:4] == CLIP_MAGIC:
+            await self._handle_clip_upload(dev, body)
+        elif (
             mtype == 4
             and dev.hardware_settings.get("debug_streams", False)
             and self._debug_store is not None
