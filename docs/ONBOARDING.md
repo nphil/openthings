@@ -4,36 +4,42 @@ OpenThings provides a frictionless Bluetooth onboarding wizard directly inside t
 
 ## 1. Prerequisites
 
-> **Tested Hardware Scope:** End-to-end BLE onboarding, automated `v103` custom firmware flashing, and local HTTPS sync have been **tested and verified only on Withings Sleep / Sleep Analyzer (`WSM02`, model `63`, Bootloader 6)** hardware.
+> **Tested Hardware Scope:** End-to-end BLE onboarding, automated custom firmware flashing (`v103` to `v105`), and local HTTPS sync have been **tested and verified only on Withings Sleep / Sleep Analyzer (`WSM02`, model `63`, Bootloader 6)** hardware.
 
 - **Home Assistant Bluetooth Integration**: Built-in/USB Bluetooth adapter configured in Home Assistant, or an optional ESPHome Bluetooth Proxy (`active: true`) within room range of the mat.
 - **2.4 GHz Wi-Fi SSID**: Withings WSM02 hardware only supports 2.4 GHz 802.11b/g/n networks (do not select a 5 GHz-only SSID).
 - **Local Network Reachability**: Your Home Assistant LAN IP and ports `8445` (HTTPS) / `8085` (HTTP) must be reachable from the mat's Wi-Fi subnet (if using Home Assistant Container/Docker, use `network_mode: host` or publish both ports).
-- **Custom Firmware Image (`wsm02_yow_103.bin`)**:
-  Only needed when flashing a stock mat for the first time (mats already running `fw >= 103` skip flashing automatically).
+- **Custom Firmware Image (`wsm02_yow_105.bin`)**:
+  Only needed when flashing a stock mat for the first time (mats already running the custom firmware skip flashing automatically). `v105` is the current image; `v104` and `v103` builds are still accepted.
 
-### Building `wsm02_yow_103.bin` from Your Stock Backup
+### Building `wsm02_yow_105.bin` from Your Stock Backup
 
-For copyright hygiene, proprietary stock firmware binaries are not bundled in this repository. With `python3` and `zig` (0.13+) installed, build the patched image locally from your own WSM02 v6201 stock firmware dump (`WSM2` header):
+For copyright hygiene, proprietary stock firmware binaries are not bundled in this repository. With Python 3.12+, `zig`, `capstone` and `pyelftools` installed, build the patched image locally from your own WSM02 v6201 stock firmware dump (914,360 bytes; the file starts with its own length, not a text marker):
 
 ```bash
-python3 firmware/wsm02_v103/build.py \
-  --stock /path/to/wsm02_6201_stock.bin \
-  --recipe firmware/wsm02_v103/wsm02_yow_103.recipe.json \
-  --out /path/to/wsm02_yow_103.bin
+python3 firmware/wsm02_v105/build.py \
+  --source /path/to/wsm02_6201_stock.bin \
+  --output /path/to/wsm02_yow_105.bin
 ```
 
-Click **Upload .bin** right inside Step 1 (**Find Mat**) of the OpenThings Setup Wizard to upload `wsm02_yow_103.bin` directly from your browser, or copy it into your Home Assistant configuration directory at:
+Click **Upload .bin** right inside Step 1 (**Find Mat**) of the OpenThings Setup Wizard to upload `wsm02_yow_105.bin` directly from your browser (admin only; `POST /api/openthings/upload_firmware`, multipart field `file`), or copy it into your Home Assistant configuration directory at:
 
 ```text
-<ha_config>/openthings_firmware/wsm02_yow_103.bin
+<ha_config>/openthings_firmware/wsm02_yow_105.bin
 ```
 
-You can also verify the patch against the included ARM Unicorn emulator suite:
+You can also verify the patch against the included ARM Unicorn emulator suite (also needs `unicorn`):
 
 ```bash
-WSM02_STOCK_PATH=/path/to/wsm02_6201_stock.bin python3 firmware/wsm02_v103/test_v101.py
+WSM02_STOCK_PATH=/path/to/wsm02_6201_stock.bin python3 firmware/wsm02_v105/test_v105.py
 ```
+
+### Updating a Mat That Is Already Set Up (Wi-Fi, no Bluetooth, no reset)
+
+1. Put the new image on Home Assistant (upload or copy, as above). Do it with the bed empty: the mat reboots at the end.
+2. Call the service `openthings.stage_wifi_ota` with the mat's `mac` (optional `firmware_path` inside `openthings_firmware/`, optional `sha256` to pin the exact image). With no path it takes the newest local image.
+3. On its next check-in (within about 2 minutes on an empty bed) the mat is told to reopen its session, downloads the image in chunks from the hub's `/fw/<token>` endpoint, verifies it and reboots. Bootloader 6 only switches to an image whose checksums validate, so a broken download leaves the old firmware running.
+4. Confirm: the mat's device page (and `openthings/list_devices`) shows the new firmware version, and `In bed` keeps updating. Update one mat first and watch a night before doing the next.
 
 ## 2. Two Onboarding Paths
 
@@ -41,19 +47,19 @@ Click **+ Add Mat** on the OpenThings Sleep Card header (or click an empty `+ Pa
 
 ### Path A: Factory-New or 5-Second Pinhole Reset (Recommended)
 1. Hold the mat's side reset pinhole with a paperclip for **5 seconds** until the LED blinks (or plug in a factory-new mat).
-2. Select the mat in **Find Mat**. OpenThings probes in `NOAUTH` factory mode, reads its hardware `secret` over BLE (`WPP 0x0101`), flashes `wsm02_yow_103.bin` (`0x0401..0x0403`), and lets the mat automatically reboot right back into `NOAUTH` with **zero USB replugging**.
+2. Select the mat in **Find Mat**. OpenThings probes in `NOAUTH` factory mode, reads its hardware `secret` over BLE (`WPP 0x0101`), flashes the custom firmware image (`0x0401..0x0403`), and lets the mat automatically reboot right back into `NOAUTH` with **zero USB replugging**.
 3. Choose bed placement & enter Wi-Fi credentials. OpenThings writes your hub host (`WPP 0x0170`) and Wi-Fi (`WPP 0x0103`), verifies Wi-Fi saved cleanly, generates a fresh local `kl_secret` (`WPP 0x0134`), clears factory mode (`WPP 0x0113`), and reboots (`WPP 0x0151`).
 
 ### Path B: Already-Paired Mat (Keep Existing Pairing)
 If you prefer not to reset the mat:
 1. Select Option B during Pre-flight and paste the mat's 32-char hex `kl_secret`.
-2. OpenThings flashes `wsm02_yow_103.bin` over authenticated BLE and pauses at a clear **"Unplug and replug USB power"** checkpoint.
+2. OpenThings flashes the custom firmware image over authenticated BLE and pauses at a clear **"Unplug and replug USB power"** checkpoint.
 3. Power-cycle the mat, click **Continue**, and OpenThings finishes provisioning without wiping your existing credentials.
 
 ## 3. Shared King Bed vs Separate Bed
 
 During **Placement & Wi-Fi**:
-- **Same bed (Shared Left/Right)**: Links the new mat to an existing bed (`bed_id` / `bed_name`), sets `bed_side` (`left` or `right`), automatically updates a `single` partner to the opposite side without touching the partner's secrets or entity IDs, copies the Home Assistant Area, and automatically unlocks **`Anyone in bed`** and **`Both in bed`** binary sensors.
+- **Same bed (Shared Left/Right)**: Links the new mat to an existing bed (`bed_id` / `bed_name`), sets `bed_side` (`left` or `right`), automatically updates a `single` partner to the opposite side without touching the partner's secrets or entity IDs, copies the Home Assistant Area, and automatically unlocks the shared-bed **`Anyone in bed`**, **`Both in bed`**, **`Anyone asleep`** and **`Both asleep`** binary sensors.
 - **Separate bed (Standalone)**: Creates an independent `single` bed entry suitable for another room.
 
 You can rearrange any mat later inside **Settings > Bed & Area**.
