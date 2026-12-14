@@ -25,3 +25,17 @@ When flashing a paired mat without a 5-second pinhole reset (`auth_mode == "kl_s
 - **Run Dry Preview First**: Check `entities_matched` in the Preview box. Disabled sensors in Home Assistant are intentionally excluded so Recorder never accumulates orphaned statistics.
 - **Native Withings OAuth Expired**: If `Cloud API` mode reports an auth error, re-authenticate your native HA `withings` integration first or switch Import Mode to **Recorder history only** / **GDPR `.zip` upload**.
 - **Check Graph Time Range**: Imported summary points appear on your Sleep Score / Duration / HR / HRV sensor History & Statistics graphs at their historical timestamps (`min`, `max`, `mean`), while the Sleep Card overview displays the most recent 30 nights.
+
+## Sleep Data and Sensors
+
+### The End of Last Night Has No Microphone, Temperature or AFib Values
+
+While you sleep, the mat sends a short live update every 30 to 33 minutes and its full minute data only about every 6 hours (and after a reboot). Microphone level, mat temperature and AFib probability exist only in the full data, so the last hours of a night fill in later in the day. Sleep stages, heart rate and breathing are there from the live updates. Versions before `0.9.1` showed a false AFib reading of 75 to 99 in those minutes; update OpenThings.
+
+### `Asleep` Turns On About 10 Minutes After `Likely asleep`
+
+This is by design (firmware `v105` and newer). `Likely asleep` is the mat's own call the minute it changes; `Asleep` waits 10 minutes so short dozes do not count, turns off 5 minutes after waking, and turns off at once when you leave the bed. Use `Asleep` in automations.
+
+### `openthings.stage_wifi_ota` Rejects the Firmware File
+
+Give `firmware_path` as the full path inside `<ha_config>/openthings_firmware/` (a bare file name is rejected; known issue), and always pass `sha256` so only that exact image can be staged. An image uploaded in the setup wizard is stored as `wsm02_yow_<version>.bin`.

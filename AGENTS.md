@@ -13,7 +13,7 @@ Local Home Assistant integration for Withings devices (WSM02 sleep mat with cust
 - Card: `node --check custom_components/openthings/www/openthings-sleep-card.js`, then look at it in a browser.
 
 ## Release
-Bump the version in `const.py`, `manifest.json`, `pyproject.toml` and the `?v=` strings in `www/*.js`; add a `CHANGELOG.md` entry; commit and push; run the `release.yml` workflow with `version=X.Y.Z`; install from the Home Assistant Marketplace and restart Home Assistant.
+Bump the version in `const.py`, `manifest.json`, `pyproject.toml` and the `?v=` strings in `www/*.js`; rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z` (the workflow uses that section as the release notes); commit and push; run the `release.yml` workflow with `version=X.Y.Z`; install from the Home Assistant Marketplace and restart Home Assistant.
 
 ## Rules
 - Never restart Home Assistant, reboot or flash a mat while someone is in the bed. One firmware change per mat at a time; watch a night before the next. Flashing needs the owner's OK each time; always pin `sha256`.
@@ -22,3 +22,4 @@ Bump the version in `const.py`, `manifest.json`, `pyproject.toml` and the `?v=` 
 - The card's main view gets no new elements without the owner asking; new features go behind one small control or inside existing tabs and drawers. Custom cards on dashboards are optional extras, never required.
 - Bedroom audio (snoring clips) is opt-in, off by default, obeys the microphone switch, and is kept 7 days.
 - Docs change in the same commit as behaviour. `ROADMAP.md` holds the current state and next steps.
+- Keep GitHub current while experimenting: push every commit the same day. A firmware build, flash or field-test result updates the Firmware Status table in `docs/ONBOARDING.md` and the state in `docs/ROADMAP.md` in that commit. Anything not yet in a release goes under `## Unreleased` at the top of `CHANGELOG.md` (firmware source changes too, under `### Firmware`). If a published release's notes turn out wrong or incomplete, fix `CHANGELOG.md` and the GitHub release body together. Firmware is never published as a binary.

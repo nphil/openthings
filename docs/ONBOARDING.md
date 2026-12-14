@@ -10,7 +10,19 @@ OpenThings provides a frictionless Bluetooth onboarding wizard directly inside t
 - **2.4 GHz Wi-Fi SSID**: Withings WSM02 hardware only supports 2.4 GHz 802.11b/g/n networks (do not select a 5 GHz-only SSID).
 - **Local Network Reachability**: Your Home Assistant LAN IP and ports `8445` (HTTPS) / `8085` (HTTP) must be reachable from the mat's Wi-Fi subnet (if using Home Assistant Container/Docker, use `network_mode: host` or publish both ports).
 - **Custom Firmware Image (`wsm02_yow_105.bin`)**:
-  Only needed when flashing a stock mat for the first time (mats already running the custom firmware skip flashing automatically). `v105` is the current image; `v104` and `v103` builds are still accepted.
+  Only needed when flashing a stock mat for the first time (mats already running the custom firmware skip flashing automatically). `v105` is the current image; `v104` and `v103` builds are still accepted. See [Firmware Status](#firmware-status) for what each build adds and how far it has been tested.
+
+### Firmware Status
+
+Use `v105`. Newer builds are experiments in a field test on a two-mat bed: one change per mat at a time, with a night watched before the next step. This table is updated as results come in; details and next steps are in [ROADMAP.md](ROADMAP.md).
+
+| Build | What it adds | Tested on a real mat | Use it? |
+|---|---|---|---|
+| `v103`, `v104` | Local sync; `v104` adds the live placement and calibration stream (UDP `8446`) | Yes, on both mats until 2026-12-13 | Superseded by `v105` |
+| `v105` | Instant sleep state push (`Likely asleep` / `Asleep`) | Yes, from the night of 2026-12-13: sleep onset within 1 minute of the morning report on both mats | **Recommended** |
+| `v106` | `v105` plus the mat's own asleep and woke-up probabilities, free memory and microphone peak on each push | Emulator only; its push fields run inside `107t` below and have not been captured from a mat yet | Not yet |
+| `107t` (reports 107) | `v106` plus unused console code replaced by a fault trap, to prove that space is never reached | First night (2026-12-13 to 14) clean; more nights running | Test only; its `Snoring clips` switch shows but does nothing |
+| `107` recorder | Opt-in snoring clips (will be renumbered `108` before it is flashed) | Emulator only, never flashed | Not yet |
 
 ### Building `wsm02_yow_105.bin` from the Stock Image
 

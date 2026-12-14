@@ -2,7 +2,7 @@
 
 ## Current Field Test and Open Items (state after 0.9.1)
 
-Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed):
+Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
 - **Right mat: firmware `v105`** (sleep-state push). First night (2026-12-14) good: `Likely asleep` came on 1 min after the report's onset, `Asleep` 11 min after (the 10 min confirm), both off at bed exit; four 1-3 min `Likely asleep` blips, each a minute after getting into bed, none reached `Asleep`.
 - **Left mat: trap build `107t`** (reports version 107): v105 push, v106 measurements in the push (`a`, `w`, `hf`, `hm`, `mp`), and the dead-code holes filled with a fault instruction. `Detailed night data` is on for this mat only. First night (2026-12-14): push timing as on the right mat (+1 / +11 min); 30 min syncs all night, CSV and debug uploads on their 6 h rhythm, no sign of a reboot (info logging was off, so a reboot is not proven absent). The `heap`/`mic_peak` numbers were lost: before 0.9.1 they were memory-only and Home Assistant restarted three times during the night. Needs a second night on 0.9.1 for them.
