@@ -186,9 +186,22 @@ Procedure (nothing of it has been run):
 6. **Revert**: send `"stp": 0` (or omit it) in the next session response. Expect `[DBG_MASK] Change IE_DEBUG_MASK to 0` and `[WS] Raw data disabled` on the console, and no more `format=bin` requests. No reboot needed. A second test run can only produce data again after 6 h, unless the mat loses its backup RAM (power cycle) which resets `last` and re-sends the ring.
 7. Stop and set `stp: 0` if a mat starts to repeat the same POST every sync, if the normal `maint` CSV stops arriving, or if sleep data on that mat degrades.
 
-## 8. Open questions
+## 8. Measured on a real mat (firmware v104, hub 0.6.0)
 
-- **Scale and units** of every value are unknown: `asleep_forest_proba`/`wokeup_forest_proba` (u16 range), `score_*` (bytes), `snor_intensity`, `sdann`/`sdnn`/`rmssd`/`pnn50` (ms? percent?), `hr_score_avg`, `quality_score`, `is_censored`, all PRESENCE and PSG columns. The code only prints integers; the mapping from the algorithm outputs was not decoded.
+One mat, bed empty, the previous night's sleep known from the normal report (onset 02:29, wake about 06:22, out of bed 06:34).
+
+- **Delivery**: `ind.stp` is only read when the mat opens a NEW session, and a mat keeps reusing its session for a long time. Changing the setting did nothing for 7 minutes; after a remote reboot the first debug upload arrived within one minute. The hub therefore answers one sub-request with `2555` after any hardware-setting change so the mat reopens its session.
+- **First upload**: the whole ring at once, 1160-1161 rows per section covering 19 h 20 min. The `Session-Id` header resolved the mat, status 0 was accepted, and nothing was re-sent in the following minutes. No reboot was needed for the upload itself.
+- **Scales** (asleep window vs awake in bed vs empty bed):
+  - `ASLEEP.score_awake/light/deep/rem`: class scores summing to about 255 per in-bed minute (empty bed 255/0/0/0). `wokeup_forest_proba`: 0..1024, about 3 asleep, 240-380 from about 4 minutes after waking, 379 on an empty bed. `asleep_forest_proba`: 0..1024 and inverted in meaning: about 744 while still awake before onset, falling 546 -> 67 -> 0 across the reported onset minute and staying 0. `presence`: 0/1.
+  - `HRV`: `sdnn` 61-95, `sdann` 12-57, `rmssd_5_instant` 23-75, `sdnn_5_instant` 30-135 (ms); `pnn50_1/5_instant` 1-66 (percent); `quality_score` 34-99; `is_censored` 0/1; `hr_score_avg` large unscaled integers (not used).
+  - `SNORING`: `snor_intensity` 0-154 (0 = none); `snor_forest_output` 94 at rest, up to 947 (0..1024).
+  - `LM.count_1min`: 0-3. `MOV.movement_score`: 0-175 (same scale as the normal `mvt_score`).
+  - `PRESENCE.presence_forest_proba`: about 1021 in bed, 0-228 empty (0..1024). Other PRESENCE and PSG columns are raw classifier features and are not surfaced.
+
+## 9. Open questions
+
+- `hr_score_avg` and the PRESENCE / PSG feature columns remain undecoded (not needed for the hub).
 - `presence_previous_proba` is always 0 as far as `0x3033C` shows (no writer found); a writer elsewhere cannot be excluded.
 - The mic-mute-during-Wi-Fi behaviour (not located) and the true Wi-Fi time of an upload (needs measuring on a mat).
 - When the CM "store extras" flag (bit 6) is set: every session, or only with new data. This sets how soon after enabling the first POST arrives.

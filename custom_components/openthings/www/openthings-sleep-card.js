@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.6.0";
-import "./openthings-onboarding-wizard.js?v=0.6.0";
+import { OT_BRAND } from "./openthings-brand.js?v=0.7.0";
+import "./openthings-onboarding-wizard.js?v=0.7.0";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -45,6 +45,9 @@ function fmtTime(epoch) {
 // Instant sleep status for one sleeper. Returns null when the data predates the instant-sleep fields
 // (likely_asleep / sleep_signal), so older data renders exactly as before.
 const AFIB_FLAG_PCT = 50;
+const LOW_CONFIDENCE_NOTE_MIN = 20;
+const hasNums = (arr) => Array.isArray(arr) && arr.some((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
+const numOrNull = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null);
 function liveSleepState(snap) {
   if (!snap || (snap.likely_asleep === undefined && snap.sleep_signal === undefined)) return null;
   if (!snap.in_bed) return { key: "away", label: "Away" };
@@ -2358,15 +2361,32 @@ export class OpenThingsSleepCard extends HTMLElement {
         : this._curveMetric === "snoring"
         ? ""
         : "bpm";
+    const intensityOn = this._curveMetric === "snoring" && this._useSnoreIntensity(series);
+    const snoreHere =
+      Array.isArray(series.snoring) && series.snoring[idx] !== null && series.snoring[idx] !== undefined
+        ? Number(series.snoring[idx]) > 0
+        : Number(valNow) > 0;
     const valTxt =
       this._curveMetric === "snoring"
-        ? Number(valNow) > 0
-          ? "Snoring"
+        ? snoreHere
+          ? intensityOn && numOrNull(valNow) !== null
+            ? `Snoring · intensity ${Math.round(Number(valNow))}`
+            : "Snoring"
           : "Quiet"
         : valNow !== null && valNow !== undefined
         ? `${Number(valNow).toFixed(this._curveMetric === "rr" ? 1 : 0)} ${unit}`
         : `-- ${unit}`;
-    return `${fmtTime(series.t[idx])} · ${stLabel} · ${valTxt}`;
+    const conf = this._detailOn() ? numOrNull(series.confidence?.[idx]) : null;
+    return `${fmtTime(series.t[idx])} · ${stLabel} · ${valTxt}${conf !== null ? ` · confidence ${Math.round(conf)}%` : ""}`;
+  }
+
+  // "Detailed night data" delivered for the shown night.
+  _detailOn() {
+    return this._data?.night_detail?.detail?.available === true;
+  }
+
+  _useSnoreIntensity(series) {
+    return this._detailOn() && hasNums(series?.snore_intensity);
   }
 
   _getCurveSeries(series) {
@@ -2374,6 +2394,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (this._curveMetric === "rr") return series.rr || [];
     if (this._curveMetric === "hrv") return series.hrv_rmssd || [];
     if (this._curveMetric === "snoring") {
+      if (this._useSnoreIntensity(series)) return series.snore_intensity;
       return (series.snoring || []).some((v) => v !== null && v !== undefined)
         ? series.snoring
         : series.mic_rms || [];
@@ -2429,7 +2450,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         pts.push(`${pts.length ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`);
       }
       curvePath = pts.join(" ");
-      curveRange = this._curveMetric === "snoring" ? "Snoring / Sound" : `${Math.round(lo)} - ${Math.round(hi)}`;
+      curveRange = this._curveMetric === "snoring" ? (this._useSnoreIntensity(series) ? "Snoring intensity" : "Snoring / Sound") : `${Math.round(lo)} - ${Math.round(hi)}`;
     }
 
     const curveColor =
@@ -2479,6 +2500,50 @@ export class OpenThingsSleepCard extends HTMLElement {
       }
     }
 
+    // Mat-reported detail layers (only when "Detailed night data" delivered them).
+    const detOn = this._detailOn();
+    let confStripSvg = "";
+    if (detOn && hasNums(series.confidence)) {
+      const parts = [];
+      for (let i = 0; i < len; i++) {
+        const c = numOrNull(series.confidence[i]);
+        if (c === null) continue;
+        const x = (i / len) * W;
+        const col = STAGE_META[series.stage[i]]?.color || "#0ea5e9";
+        parts.push(
+          `<rect x="${x.toFixed(1)}" y="81" width="${(bw + 0.4).toFixed(1)}" height="5" fill="${col}" opacity="${(0.12 + 0.88 * Math.max(0, Math.min(100, c)) / 100).toFixed(2)}" />`,
+        );
+      }
+      confStripSvg = parts.join("");
+    }
+    let limbTicksSvg = "";
+    if (detOn && hasNums(series.limb_movements)) {
+      const parts = [];
+      for (let i = 0; i < len; i++) {
+        if (!(Number(series.limb_movements[i]) > 0)) continue;
+        const x = (i / len) * W;
+        parts.push(`<rect x="${x.toFixed(1)}" y="87" width="${Math.max(1.5, bw * 0.8).toFixed(1)}" height="4" rx="0.7" fill="#ec4899" />`);
+      }
+      limbTicksSvg = parts.join("");
+    }
+    let snoreBarsSvg = "";
+    if (this._curveMetric === "snoring" && this._useSnoreIntensity(series)) {
+      const peak = Math.max(1, ...valid);
+      const parts = [];
+      for (let i = 0; i < len; i++) {
+        const v = numOrNull(valsRaw[i]);
+        const x = (i / len) * W;
+        if (Number(series.snoring?.[i]) > 0) {
+          parts.push(`<rect x="${x.toFixed(1)}" y="${curveTop + curveH - 3}" width="${(bw + 0.4).toFixed(1)}" height="3" fill="#f59e0b" opacity="0.45" />`);
+        }
+        if (v === null || v <= 0) continue;
+        const h = Math.max(1.5, (v / peak) * (curveH - 10));
+        parts.push(`<rect x="${x.toFixed(1)}" y="${(curveTop + curveH - 5 - h).toFixed(1)}" width="${Math.max(1.2, bw).toFixed(1)}" height="${h.toFixed(1)}" fill="#f59e0b" opacity="0.85" />`);
+      }
+      snoreBarsSvg = parts.join("");
+      curvePath = "";
+    }
+
     return `
       <div class="ot-chart-head">
         <div class="ot-seg-inline">
@@ -2494,6 +2559,9 @@ export class OpenThingsSleepCard extends HTMLElement {
         <line x1="0" y1="${curveTop - 6}" x2="${W}" y2="${curveTop - 6}" stroke="currentColor" stroke-opacity="0.12" />
         ${curvePath ? `<path d="${curvePath}" fill="none" stroke="${curveColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
         ${afibMarks}
+        ${snoreBarsSvg}
+        ${confStripSvg}
+        ${limbTicksSvg}
         <line id="ot-scrub-line" x1="${scrubX.toFixed(1)}" y1="4" x2="${scrubX.toFixed(1)}" y2="${H - 4}" stroke="currentColor" stroke-opacity="0.65" stroke-dasharray="3 3" style="visibility:${scrubVis}" />
       </svg>
       <div class="ot-time-axis num">${ticks.map((tk) => `<span>${esc(tk)}</span>`).join("")}</div>
@@ -2504,6 +2572,8 @@ export class OpenThingsSleepCard extends HTMLElement {
         <span><i style="background:#f59e0b"></i>Awake</span>
         ${hasEst ? `<span title="Estimated: partner on your mat hid your heartbeat; sleep inferred from stillness"><i style="background:rgba(14,165,233,0.4);outline:1px dashed #0ea5e9;outline-offset:-1px"></i>Estimated</span>` : ""}
         ${hasAfibMarks ? `<span title="Screening hint from the mat, not a diagnosis"><i style="background:#f59e0b;height:4px;border-radius:2px;align-self:center"></i>Irregular rhythm flagged</span>` : ""}
+        ${confStripSvg ? `<span title="How sure the mat was about each minute's sleep stage: stronger colour means more sure"><i style="background:linear-gradient(90deg,rgba(14,165,233,0.2),#0ea5e9)"></i>Stage confidence</span>` : ""}
+        ${limbTicksSvg ? `<span title="Minutes with a limb movement"><i style="background:#ec4899;width:3px;height:9px"></i>Limb movement</span>` : ""}
       </div>
     `;
   }
@@ -2725,6 +2795,34 @@ export class OpenThingsSleepCard extends HTMLElement {
       </section>`;
     }
 
+    // Extra mat detail (confidence, snoring peak, limb movements, HRV extras). Every value may be missing;
+    // nothing is drawn for a missing value. The night's own detail wins, the overview row is the fallback.
+    const dt = matchingDetail?.detail && matchingDetail.detail.available === true ? matchingDetail.detail : null;
+    const pickDetail = (dKey, nKey) => numOrNull(dt?.[dKey]) ?? numOrNull(activeNight?.[nKey]);
+    const confAvg = pickDetail("confidence_avg", "confidence_avg");
+    const lowConfMin = Number(dt?.low_confidence_minutes || 0);
+    const snoreMax = pickDetail("snore_intensity_max", "snore_intensity_max");
+    const limbCount = pickDetail("limb_movements", "limb_movements");
+    const limbPerHr = pickDetail("limb_movements_per_hour", "limb_movements_per_hour");
+    const limbTxt =
+      limbCount !== null
+        ? `Limb movements ${Math.round(limbCount)}${limbPerHr !== null ? ` (${limbPerHr.toFixed(1)}/h)` : ""}`
+        : "";
+    const pnn50 = numOrNull(dt?.hrv?.pnn50) ?? numOrNull(activeNight?.hrv_pnn50);
+    const sdnn = numOrNull(dt?.hrv?.sdnn);
+    const hrvExtra = [
+      pnn50 !== null ? `pNN50 ${Math.round(pnn50)}%` : "",
+      sdnn !== null ? `SDNN ${Math.round(sdnn)} ms` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const confNote =
+      confAvg !== null
+        ? `<div class="ot-muted-text num" style="opacity:0.82" title="How sure the mat was about each minute's sleep stage">Stage confidence ${Math.round(confAvg)}%${
+            lowConfMin >= LOW_CONFIDENCE_NOTE_MIN ? ` · ${esc(Math.round(lowConfMin))} min uncertain` : ""
+          }</div>`
+        : "";
+
     return `
       <div class="ot-night-bar">
         <button
@@ -2762,6 +2860,7 @@ export class OpenThingsSleepCard extends HTMLElement {
               <span class="ot-tier-badge">${esc(scoreTier)}</span>
             </div>
             ${estNote}
+            ${confNote}
             <div class="ot-muted-text num">${esc(primaryRangeLine)}</div>
             ${bedContextLine ? `<div class="ot-muted-text num" style="opacity:0.82">${esc(bedContextLine)}</div>` : ""}
             <div class="ot-stage-stack" title="Sleep stages: Deep, REM, Light, Awake">
@@ -2804,11 +2903,14 @@ export class OpenThingsSleepCard extends HTMLElement {
           <small>HRV RMSSD</small>
           <strong>${hrvVal ? `${Math.round(hrvVal)} ms` : "--"}</strong>
           <span>Rebound ${hrvDelta !== null && hrvDelta !== undefined ? `${hrvDelta > 0 ? "+" : ""}${Math.round(hrvDelta)} ms` : "--"}</span>
+          ${hrvExtra ? `<span title="Extra heart-rhythm detail from the mat">${esc(hrvExtra)}</span>` : ""}
         </div>
         <div class="ot-kpi">
           <small>Snoring & Rest</small>
           <strong>${fmtDurMin(snoreMin)}</strong>
           <span>${snoreEp !== null && snoreEp !== undefined ? `${snoreEp} episodes` : "Quiet"} · ${wakeupCount ?? 0} wakeups</span>
+          ${snoreMax !== null ? `<span title="Loudest minute of the night, 0 to 255">peak intensity ${Math.round(snoreMax)}</span>` : ""}
+          ${limbTxt ? `<span title="Small leg or arm movements the mat picked up">${esc(limbTxt)}</span>` : ""}
         </div>
       </section>
 
@@ -3045,6 +3147,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         { key: "sensitive_presence", title: "Sensitive Bed Presence", desc: "Improve light-sleeper occupancy and partner edge rejection" },
         { key: "apnea_detection", title: "Sleep Apnea Detection", desc: "Compute nocturnal breathing disturbance & AHI scores" },
         { key: "high_frequency_sync", title: "High-Frequency Telemetry", desc: "Capture richer minute-by-minute HRV & cardiac data" },
+        { key: "debug_streams", title: "Detailed night data", desc: "Uploads the mat's own confidence, heart-rhythm and snoring detail a few times a day. Off by default." },
       ];
       const weekStartCur = this._getWeekStart();
       body = `
@@ -3902,7 +4005,7 @@ export class OpenThingsSleepCard extends HTMLElement {
       const W = 720;
       const valsRaw = this._getCurveSeries(series);
       const valid = valsRaw.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number);
-      const curveRange = valid.length >= 2 ? (this._curveMetric === "snoring" ? "Snoring / Sound" : `${Math.round(Math.min(...valid))} - ${Math.round(Math.max(...valid))}`) : "";
+      const curveRange = valid.length >= 2 ? (this._curveMetric === "snoring" ? (this._useSnoreIntensity(series) ? "Snoring intensity" : "Snoring / Sound") : `${Math.round(Math.min(...valid))} - ${Math.round(Math.max(...valid))}`) : "";
       const defaultText = `${fmtTime(series.t[0])} - ${fmtTime(series.t[len - 1])} · ${curveRange}`;
       const lineEl = root.querySelector("#ot-scrub-line");
       const pillEl = root.querySelector("#ot-scrub-text");
@@ -4666,7 +4769,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         }
         .ot-switch.on { background: var(--ot-accent-solid); }
         .ot-switch.on span { transform: translateX(18px); }
-        .ot-legend { display: flex; gap: 14px; font-size: 11px; color: var(--ot-muted); margin-top: 8px; }
+        .ot-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 11px; color: var(--ot-muted); margin-top: 8px; }
         .ot-legend span { display: inline-flex; align-items: center; gap: 5px; }
         .ot-legend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
         .ot-trend-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; font-weight: 600; margin-bottom: 10px; }
