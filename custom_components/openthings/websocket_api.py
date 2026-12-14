@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,7 @@ from .onboarding import (
 
 WS_REGISTERED_KEY = f"{DOMAIN}_ws_registered"
 ONBOARDING_MANAGER_KEY = f"{DOMAIN}_onboarding_manager"
+LIVE_VITALS_MAX_S = 300  # longest a live heart/breathing view may keep the mat streaming
 
 
 def _get_hub_and_entry(hass: HomeAssistant):
@@ -201,6 +203,7 @@ def _serialize_device_summary(
         "supports_live_calibration": dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104,
         "supports_sleep_push": dev.model == MODEL_WSM02
         and (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE,
+        "sleep_push_evidence": dict(getattr(dev, "sleep_push_evidence", {}) or {}),
         "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
         "last_seen": dev.last_seen,
         "last_ip": dev.last_ip,
@@ -1150,6 +1153,12 @@ async def ws_remove_withings_entry(
         vol.Required("type"): f"{DOMAIN}/subscribe_calibration",
         vol.Required("mac"): str,
         vol.Optional("rate_hz", default=5): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
+        # Live heart/breathing view: adds a ~1 Hz "vitals" result to the frame events and
+        # ends by itself after max_s seconds, so a forgotten card never keeps the mat busy.
+        vol.Optional("vitals", default=False): bool,
+        vol.Optional("max_s", default=LIVE_VITALS_MAX_S): vol.All(
+            vol.Coerce(int), vol.Range(min=10, max=LIVE_VITALS_MAX_S)
+        ),
     }
 )
 @websocket_api.async_response
@@ -1176,11 +1185,35 @@ async def ws_subscribe_calibration(
             websocket_api.event_message(msg_id, {"event": "frame", "frame": frame})
         )
 
-    sub_id = hub.subscribe_calibration(norm_mac, _on_frame, rate_hz=msg["rate_hz"])
-    connection.subscriptions[msg_id] = lambda: hub.unsubscribe_calibration(norm_mac, sub_id)
+    want_vitals = bool(msg.get("vitals"))
+    sub_id = hub.subscribe_calibration(
+        norm_mac, _on_frame, rate_hz=msg["rate_hz"], vitals=want_vitals
+    )
+    timer: asyncio.TimerHandle | None = None
+
+    def _unsub() -> None:
+        if timer is not None:
+            timer.cancel()
+        hub.unsubscribe_calibration(norm_mac, sub_id)
+
+    connection.subscriptions[msg_id] = _unsub
+    if want_vitals:
+
+        def _expire() -> None:
+            if connection.subscriptions.pop(msg_id, None) is None:
+                return
+            hub.unsubscribe_calibration(norm_mac, sub_id)
+            connection.send_message(
+                websocket_api.event_message(
+                    msg_id, {"event": "ended", "reason": "time_limit"}
+                )
+            )
+
+        timer = asyncio.get_running_loop().call_later(msg["max_s"], _expire)
     status = {
         **hub.get_calibration_status(norm_mac),
         "subscription_id": sub_id,
+        **({"vitals": hub.get_live_vitals(norm_mac)} if want_vitals else {}),
     }
     connection.send_result(msg_id, status)
     connection.send_message(
@@ -1260,6 +1293,36 @@ async def ws_calibration_command(
         )
 
 
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/record_live_stream",
+        vol.Required("mac"): str,
+        vol.Required("seconds"): vol.All(vol.Coerce(int), vol.Range(min=10, max=300)),
+    }
+)
+@websocket_api.async_response
+async def ws_record_live_stream(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Record raw live frames (for checking the heart/breathing view against a real pulse)."""
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    res = await hub.async_record_live_stream(normalize_mac(msg["mac"]), msg["seconds"])
+    if res.get("ok"):
+        connection.send_result(msg["id"], res)
+    else:
+        connection.send_error(
+            msg["id"],
+            str(res.get("error") or "record_failed"),
+            f"Live recording failed ({res.get('error') or 'unknown'})",
+        )
+
+
 def async_register_websocket_api(hass: HomeAssistant) -> None:
     """Register all OpenThings WebSocket commands once per Home Assistant instance."""
     if hass.data.get(WS_REGISTERED_KEY):
@@ -1294,5 +1357,6 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_remove_withings_entry,
         ws_subscribe_calibration,
         ws_calibration_command,
+        ws_record_live_stream,
     ):
         websocket_api.async_register_command(hass, cmd)

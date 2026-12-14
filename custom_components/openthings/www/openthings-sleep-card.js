@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.7.0";
-import "./openthings-onboarding-wizard.js?v=0.7.0";
+import { OT_BRAND } from "./openthings-brand.js?v=0.8.0";
+import "./openthings-onboarding-wizard.js?v=0.8.0";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -372,6 +372,16 @@ function computeSpotMetrics(emptyMmhg, occSamples) {
   };
 }
 
+// Live heart rate and breathing view: opened on purpose, stops by itself.
+const LIVE_MAX_MS = 120000; // the card stops the stream after this long
+const LIVE_SERVER_MAX_S = 135; // the hub also ends it by itself if this card disappears
+const LIVE_FW_MIN = 104; // mat firmware that can stream pressure on demand
+const LIVE_WINDOW_S = 15; // seconds of trace on screen
+const LIVE_STALE_MS = 5000; // no frames for this long: say we are waiting for the mat
+const LIVE_GRID_S = 0.1; // one trace point per 0.1 s
+// mmHg half-height floors: noise is never zoomed into a convincing-looking wave
+const LIVE_AMP_FLOOR = { wave: 0.15, pulse: 0.02 };
+
 export class OpenThingsSleepCard extends HTMLElement {
   constructor() {
     super();
@@ -437,6 +447,23 @@ export class OpenThingsSleepCard extends HTMLElement {
       calibRev: 0,
       calAnchorActive: false,
     };
+    // Live heart rate and breathing view (explicit and time-limited)
+    this._liveOpen = false;
+    this._liveMac = "";
+    this._liveStatus = "idle"; // "idle" | "connecting" | "running" | "stopped"
+    this._liveStopNote = "";
+    this._liveError = "";
+    this._liveToken = 0;
+    this._liveUnsub = null;
+    this._liveEndsAt = 0;
+    this._liveTick = null;
+    this._liveRaf = 0;
+    this._liveV = null;
+    this._liveFrameAt = 0;
+    this._liveHead = null; // { idx, at } newest trace index and when it arrived
+    this._liveTraces = { wave: [], pulse: [] };
+    this._liveAmp = { wave: LIVE_AMP_FLOOR.wave * 2, pulse: LIVE_AMP_FLOOR.pulse * 2 };
+    this._liveColors = null;
     this._onVisibilityBound = () => this._handleVisibilityChange();
     this._lastSyncedSelect = null;
     this._importTab = "ha"; // "ha" | "file"
@@ -501,6 +528,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     }
     this._stopCalibTimer();
     this._closeStudio(true);
+    this._closeLive(true);
   }
 
   _readCachedWeekStart() {
@@ -553,6 +581,10 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   _handleKeydown(ev) {
     if (ev.key !== "Escape") return;
+    if (this._liveOpen) {
+      this._closeLive();
+      return;
+    }
     if (this._calendarOpen) {
       this._closeCalendar();
     } else if (this._studioOpen) {
@@ -666,7 +698,11 @@ export class OpenThingsSleepCard extends HTMLElement {
   }
 
   _handleVisibilityChange() {
-    if (typeof document === "undefined" || !this._studioOpen) return;
+    if (typeof document === "undefined") return;
+    if (this._liveOpen && document.visibilityState === "hidden") {
+      this._stopLive("Stopped because the page was hidden. Start again to keep watching.");
+    }
+    if (!this._studioOpen) return;
     if (document.visibilityState === "hidden") {
       this._stopCalibStream();
     } else if (this._studioOpen && this._studioMac && this._calibMeta.supportsLive) {
@@ -709,6 +745,343 @@ export class OpenThingsSleepCard extends HTMLElement {
       devices[0] ||
       null
     );
+  }
+
+  // ---- Live heart rate and breathing -------------------------------------------------
+
+  _liveSupportsFw(d) {
+    if (!d) return false;
+    const fw = d.firmware_version !== undefined && d.firmware_version !== null ? Number(d.firmware_version) : null;
+    return Boolean(d.supports_live_calibration || (fw !== null && fw >= LIVE_FW_MIN && fw < 1000));
+  }
+
+  _liveSleepers() {
+    const dev = this._data?.device;
+    if (!dev) return [];
+    const bed = this._data?.bed;
+    const partner = this._data?.partner || null;
+    const make = (d, peer) => ({
+      mac: d.mac,
+      label: this._shortBedPersonName(d, bed, peer),
+      side: d.bed_side || "",
+      fw: d.firmware_version ?? null,
+      ok: this._liveSupportsFw(d),
+    });
+    const rank = (s) => (s.side === "left" ? 0 : s.side === "right" ? 1 : 2);
+    return [make(dev, partner), ...(partner ? [make(partner, dev)] : [])].sort((a, b) => rank(a) - rank(b));
+  }
+
+  _liveReason(s) {
+    return `Needs mat firmware v${LIVE_FW_MIN} or newer${s.fw ? ` (this mat has v${s.fw})` : ""}.`;
+  }
+
+  _liveActive() {
+    return this._liveStatus === "connecting" || this._liveStatus === "running";
+  }
+
+  _openLive() {
+    const dev = this._data?.device;
+    if (!dev || !this._liveSupportsFw(dev) || !this._hass) return;
+    this._liveOpen = true;
+    this._liveMac = dev.mac;
+    this._startLive();
+    this.shadowRoot?.querySelector('[data-action="live-close"]')?.focus();
+  }
+
+  _closeLive(silent = false) {
+    if (!this._liveOpen && this._liveStatus === "idle") return;
+    this._stopLive("", true);
+    this._liveOpen = false;
+    this._liveStatus = "idle";
+    this._liveV = null;
+    this._liveHead = null;
+    this._liveTraces = { wave: [], pulse: [] };
+    if (!silent) this._render();
+  }
+
+  _startLive() {
+    this._stopLiveStream();
+    this._liveTraces = { wave: [], pulse: [] };
+    this._liveV = null;
+    this._liveHead = null;
+    this._liveAmp = { wave: LIVE_AMP_FLOOR.wave * 2, pulse: LIVE_AMP_FLOOR.pulse * 2 };
+    this._liveError = "";
+    this._liveStopNote = "";
+    const now = Date.now();
+    this._liveFrameAt = now;
+    this._liveEndsAt = now + LIVE_MAX_MS;
+    this._liveStatus = "connecting";
+    window.clearInterval(this._liveTick);
+    this._liveTick = window.setInterval(() => this._liveOnTick(), 1000);
+    const mac = this._liveMac;
+    if (!this._hass?.connection?.subscribeMessage || !mac) {
+      this._liveError = "Could not reach Home Assistant for the live view.";
+      this._stopLive("");
+      return;
+    }
+    const token = ++this._liveToken;
+    let unsubPromise;
+    try {
+      unsubPromise = this._hass.connection.subscribeMessage(
+        (ev) => {
+          if (token === this._liveToken) this._onLiveEvent(ev);
+        },
+        {
+          type: `${OT_BRAND.wsPrefix}/subscribe_calibration`,
+          mac,
+          rate_hz: 10,
+          vitals: true,
+          max_s: LIVE_SERVER_MAX_S,
+        }
+      );
+    } catch (err) {
+      this._liveError = err?.message || "Could not start the live view.";
+      this._stopLive("");
+      return;
+    }
+    this._liveUnsub = unsubPromise;
+    Promise.resolve(unsubPromise)
+      .then((fn) => {
+        // closed or restarted while the subscription was still being set up
+        if (token !== this._liveToken && typeof fn === "function") Promise.resolve(fn()).catch(() => {});
+      })
+      .catch((err) => {
+        if (token !== this._liveToken) return;
+        this._liveError = err?.message || "Could not start the live view.";
+        this._stopLive("");
+      });
+    this._render();
+  }
+
+  _stopLiveStream() {
+    this._liveToken += 1;
+    const unsub = this._liveUnsub;
+    this._liveUnsub = null;
+    if (unsub) {
+      Promise.resolve(unsub)
+        .then((fn) => (typeof fn === "function" ? fn() : undefined))
+        .catch(() => {});
+    }
+  }
+
+  _stopLive(note = "Stopped.", silent = false) {
+    const wasActive = this._liveActive();
+    this._stopLiveStream();
+    window.clearInterval(this._liveTick);
+    this._liveTick = null;
+    if (this._liveRaf) {
+      window.cancelAnimationFrame(this._liveRaf);
+      this._liveRaf = 0;
+    }
+    if (wasActive) {
+      this._liveStatus = "stopped";
+      this._liveStopNote = note;
+    }
+    if (!silent && this._liveOpen) this._render();
+  }
+
+  _liveOnTick() {
+    if (!this._liveActive()) return;
+    if (Date.now() >= this._liveEndsAt) {
+      this._stopLive("Stopped after 2 minutes. Start again to keep watching.");
+      return;
+    }
+    this._scheduleLivePaint();
+  }
+
+  _onLiveEvent(ev) {
+    if (!ev || !this._liveOpen || !this._liveActive()) return;
+    if (ev.event === "status") {
+      this._liveFrameAt = Date.now();
+      if (ev.supports_live_calibration === false) {
+        this._liveError = this._liveReason({ fw: ev.firmware_version ?? null });
+        this._stopLive("");
+        return;
+      }
+      this._liveStatus = "running";
+      this._scheduleLivePaint();
+    } else if (ev.event === "ended") {
+      this._stopLive(
+        ev.reason === "time_limit"
+          ? "Stopped after the time limit. Start again to keep watching."
+          : "The live stream ended. Start again to keep watching."
+      );
+    } else if (ev.event === "frame") {
+      this._liveFrameAt = Date.now();
+      this._liveStatus = "running";
+      if (ev.frame?.vitals) this._liveIngest(ev.frame.vitals);
+    }
+  }
+
+  _liveIngest(v) {
+    this._liveV = v;
+    const end = Number(v.wave_end_idx);
+    if (Number.isFinite(end)) {
+      this._liveHead = { idx: end, at: performance.now() };
+      this._liveMerge(this._liveTraces.wave, v.wave, end);
+      this._liveMerge(this._liveTraces.pulse, v.pulse, end);
+    }
+    this._scheduleLivePaint();
+  }
+
+  // Each result carries the newest ~10 s of a trace; stitch them by absolute grid index.
+  _liveMerge(arr, pts, end) {
+    if (!Array.isArray(pts) || !pts.length) return;
+    const first = end - pts.length + 1;
+    while (arr.length && arr[arr.length - 1][0] >= first) arr.pop();
+    for (let k = 0; k < pts.length; k += 1) arr.push([first + k, Number(pts[k])]);
+    const minIdx = end - Math.ceil((LIVE_WINDOW_S + 5) / LIVE_GRID_S);
+    let drop = 0;
+    while (drop < arr.length && arr[drop][0] < minIdx) drop += 1;
+    if (drop) arr.splice(0, drop);
+  }
+
+  _liveSignal(kind) {
+    // -> { text, value, conf } for "hr" or "rr"
+    const none = (text) => ({ text, value: null, conf: null });
+    if (this._liveStatus === "stopped") return none("Stopped");
+    if (this._liveStatus === "connecting") return none("Connecting...");
+    if (Date.now() - this._liveFrameAt > LIVE_STALE_MS) return none("Waiting for the mat...");
+    const v = this._liveV;
+    if (!v) return none("Measuring...");
+    const st = (kind === "hr" ? v.hr_state : v.rr_state) || v.state;
+    const value = Number(kind === "hr" ? v.hr_bpm : v.rr_bpm);
+    const conf = Number(kind === "hr" ? v.hr_confidence : v.rr_confidence);
+    if (st === "ok" && Number.isFinite(value)) {
+      return {
+        text: conf >= 70 ? "Good signal" : "Weak signal",
+        value,
+        conf: Number.isFinite(conf) ? Math.max(0, Math.min(100, conf)) : null,
+      };
+    }
+    if (st === "empty_bed") return none("Bed is empty");
+    if (st === "moving") return none("Moving");
+    if (st === "rate_too_low") return none("Mat is sending too slowly");
+    if (st === "no_signal") return none("No clear signal");
+    return none("Measuring...");
+  }
+
+  _liveCountText() {
+    if (!this._liveActive()) return "Not running";
+    const left = Math.max(0, Math.ceil((this._liveEndsAt - Date.now()) / 1000));
+    return `Stops by itself in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  }
+
+  _scheduleLivePaint() {
+    if (this._liveRaf || !this._liveOpen) return;
+    this._liveRaf = window.requestAnimationFrame(() => this._paintLive());
+  }
+
+  _liveReduced() {
+    return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  }
+
+  _paintLive() {
+    this._liveRaf = 0;
+    if (!this._liveOpen) return;
+    const root = this.shadowRoot?.querySelector("#ot-card-root");
+    if (!root) return;
+    const setText = (key, txt) => {
+      const el = root.querySelector(`[data-live="${key}"]`);
+      if (el && el.textContent !== txt) el.textContent = txt;
+    };
+    for (const kind of ["hr", "rr"]) {
+      const s = this._liveSignal(kind);
+      setText(`${kind}-state`, s.text);
+      setText(`${kind}-num`, s.value !== null ? String(Math.round(s.value)) : "--");
+      setText(`${kind}-conf`, s.conf !== null ? `Confidence ${Math.round(s.conf)}%` : "Confidence --");
+      const bar = root.querySelector(`[data-live="${kind}-bar"]`);
+      const w = s.conf !== null ? `${Math.round(s.conf)}%` : "0%";
+      if (bar && bar.style.width !== w) bar.style.width = w;
+    }
+    setText("count", this._liveCountText());
+    const reduced = this._liveReduced();
+    const head = this._liveHeadTime(reduced);
+    const hr = this._liveSignal("hr");
+    const rr = this._liveSignal("rr");
+    this._drawLiveTrace(root.querySelector('[data-live-canvas="rr"]'), this._liveTraces.wave, head, "wave", rr.value === null);
+    this._drawLiveTrace(root.querySelector('[data-live-canvas="hr"]'), this._liveTraces.pulse, head, "pulse", hr.value === null);
+    if (this._liveActive() && !reduced) this._scheduleLivePaint();
+  }
+
+  _liveHeadTime(reduced) {
+    const h = this._liveHead;
+    if (!h) return null;
+    const endT = h.idx * LIVE_GRID_S;
+    if (reduced || !this._liveActive()) return endT;
+    // play 1 s behind the newest point so the trace scrolls smoothly between 1 s updates
+    return endT - 1 + Math.min(1000, performance.now() - h.at) / 1000;
+  }
+
+  _liveGetColors() {
+    if (!this._liveColors) {
+      const st = getComputedStyle(this);
+      this._liveColors = {
+        accent: st.getPropertyValue("--ot-accent").trim() || "#0ea5e9",
+        border: st.getPropertyValue("--ot-border").trim() || "rgba(148,163,184,0.3)",
+      };
+    }
+    return this._liveColors;
+  }
+
+  _drawLiveTrace(canvas, pts, head, key, dimmed) {
+    if (!canvas) return;
+    const cssW = canvas.clientWidth;
+    const cssH = canvas.clientHeight;
+    if (cssW < 10 || cssH < 10) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.round(cssW * dpr);
+    const h = Math.round(cssH * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    const colors = this._liveGetColors();
+    ctx.strokeStyle = colors.border;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, cssH / 2);
+    ctx.lineTo(cssW, cssH / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    if (!pts.length || head === null) return;
+    const t1 = head;
+    const t0 = head - LIVE_WINDOW_S;
+    let peak = 0;
+    for (const p of pts) {
+      const t = p[0] * LIVE_GRID_S;
+      if (t >= t0 && t <= t1) peak = Math.max(peak, Math.abs(p[1]));
+    }
+    const target = Math.max(LIVE_AMP_FLOOR[key], peak * 1.15);
+    const cur = this._liveAmp[key];
+    this._liveAmp[key] = target > cur ? target : cur + (target - cur) * 0.05;
+    const amp = this._liveAmp[key];
+    const mid = cssH / 2;
+    const half = mid - 5;
+    ctx.beginPath();
+    let prev = null;
+    for (const p of pts) {
+      const t = p[0] * LIVE_GRID_S;
+      if (t < t0 - 0.2 || t > t1) continue;
+      const x = ((t - t0) / LIVE_WINDOW_S) * cssW;
+      const y = mid - Math.max(-1.2, Math.min(1.2, p[1] / amp)) * half;
+      // a jump in the index means the mat stopped or restarted: leave a visible break
+      if (prev === null || p[0] - prev > 1.5) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+      prev = p[0];
+    }
+    ctx.globalAlpha = dimmed ? 0.4 : 1;
+    ctx.strokeStyle = colors.accent;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+    ctx.globalAlpha = 1;
   }
 
   openStudio(mac = "") {
@@ -1511,7 +1884,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (wiz) wiz.hass = hass;
     this._syncFromSelectEntity(hass);
     const isVisible = typeof document === "undefined" || document.visibilityState !== "hidden";
-    const modalOpen = this._drawerOpen || this._studioOpen || this._calendarOpen || Boolean(wiz?._open);
+    const modalOpen = this._drawerOpen || this._studioOpen || this._liveOpen || this._calendarOpen || Boolean(wiz?._open);
     if (first || (isVisible && !modalOpen && Date.now() - this._lastFetch > 15000 && !this._loading)) {
       this._fetchData(first);
     }
@@ -1782,6 +2155,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         </div>
         <div class="ot-hdr-actions">
           ${bedPills}
+          ${this._renderLiveEntry(dev)}
           <button class="ot-btn ot-btn-soft" data-action="open-wizard">${svgIco("plus", 15)} Add Mat</button>
           <button class="ot-btn ot-btn-soft" data-action="open-import">${svgIco("import", 15)} Import</button>
           <button class="ot-btn-ico" data-action="open-settings" title="Settings">${svgIco("gear", 17)}</button>
@@ -3532,6 +3906,85 @@ export class OpenThingsSleepCard extends HTMLElement {
     `;
   }
 
+  // The only control on the main card: one header button, same style as Add Mat / Import.
+  _renderLiveEntry(dev) {
+    if (!dev) return "";
+    const s = this._liveSleepers().find((x) => x.mac === dev.mac);
+    if (!s) return "";
+    return `<button type="button" class="ot-btn ot-btn-soft" data-action="live-open" aria-label="Live heart rate and breathing" title="${
+      s.ok ? "Live heart rate and breathing" : esc(this._liveReason(s))
+    }" ${s.ok ? "" : "disabled"}>${svgIco("heart", 15)}<span class="ot-live-lbl"> Live</span></button>`;
+  }
+
+  _renderLive() {
+    if (!this._liveOpen) return "";
+    const sleepers = this._liveSleepers();
+    const cur = sleepers.find((s) => s.mac === this._liveMac);
+    const active = this._liveActive();
+    const tile = (kind, title, unit) => `
+      <section class="ot-live-tile" aria-label="${title}">
+        <div class="ot-live-tile-top">
+          <span class="ot-live-label">${title}</span>
+          <span class="ot-live-state" data-live="${kind}-state" role="status"></span>
+        </div>
+        <div class="ot-live-read">
+          <span class="ot-live-num num" data-live="${kind}-num">--</span>
+          <span class="ot-live-unit">${unit}</span>
+          <span class="ot-live-conf">
+            <span class="ot-live-conf-bar"><i data-live="${kind}-bar"></i></span>
+            <span class="ot-live-conf-txt num" data-live="${kind}-conf">Confidence --</span>
+          </span>
+        </div>
+        <canvas class="ot-live-canvas" data-live-canvas="${kind}" aria-hidden="true"></canvas>
+      </section>`;
+    const switcher =
+      sleepers.length > 1
+        ? `<div class="ot-seg-inline ot-live-who" role="group" aria-label="Whose heart rate and breathing">
+             ${sleepers
+               .map(
+                 (s) => `<button type="button" class="${s.mac === this._liveMac ? "active" : ""}"
+                   data-live-person="${esc(s.mac)}" aria-pressed="${s.mac === this._liveMac}" ${s.ok ? "" : "disabled"}>${esc(s.label)}</button>`
+               )
+               .join("")}
+           </div>
+           ${sleepers
+             .filter((s) => !s.ok)
+             .map((s) => `<div class="ot-live-reason">${esc(s.label)}: ${esc(this._liveReason(s))}</div>`)
+             .join("")}`
+        : "";
+    return `
+      <div class="ot-live-backdrop" role="dialog" aria-modal="true" aria-label="Live heart rate and breathing">
+        <div class="ot-live">
+          <div class="ot-live-head">
+            <div class="ot-studio-title">
+              <h3>Live heart rate and breathing</h3>
+              <span class="ot-muted-text">${esc(cur?.label || "This mat")}</span>
+            </div>
+            <button type="button" class="ot-btn-ico" data-action="live-close" aria-label="Close live view">${svgIco("close", 16)}</button>
+          </div>
+          <div class="ot-live-body">
+            ${switcher}
+            <div class="ot-live-grid">
+              ${tile("hr", "Heart rate", "bpm")}
+              ${tile("rr", "Breathing", "breaths/min")}
+            </div>
+            ${this._liveError ? `<div class="ot-alert-mini ot-err-txt">${esc(this._liveError)}</div>` : ""}
+            ${!active && this._liveStopNote ? `<div class="ot-alert-mini">${esc(this._liveStopNote)}</div>` : ""}
+            <div class="ot-live-run">
+              <span class="ot-live-count num" data-live="count">${esc(this._liveCountText())}</span>
+              ${
+                active
+                  ? `<button type="button" class="ot-btn ot-btn-primary" data-action="live-stop">Stop</button>`
+                  : `<button type="button" class="ot-btn ot-btn-primary" data-action="live-start">Start again</button>`
+              }
+            </div>
+            <p class="ot-live-note">Lie still. The first heart rate takes about 15 seconds and breathing about 25 seconds.</p>
+            <p class="ot-live-note">Live view pauses snore detection while it runs. Experimental: numbers are not yet checked against a pulse reading.</p>
+          </div>
+        </div>
+      </div>`;
+  }
+
   _renderStudio() {
     if (!this._studioOpen) return "";
     const dev = this._getStudioDevice() || {};
@@ -3807,6 +4260,30 @@ export class OpenThingsSleepCard extends HTMLElement {
         if (this._studioOpen) this._closeStudio();
         else this._closeDrawer();
       }
+    });
+    root.querySelector('[data-action="live-open"]')?.addEventListener("click", () => {
+      this._openLive();
+    });
+    root.querySelector('[data-action="live-close"]')?.addEventListener("click", () => {
+      this._closeLive();
+    });
+    root.querySelector('[data-action="live-stop"]')?.addEventListener("click", () => {
+      this._stopLive("Stopped.");
+    });
+    root.querySelector('[data-action="live-start"]')?.addEventListener("click", () => {
+      this._startLive();
+    });
+    root.querySelectorAll("[data-live-person]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-live-person");
+        if (mac && mac !== this._liveMac) {
+          this._liveMac = mac;
+          this._startLive();
+        }
+      });
+    });
+    root.querySelector(".ot-live-backdrop")?.addEventListener("click", (ev) => {
+      if (ev.target === ev.currentTarget) this._closeLive();
     });
     root.querySelector('[data-action="open-studio"]')?.addEventListener("click", () => {
       this.openStudio(this._selectedMac);
@@ -4922,6 +5399,43 @@ export class OpenThingsSleepCard extends HTMLElement {
         .ot-kv-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; }
         .ot-kv-list > div { display: flex; justify-content: space-between; padding: 6px 10px; border-radius: 8px; background: var(--ot-bg); }
         .ot-kv-list span { color: var(--ot-muted); }
+        .ot-hdr-actions .ot-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+        .ot-live-reason { font-size: 11.5px; color: var(--ot-muted); text-align: center; max-width: 36ch; line-height: 1.4; }
+        .ot-live-backdrop {
+          position: fixed; inset: 0; z-index: 9998; background: rgba(2, 6, 23, 0.56);
+          display: flex; align-items: center; justify-content: center; padding: 16px;
+        }
+        .ot-live {
+          width: min(640px, 100%); max-height: 92vh; background: var(--ot-bg); color: var(--ot-fg);
+          border-radius: 16px; border: 1px solid var(--ot-border); box-shadow: 0 24px 56px rgba(2, 6, 23, 0.38);
+          display: flex; flex-direction: column; overflow: hidden;
+        }
+        .ot-live-head {
+          display: flex; justify-content: space-between; align-items: center; gap: 10px;
+          padding: 12px 16px; border-bottom: 1px solid var(--ot-border); background: var(--ot-surface);
+        }
+        .ot-live-body { padding: 16px; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 14px; }
+        .ot-live-who { align-self: flex-start; }
+        .ot-live-who button:disabled { opacity: 0.5; cursor: not-allowed; }
+        .ot-live-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .ot-live-tile {
+          background: var(--ot-surface); border: 1px solid var(--ot-border); border-radius: 12px;
+          padding: 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0;
+        }
+        .ot-live-tile-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+        .ot-live-label { font-size: 12px; font-weight: 700; color: var(--ot-muted); }
+        .ot-live-state { font-size: 12px; font-weight: 600; min-height: 1.4em; text-align: right; }
+        .ot-live-read { display: flex; align-items: baseline; gap: 6px; min-height: 44px; }
+        .ot-live-num { font-size: 38px; font-weight: 700; line-height: 1; letter-spacing: -0.03em; min-width: 3ch; }
+        .ot-live-unit { font-size: 12px; color: var(--ot-muted); white-space: nowrap; }
+        .ot-live-conf { margin-left: auto; display: flex; flex-direction: column; gap: 3px; align-items: flex-end; align-self: center; }
+        .ot-live-conf-bar { width: 72px; height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--ot-fg) 12%, transparent); overflow: hidden; }
+        .ot-live-conf-bar i { display: block; height: 100%; width: 0; background: var(--ot-accent); border-radius: 999px; transition: width 400ms ease; }
+        .ot-live-conf-txt { font-size: 11px; color: var(--ot-muted); white-space: nowrap; min-width: 11ch; text-align: right; }
+        .ot-live-canvas { width: 100%; height: 84px; display: block; border-radius: 8px; background: var(--ot-bg); border: 1px solid var(--ot-border); }
+        .ot-live-run { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+        .ot-live-count { font-size: 13px; color: var(--ot-muted); }
+        .ot-live-note { margin: 0; font-size: 12px; color: var(--ot-muted); line-height: 1.5; }
         @media (max-width: 640px) {
           .ot-hero-grid, .ot-field-row, .ot-kv-list, .ot-st-physics-top, .ot-st-steps-grid, .ot-st-tune-grid { grid-template-columns: 1fr; }
           .ot-st-tiles { grid-template-columns: 1fr 1fr; }
@@ -4963,9 +5477,16 @@ export class OpenThingsSleepCard extends HTMLElement {
           .ot-drawer { width: 100%; max-width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; border: none; }
           .ot-drawer-head { padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px; }
           .ot-drawer-body { padding: 14px 14px calc(18px + env(safe-area-inset-bottom, 0px)); }
+          .ot-live-backdrop { padding: 0; }
+          .ot-hdr-actions [data-action="live-open"] .ot-live-lbl { display: none; }
+          .ot-live { width: 100%; max-width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; border: none; }
+          .ot-live-head { padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px; }
+          .ot-live-body { padding: 14px 14px calc(18px + env(safe-area-inset-bottom, 0px)); }
+          .ot-live-grid { grid-template-columns: 1fr; }
         }
         @media (prefers-reduced-motion: reduce) {
           .ot-cal-popover { animation: none !important; }
+          .ot-live-conf-bar i { transition: none; }
         }
       </style>
       <div id="ot-card-root"></div>
@@ -4994,10 +5515,15 @@ export class OpenThingsSleepCard extends HTMLElement {
       ${this._renderWeekCalendar()}
       ${this._renderDrawer()}
       ${this._renderStudio()}
+      ${this._renderLive()}
     `;
     this._bindEvents(cardRoot);
     if (this._studioOpen) {
       this._scheduleCalibPaint();
+    }
+    if (this._liveOpen) {
+      this._liveColors = null;
+      this._scheduleLivePaint();
     }
   }
 }
