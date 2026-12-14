@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1
+
+### Fixed
+- **Overnight AFib and movement readings**: the hub read the mat's half-hourly live upload with the wrong labels, so until the 6-hourly full upload arrived the `AFib probability` sensor showed heart-rhythm quality (75-99 instead of 0), and movement, breathing, apnea and HRV values were swapped among themselves. The labels now come from the mat's own firmware and were checked minute by minute against the full upload. The live upload has no AFib value, so those minutes wait for the full upload.
+- **Snoring detected now updates during the night** from the live upload (it carries a snoring flag the hub used to drop), instead of only every 6 hours.
+- **Firmware v106+ memory and microphone readings survive a Home Assistant restart**: the last 48 asleep/awake readings per mat are stored, and `sleep_push_evidence` in the device list is now that list.
+
 ## 0.9.0
 
 ### Changed

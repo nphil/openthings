@@ -210,7 +210,7 @@ def _serialize_device_summary(
         "snore_clip_count": hub.snore_clip_count(dev.mac) if hub is not None else 0,
         "supports_sleep_push": dev.model == MODEL_WSM02
         and (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE,
-        "sleep_push_evidence": dict(getattr(dev, "sleep_push_evidence", {}) or {}),
+        "sleep_push_evidence": [dict(e) for e in dev.sleep_push_evidence],
         "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
         "last_seen": dev.last_seen,
         "last_ip": dev.last_ip,
