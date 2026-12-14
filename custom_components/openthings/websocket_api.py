@@ -43,6 +43,7 @@ from .const import (
     MODEL_CODES,
     MODEL_LABELS,
     MODEL_WSM02,
+    SLEEP_PUSH_MIN_FIRMWARE,
     normalize_mac,
     normalize_person_entity_id,
     slugify_bed_id,
@@ -197,6 +198,8 @@ def _serialize_device_summary(
         "bed_side": dev.bed_side,
         "firmware_version": dev.firmware_version,
         "supports_live_calibration": dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104,
+        "supports_sleep_push": dev.model == MODEL_WSM02
+        and (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE,
         "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
         "last_seen": dev.last_seen,
         "last_ip": dev.last_ip,

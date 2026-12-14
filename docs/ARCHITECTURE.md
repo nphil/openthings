@@ -46,7 +46,20 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
 - **One presence rule for both upload formats** (`/maint` CSV and `storewamhf`): an empty (`stage=15`) row only clears `in_bed` after occupied minutes since the last event or 3 min after it, and an explicit `in_bed`/`out_of_bed` event wins over a sample with the same timestamp.
 - **Delayed historical uploads never become the live night**: a night is only made active when it starts at or after `last_presence_ts - 45 min`.
 - **Stale mats read `unavailable`, never `off`** (`presence.py`): after more than 45 min without contact while occupied (a sleeping WSM02 only reports every 30-33 min) or 10 min while empty, the `In bed`, `Asleep`, `Snoring detected` and `Sleep stage` entities and both shared-bed sensors go unavailable. A 60 s hub timer rewrites state when this flips. Score and history sensors stay available. A never-seen mat reports unknown.
-- **Live sleep latency is a firmware property**: once the mat classifies sleep it uploads only every ~30 min with data ~10 min old, so the live `Asleep` sensor trails the morning report's onset by about 40 min. History is unaffected.
+- **Sample-driven sleep is slow by firmware design** (traced in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md) section 7): the mat assigns each minute's sleep stage 10 min late, then holds sleep minutes for up to 30 min before releasing them, so anything derived from minute samples (the `Sleep stage` sensor, and `Asleep` on firmware <= 104) trails real sleep onset by about 40 min. This is a hold on the data, not an upload timer; syncing more often does not shorten it. History is unaffected.
+
+## Live Sleep State (push events, firmware v105+)
+
+- **Signal**: firmware `v105` sends `v2/event` type `76` (asleep) / `77` (awake again) the minute the mat's real-time `still_awake` flag changes while in bed. `SleepEngine.ingest_sleep_event` keeps the latest state; events older than the last one, or received while not in bed, are ignored. Bed entry and exit clear it.
+- **`Likely asleep`** (binary sensor, per mat): the raw push state, instant. Unavailable on firmware < 105 or when the mat is stale.
+- **`Asleep`** (binary sensor, per mat) is a confirmed latch: on once the push has said asleep for `ASLEEP_CONFIRM_S` (600 s), off once it has said awake for `AWAKE_CONFIRM_S` (300 s), off at once on bed exit. `SleepEngine.tick(now)` advances it from the hub's 60 s timer and after each ingest. The numbers come from 13 stored nights: the flag turned asleep at exactly the reported onset every night, and withdrawn asleep runs of 3 and 7 min occurred (plus 22-33 min dozes that no short delay can filter).
+- **Lost-push self-heal**: a newer occupied minute sample with `still_awake == 1` sets the state to awake, one with `still_awake == 0` and a sleep stage sets it to asleep, so a dropped event degrades to the old sample timing instead of sticking.
+- **Shared bed**: `Anyone asleep` / `Both asleep` use the confirmed value and the same availability rule as the in-bed pair.
+- **Older firmware**: mats on <= 104 keep the sample-based `Asleep` unchanged (`sleep_signal: "samples"` in the snapshot, `"push"` otherwise).
+
+## AFib Probability
+
+The mat's per-minute `afib_proba` (0-100) is reduced per night to `afib_max` and `afib_high_minutes` (>= 50), counting asleep minutes only (awake and handling minutes produce false highs). Exposed as the `AFib probability` sensor (attribute `high_minutes`), in overview rows, and per minute as `series.afib`. It is a screening hint, not a diagnosis.
 
 ## Non-Destructive Dual-Mat Cross-Correlation Fusion (`dual_mat_fusion.py`)
 
@@ -65,6 +78,7 @@ When two `WSM02` mats share a `bed_id` (`left` + `right`), `OpenThingsHub` pairs
    - Immediately followed by confirmed sustained sleep (`>= 10` asleep minutes within the 15 minutes after the run, by timestamp).
    - Preceded by sleep (`>= 3` asleep epochs) or calm stillness (`>= 70%` of occupied minutes in the 15 minutes before the run with `mvt_score <= 12` and median `<= 6`).
    - When Rule 5 fires, the firmware wake-up count is dropped and recounted from the corrected minutes, and the live `Time to sleep` / `Time to wake up` sensors use the corrected values.
+   - Minutes recovered or bridged by Rule 4 / Rule 5 are reported as estimated: `series.estimated` (1 per minute) and `estimated_sleep_s` in the fused night detail and each fused overview row. The Sleep Card draws them dashed and faded and adds "includes Nm estimated" next to total sleep; nothing shows when there are none.
 
 ## Shared-Bed Placement Guidance
 

@@ -92,24 +92,58 @@ Hardware packet and runtime testing uncovered three strict firmware expectations
 
 ---
 
-## 7. Reproducing & Verifying the Firmware Locally
+## 7. Minute Pipeline, Sleep Hold & Sync Triggers (why live sleep data is ~40 min late)
 
-No proprietary Withings firmware binary is distributed in this repository. To build and emulate `wsm02_yow_103.bin` from your own stock `WSM02` `v6201` image (`914,360` bytes, SHA-1 `53c555358613b96a4461553b0154dd678d660055`, SHA-256 `d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3`):
+Static analysis of stock `v6201` (addresses are application VAs; debug log strings quoted from the image). Measured on hardware: empty bed syncs every 2 min, in bed awake about every 3 min, asleep every 30-33 min with the newest minute about 10 min old.
+
+- **Minute record creation (`0x307CC`, called once per minute from the processing task at `0xA044`)**: logs `[LIVE] Creating new vasistas with timestamp = %d`. The new record goes into a **10-slot ring queue** (32-byte records, index at `ctx+0x140`).
+  - The real-time flag from `0x59678` is stored in bit 6 of record byte `0x13` for the **current** minute (`[LIVE] Store current asleep flag %d at t=%d`). This is the `still_awake` CSV column / vasistas type `153`.
+  - The stage classifier output `0x59668` is written into the record that is **10 slots old** (`[LIVE] sleep_stage=%d`, stage bits 7-10 of the half-word at `+6`, `0x780` = `NOT_IN_BED`). So a minute's Light/Deep/REM stage exists 10 min after that minute.
+  - That 10-min-old record is then handed to the store function below. When the current minute is `NOT_IN_BED` the queue is drained at once.
+- **TMP -> MAIN hold (`0x3064C`)**: records are kept in a temporary bank and only moved to the main (uploadable) bank when one of these holds: the record is `NOT_IN_BED`; its `still_awake` bit is set; or more than `0x708` (1800 s) passed since the newest main-bank record (`cmp.w r3, #0x708` at `0x306D4`). On a move, every held minute at or before the last `still_awake` minute is rewritten to `AWAKE` (`[LIVE] Rewriting vasistas (t = %d / asleep_ts = %d) from %s to AWAKE`); the pre-rewrite stage is kept in bits 2-5 of byte `0x13` (`sleep_stage_bef_rewrite`). This is Withings' own sleep-onset confirmation: sleep minutes are provisional for up to 30 min.
+- **Activity state machine (`0x2FBB8`, states in-bed / asleep / away at `ctx+0x310`, ctx `0x1FFF29D8`)**: has `asleep event` / `awake event` / `in bed event` / `out of bed event` transitions, but is fed from the MAIN bank (`0x30090`), i.e. after the hold. It fills the night summary (`night_events`); it is not a real-time signal.
+- **Maximum sync period (`0x4D2C2`)**: reads DB key `0x18E` (`DBLIB_IE_HIGH_FREQUENCY_SYNC`, session `ind.highfreqsync`) and returns `0xA8C0` (12 h) when off, else `0x21C` (540 s; patched to `0x78` = 120 s at `0x4D2E0`). It is only an upper bound used by the sync decision in the processing task (`[PROCESSING] Last synchro was %ds ago compared to maximum sync period %ld`); new main-bank data and events trigger syncs sooner.
+- **`v2/event` body formatter (`0x30D4C`)**: switches on the event type byte at `+8` with a 32-bit value at `+9`: `0x4A` -> `{"startdate":%ld}`, `0x4B` -> `{"enddate":%ld}`, `0x73`/`0x7C` -> `{"cause":%ld}`, `0x77` -> `{"number":%ld}`, `0x5A..0x68` via a jump table; other types get the default body, so new type ids are safe on the wire. The request is `action=fire&sessionid=..&type=%u&epoch=%ld[&userid][&ttl_app]&data=..` (builder at `0x31724`).
+- **How stock posts a presence event (`0x564C2`, called from the processing task at `0xA468`)**: an 18-byte struct (`+0` timestamp, `+4` user id from `0x28780`, `+8` type, `+9` value, `+13` expiry = timestamp + 180 s) goes to `0x318D8`, which notes "new measures" in the connection bookkeeping (`0x32814`) and copies the struct into a 5-slot queue (`0x30C7C`, `0x1FFF04DC`). The caller then requests a sync with `0x9040(5, tick from 0x374B0, -1)`.
+- **Processing task**: created at `0x9F74` with a stack of `0x4C0` words (4864 bytes), priority 4, entry `0xA665`.
+
+Consequence: the fastest trustworthy sleep signal is the real-time `still_awake` flag at minute creation, not the stage data. Shortening the sync period alone cannot make live sleep faster. Back-test on 13 stored nights (both mats): the flag turned to asleep at exactly the minute later reported as sleep onset on every night; 5 earlier asleep runs were later withdrawn (3, 7, 22, 24 and 33 min long); 1-5 flag changes per night.
+
+### v105: sleep-state push events ([firmware/wsm02_v105/](../firmware/wsm02_v105/))
+
+`v105` = `v104` plus one hook. The debug `printf` call at `0x308EC` inside minute record creation (arguments already `still_awake & 1` and the minute timestamp) is redirected to `yow_sleep_flag_hook`, which still calls the stock `printf`, then, while the mat's fast presence says in bed, posts an event exactly the way stock posts presence events whenever the flag changes: type **`0x4C` (76) = asleep**, **`0x4D` (77) = awake again**, followed by a sync request. Leaving the bed resets the state silently (the out-of-bed event covers it). The minute data path, the 30 min hold and the stage rewrite are untouched, and the extra radio use is one small request per change. State byte: `sleep_sent` in the reserved RAM block (`yow_state.h`). Extension space left after v105: 440 bytes. The hub confirms the push before turning `Asleep` on (see [ARCHITECTURE.md](ARCHITECTURE.md)).
+
+### Signals the firmware has that the hub does not use yet
+
+- **`afib_proba`** (per-minute CSV column / vasistas type `233`): collected and stored since the start; shown from integration `0.5.0`. On stored nights it is `0` in every asleep minute and only rises (75-99) in awake or handling minutes, so only asleep minutes are counted.
+- **Debug streams** gated by `IE_DEBUG_MASK` (DB item `0x5B`, RAM copy `0x1FFF383C`, getter `0x1F3A0`, setter `0x1F3B8`). The session response key **`ind.stp`** sets it (key table at `0x5E07C`, struct offset `0x84`, handler `0x31EEE`); the hub sends `0` today. Streams named in the image: PRESENCE, PSG, SNORING, ASLEEP (`asleep_forest_proba`, `wokeup_forest_proba`, `score_awake/light/deep/rem`), LM, HRV (`sdann`, `sdnn`, `rmssd`/`pnn50` 1 and 5 min, `quality_score`), MOV. Bit meanings and upload formats: [FIRMWARE_DEBUG_STREAMS.md](FIRMWARE_DEBUG_STREAMS.md).
+- **25 Hz live telemetry** (UDP 8446, v104) is only used by the Placement Studio. Snoring audio and a live heart/breathing view: [FIRMWARE_AUDIO_LIVE_STUDY.md](FIRMWARE_AUDIO_LIVE_STUDY.md).
+
+Analysis helper: [firmware/tools/fwdis.py](../firmware/tools/fwdis.py) (`dis`, `xref`, `str`).
+
+---
+
+## 8. Reproducing & Verifying the Firmware Locally
+
+No proprietary Withings firmware binary is distributed in this repository. To build and emulate `wsm02_yow_105.bin` from your own stock `WSM02` `v6201` image (`914,360` bytes, SHA-1 `53c555358613b96a4461553b0154dd678d660055`, SHA-256 `d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3`):
 
 ```bash
 # Requires Python 3.12+, zig, capstone, pyelftools, and unicorn
 export WSM02_STOCK_PATH=/path/to/wsm02_6201_stock.bin
 
-# Build latest v104 (with authenticated UDP 8446 live calibration & NVRAM 0x1F2):
-python3 firmware/wsm02_v104/build.py --stock "$WSM02_STOCK_PATH" --out wsm02_yow_104.bin
+# Build latest v105 (v104 + sleep-state push events):
+python3 firmware/wsm02_v105/build.py --source "$WSM02_STOCK_PATH" --output wsm02_yow_105.bin
+# Expected output SHA-256: c88f36ee021da4c59876e898d371cc28097b8aa7577ec5788ecb0a907129b603
+
+# Run full ARM Unicorn Bootloader/ABI emulation + host simulation suite for v105 (12 tests)
+python3 firmware/wsm02_v105/test_v105.py
+
+# v104 (authenticated UDP 8446 live calibration & NVRAM 0x1F2) and v103 remain reproducible:
+python3 firmware/wsm02_v104/build.py --source "$WSM02_STOCK_PATH" --output wsm02_yow_104.bin
 # Expected output SHA-256: c19a5491be32b097e7937ed3981d8e4d01bc1474cd3f16e83a8a4c1a7f4ac9b9
 
-# Run full ARM Unicorn Bootloader/ABI emulation + host simulation suite for v104
-python3 firmware/wsm02_v104/test_v104.py
-
-# Legacy v103 build remains reproducible from firmware/wsm02_v103/
-python3 firmware/wsm02_v103/build.py --stock "$WSM02_STOCK_PATH" --out wsm02_yow_103.bin
+python3 firmware/wsm02_v103/build.py --source "$WSM02_STOCK_PATH" --output wsm02_yow_103.bin
 # Expected output SHA-256: 0f44f2d89b77b9e94de4a402f324d81461382091d5367965ec907beb83fbc5a1
 ```
 
-Upload the resulting `wsm02_yow_104.bin` directly inside Step 1 of the OpenThings Sleep Card Setup Wizard (or place it in `<ha_config>/openthings_firmware/wsm02_yow_104.bin`).
+Upload the resulting `wsm02_yow_105.bin` directly inside Step 1 of the OpenThings Sleep Card Setup Wizard (or place it in `<ha_config>/openthings_firmware/wsm02_yow_105.bin`). A mat that is already set up takes it over Wi-Fi with the `openthings.stage_wifi_ota` service on its next check-in.
