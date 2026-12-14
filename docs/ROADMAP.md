@@ -1,11 +1,14 @@
 # OpenThings Roadmap & Future Ideas
 
-## Planned Next
-- **Opt-In Snoring Clip Recording, Playback UI, and Local AI Verification (`wsm02_v105` + Sleep Card)**:
-  - **Firmware (`wsm02_v105`)**: Opt-in ring buffer inside `yow_mic_block(int32_t *samples, int32_t count)` capturing short 5-10 second downsampled/ADPCM audio clips in RAM **while Wi-Fi is asleep** (avoiding Wi-Fi TX RF buzz on the mic frontend) whenever the on-device snoring detector triggers above an energy threshold.
-  - **Hub Upload & Local Retention**: Upload buffered clips on the next regular HTTPS sync (or dedicated local endpoint) with strict configurable retention (for example, auto-prune after 7 days or cap total MB) and explicit per-mat opt-in switch (off by default for privacy).
-  - **Sleep Card Playback UI**: Show timestamped snoring clip markers directly on the night timeline/hypnogram with an inline mini-waveform audio player (plus side attribution from dual-mat fusion so shared-bed users can verify which side snored).
-  - **Optional Local Audio / LLM Verification**: Optionally pass recorded snoring clips through a user-configured local audio classifier or local multimodal/LLM endpoint to confirm true snoring vs ambient noise (HVAC, talking, movement, pets) and refine snoring duration/episode accuracy.
+## Planned Next (in this order; one firmware change on a mat at a time)
+
+1. **Prove firmware `v105` sleep-state push on one mat**, then flash the second. Compare push times with the morning report's onset and with heart-rate and snoring coverage on the unflashed mat.
+2. **Night-report detail from the mat's debug streams** (hub only, no firmware): per-mat `ind.stp = 16`, a `format=bin` branch on `/maint` keyed by the `Session-Id` header that always answers `{"status":0,"body":{}}`, a parser for the seven CSV sections, then sleep-confidence, HRV detail and snoring intensity on the Sleep Card and as a few primary sensors. Units are unknown until real uploads are seen, so capture first, design second. Procedure and risks: [FIRMWARE_DEBUG_STREAMS.md](FIRMWARE_DEBUG_STREAMS.md).
+3. **Live heart-rate and breathing view** (hub only): compute both in the hub from the existing on-demand UDP 8446 pressure stream while the card's live view is open. The snoring microphone is blanked while Wi-Fi stays awake, so the view is time-capped. Design: [FIRMWARE_AUDIO_LIVE_STUDY.md](FIRMWARE_AUDIO_LIVE_STUDY.md).
+4. **Firmware `v106`**: carry the mat's own asleep-confidence number in the sleep-state push (instant, no extra uploads); shorten the debug-stream upload period from 6 h to about 30-60 min so the morning report is complete (measure the effect of the extra Wi-Fi time on snoring data on one mat first); add the small measurement fields the audio study needs (free heap, microphone amplitude).
+5. **Opt-in snoring clips** (firmware + hub + card): needs code space first. v105 leaves 440 bytes; the study proposes reclaiming UART-only debug-console code and teaching the patch builder to use scattered holes, proven unreachable with a one-night trap build. Then a capped number of short ADPCM clips per night, recorded only while Wi-Fi is down, uploaded through the stock binary uploader; off by default, with retention limits and timeline playback. Optional local classifier to confirm true snoring afterwards.
+
+Known no-op: the session flag `livezcr` has no reader in the firmware (see the audio/live study), so the hub's setting does nothing.
 
 ## Calibration & Dual-Mat Follow-Ups
 - Compare under-mattress factory-default baseline vs under-top-layer calibrated placement (`dp_enter_min` + empty baseline anchor) using tonight's raw vs fused crosstalk telemetry.
