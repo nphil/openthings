@@ -1,11 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Docs
+- Onboarding guide: official download link and SHA-256 for the stock WSM02 v6201 image, and a Firmware Status table showing which firmware builds are proven on a real mat.
+- README brought up to date (current firmware, sleep and health sensors, experimental features, full docs list); new troubleshooting entries for late overnight data, the `Asleep` delay and Wi-Fi firmware updates.
+
 ## 0.9.1
 
 ### Fixed
 - **Overnight AFib and movement readings**: the hub read the mat's half-hourly live upload with the wrong labels, so until the 6-hourly full upload arrived the `AFib probability` sensor showed heart-rhythm quality (75-99 instead of 0), and movement, breathing, apnea and HRV values were swapped among themselves. The labels now come from the mat's own firmware and were checked minute by minute against the full upload. The live upload has no AFib value, so those minutes wait for the full upload.
 - **Snoring detected now updates during the night** from the live upload (it carries a snoring flag the hub used to drop), instead of only every 6 hours.
 - **Firmware v106+ memory and microphone readings survive a Home Assistant restart**: the last 48 asleep/awake readings per mat are stored, and `sleep_push_evidence` in the device list is now that list.
+
+### Firmware (source in `firmware/`; nothing is flashed automatically)
+- **v107, two emulator-tested images**: `107t`, a trap build that replaces unused console code with a fault instruction to prove that space is never reached, and `107`, the opt-in snoring clip recorder linked into that space (RAM only, off by default, stops when the microphone is muted, at most 6 clips per night, only while Wi-Fi is idle). The builder can now patch several code gaps in one image. Status on real mats: [Firmware Status](docs/ONBOARDING.md#firmware-status).
 
 ## 0.9.0
 
