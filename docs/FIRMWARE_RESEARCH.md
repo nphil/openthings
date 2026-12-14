@@ -113,6 +113,32 @@ Consequence: the fastest trustworthy sleep signal is the real-time `still_awake`
 
 `v105` = `v104` plus one hook. The debug `printf` call at `0x308EC` inside minute record creation (arguments already `still_awake & 1` and the minute timestamp) is redirected to `yow_sleep_flag_hook`, which still calls the stock `printf`, then, while the mat's fast presence says in bed, posts an event exactly the way stock posts presence events whenever the flag changes: type **`0x4C` (76) = asleep**, **`0x4D` (77) = awake again**, followed by a sync request. Leaving the bed resets the state silently (the out-of-bed event covers it). The minute data path, the 30 min hold and the stage rewrite are untouched, and the extra radio use is one small request per change. State byte: `sleep_sent` in the reserved RAM block (`yow_state.h`). Extension space left after v105: 440 bytes. The hub confirms the push before turning `Asleep` on (see [ARCHITECTURE.md](ARCHITECTURE.md)).
 
+### v106: evidence on the sleep push ([firmware/wsm02_v106/](../firmware/wsm02_v106/))
+
+`v106` = `v105` plus evidence in the body of the type 76/77 `v2/event` request. Nothing else changes (same hook, same events, debug-stream period and OTA untouched).
+
+- **How.** The hook stores the two forest probabilities in the event's value field (`+9`, two `u16`) when it posts. The stock body formatter `0x30D4C` answers `0` for these types; its shared unhandled exit at `0x30D66` (8 stock bytes `00205df8044b7047`) is replaced by `b.w` to a small wrapper that tail-calls `yow_event_body(ev, buf, len)`. For types `0x4C`/`0x4D` it writes the JSON below with the stock `snprintf` (`0x4AE49`); every other type still returns `0`, so stock events are unchanged (tested for `0x4A` and an unhandled type).
+- **Body** (goes into `data=`, URL-encoded by the stock builder like any other event body, 97 B encoded in the worst case; the 255 B request limit is not at risk):
+
+  ```json
+  {"a":744,"w":301,"hf":61234,"hm":40120,"mp":123456}
+  ```
+
+  | Key | Meaning | Scale | Source | When sampled |
+  | :--- | :--- | :--- | :--- | :--- |
+  | `a` | `asleep_forest_proba` ("still awake" probability; high while awake, 0 after onset) | 0..1024 | u32 at `0x1FFF1858` (ctx `0x1FFF0E78 + 0x9E0`), low 16 bits | event moment |
+  | `w` | `wokeup_forest_proba` | 0..1024 | u32 at `0x1FFF18D4` (ctx `+0xA5C`), low 16 bits | event moment |
+  | `hf` | heap bytes free now | bytes (max 94,808) | `0x1FFF3894` | when the request is built |
+  | `hm` | heap minimum ever free (high-water mark of use) | bytes | `0x1FFF3890` | when the request is built |
+  | `mp` | microphone peak absolute sample, larger of the current and the last completed window of 400 unblanked 147 ms blocks (about 59 s of microphone time) | raw 24-bit magnitude, 0..8,388,608 (the stock RMS code works on `x >> 2`) | `yow_mic_block`, state `mic_peak_cur/last` | when the request is built |
+
+  `a` and `w` are the same two numbers the ASLEEP debug record stores (`0x3033C` reads the same two addresses) and sit next to the flag the hook already uses (`ctx + 0x9DC`).
+- **Extension space.** Used 9,022 B, **190 B free** (v105: 8,772 B used, 440 B free). v106 adds 250 B. No console code was reclaimed.
+- **Stack.** Sleep hook frame 56 B (measured in the emulator, excluding the stock functions it calls, which stock already called from the same task). Event body 24 B including the formatter prologue, plus 8 B of `snprintf` arguments (excludes `snprintf` itself, which the same task already runs at deeper frames in the request builder).
+- **State.** `yow_state_t` grows from 168 to 180 B (slot is 192 B): `mic_peak_cur`, `mic_peak_last`, `mic_peak_blocks`.
+- **Only a real mat can confirm:** that `0x1FFF1858` holds the current minute's value at the moment of the hook and not the previous one's; that the heap counters are in use as expected (`hm` is only meaningful as a night-long minimum); the real scale of `mp`; and that the hub accepts the longer `data` body.
+- **Left out:** `hr_x10`/`rr_x10`, the debug-stream upload period (to be measured separately), and any console-code reclaim (analysis only: audio study, section 2.4).
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column / vasistas type `233`): collected and stored since the start; shown from integration `0.5.0`. On stored nights it is `0` in every asleep minute and only rises (75-99) in awake or handling minutes, so only asleep minutes are counted.
@@ -137,6 +163,11 @@ python3 firmware/wsm02_v105/build.py --source "$WSM02_STOCK_PATH" --output wsm02
 
 # Run full ARM Unicorn Bootloader/ABI emulation + host simulation suite for v105 (12 tests)
 python3 firmware/wsm02_v105/test_v105.py
+
+# v106 (v105 + evidence on the sleep push events); 16 tests:
+python3 firmware/wsm02_v106/build.py --source "$WSM02_STOCK_PATH" --output wsm02_yow_106.bin
+# Expected output SHA-256: 62492728ca12573387983623a7fd9cedb35277e93e0adc4e140662cef875a288
+python3 firmware/wsm02_v106/test_v106.py
 
 # v104 (authenticated UDP 8446 live calibration & NVRAM 0x1F2) and v103 remain reproducible:
 python3 firmware/wsm02_v104/build.py --source "$WSM02_STOCK_PATH" --output wsm02_yow_104.bin

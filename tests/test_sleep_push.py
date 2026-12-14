@@ -182,3 +182,22 @@ def test_capability_change_bumps_snapshot() -> None:
     assert eng.current_snapshot()["sleep_signal"] == "samples"
     eng.set_sleep_push_supported(True)
     assert eng.current_snapshot()["sleep_signal"] == "push"
+
+
+def test_push_evidence_scales_and_rejects_junk() -> None:
+    import pytest
+
+    pytest.importorskip("aiohttp")
+    from custom_components.openthings.hub import parse_sleep_push_evidence
+
+    got = parse_sleep_push_evidence('{"a":744,"w":3,"hf":61234,"hm":40120,"mp":123456}')
+    assert got == {
+        "still_awake_pct": 72.7,
+        "woke_up_pct": 0.3,
+        "heap_free": 61234,
+        "heap_min_free": 40120,
+        "mic_peak": 123456,
+    }
+    assert parse_sleep_push_evidence('{"a":0}') == {"still_awake_pct": 0.0}
+    for junk in (None, "", "not json", "[1,2]", '{"a":"x","hf":-5}'):
+        assert parse_sleep_push_evidence(junk) == {}
