@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0
+
+### New
+- **Live heart rate and breathing (experimental)**: a small Live button in the card header opens a view with heart rate, breathing rate, confidence and moving traces for the selected sleeper, worked out in the hub from the mat's on-demand pressure stream. It shows a number only when the signal is clear, stops by itself after 2 minutes and pauses snore detection while it runs. Not yet checked against a pulse reading. Admin command `openthings/record_live_stream` saves a raw recording for that check.
+- **Firmware v106 support (image built, not required)**: the hub reads the mat's own asleep and woke-up probabilities, free memory and microphone peak that v106 attaches to its asleep/awake pushes (`sleep_push_evidence` in the device list).
+
 ## 0.7.0
 
 ### New

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import hmac
 import ipaddress
 import json
 import logging
+import os
 import secrets
 import socket
 import ssl
@@ -76,6 +78,7 @@ from .dual_mat_fusion import (
     build_fused_snapshot,
 )
 from .debug_streams import derive_night_detail
+from .live_vitals import LiveVitalsEstimator
 from .presence import mat_is_stale, newer_presence
 from .sleep_engine import (
     SleepEngine,
@@ -148,6 +151,8 @@ class OpenThingsDevice:
     active_activity_id: int | None = None
 
     calibration_profile: dict[str, Any] = field(default_factory=dict)
+    # Mat's own numbers on the last asleep/awake push (firmware 106+); memory only.
+    sleep_push_evidence: dict[str, Any] = field(default_factory=dict)
 
     def to_storage_dict(self, max_nights: int | None = None) -> dict[str, Any]:
         return {
@@ -175,6 +180,32 @@ class OpenThingsDevice:
             "session_count": self.session_count,
             "active_activity_id": self.active_activity_id,
         }
+
+
+_PUSH_EVIDENCE_FIELDS: tuple[tuple[str, str, float | None], ...] = (
+    ("a", "still_awake_pct", 100 / 1024),
+    ("w", "woke_up_pct", 100 / 1024),
+    ("hf", "heap_free", None),
+    ("hm", "heap_min_free", None),
+    ("mp", "mic_peak", None),
+)
+
+
+def parse_sleep_push_evidence(raw: Any) -> dict[str, Any]:
+    """Decode the JSON body firmware 106+ attaches to asleep/awake pushes."""
+    try:
+        body = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, name, scale in _PUSH_EVIDENCE_FIELDS:
+        value = _opt_int(body.get(key))
+        if value is None or value < 0:
+            continue
+        out[name] = round(value * scale, 1) if scale else value
+    return out
 
 
 def _compute_ctp() -> dict[str, int]:
@@ -232,6 +263,27 @@ class _OpenThingsUdpProtocol(asyncio.DatagramProtocol):
         _LOGGER.debug("Calibration UDP socket error: %s", exc)
 
 
+LIVE_RECORDING_KEEP = 5
+
+
+def _write_live_recording(out_dir: Path, mac: str, started: int, data: dict[str, Any]) -> str:
+    """Write one gzip JSON recording and keep only the newest few. Runs in the executor."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = f"live_recording_{mac.replace(':', '')}_{started}.json.gz"
+    tmp = out_dir / (name + ".tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+        json.dump({k: v for k, v in data.items() if k != "file"}, fh, separators=(",", ":"))
+    os.replace(tmp, out_dir / name)
+    old = sorted(
+        out_dir.glob("live_recording_*.json.gz"),
+        key=lambda p: (p.stat().st_mtime, p.name),
+        reverse=True,
+    )
+    for path in old[LIVE_RECORDING_KEEP:]:
+        path.unlink(missing_ok=True)
+    return name
+
+
 class OpenThingsHub:
     """In-process TLS 1.3 and HTTP ingestion hub for Withings hardware."""
 
@@ -284,6 +336,10 @@ class OpenThingsHub:
         self._calib_rx_meta: dict[str, dict[str, Any]] = {}
         self._calib_ack_waiters: dict[tuple[str, int], Any] = {}
         self._calib_next_sub_id: int = 1
+        # Live heart/breathing estimators: exist only while a card asks for them.
+        self._calib_vitals: dict[str, LiveVitalsEstimator] = {}
+        self._calib_vitals_subs: dict[str, set[int]] = {}
+        self._recording_macs: set[str] = set()
         self._fusion_snap_cache: dict[str, tuple[tuple[int, str, int], dict[str, Any]]] = {}
         self._stale_state: dict[str, bool] = {}
         self._stale_unsub: Callable[[], None] | None = None
@@ -864,9 +920,22 @@ class OpenThingsHub:
             if waiter is not None and not waiter.done():
                 waiter.set_result(payload)
 
-        for sub_cb, _ in list((self._calib_subs.get(mac) or {}).values()):
+        vitals: dict[str, Any] | None = None
+        estimator = self._calib_vitals.get(mac)
+        if estimator is not None:
             try:
-                sub_cb(payload)
+                vitals = estimator.add_frame(
+                    uptime_ms, int(frame["press_mmhg100"]), bool(frame["in_bed"])
+                )
+            except Exception:  # noqa: BLE001 - never let the live view break the stream
+                _LOGGER.debug("Live vitals update failed mac=%s", mac, exc_info=True)
+        vitals_subs = self._calib_vitals_subs.get(mac) or ()
+        for sub_id, (sub_cb, _) in list((self._calib_subs.get(mac) or {}).items()):
+            try:
+                if vitals is not None and sub_id in vitals_subs:
+                    sub_cb({**payload, "vitals": vitals})
+                else:
+                    sub_cb(payload)
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("Calibration subscriber callback failed mac=%s", mac, exc_info=True)
 
@@ -925,13 +994,19 @@ class OpenThingsHub:
         cb: Callable[[dict[str, Any]], None],
         *,
         rate_hz: int = 5,
+        vitals: bool = False,
     ) -> int:
+        """Subscribe to live frames; ``vitals`` also delivers the ~1 Hz heart/breathing result."""
         norm = normalize_mac(mac)
         rate = max(1, min(10, int(rate_hz)))
         sub_id = self._calib_next_sub_id
         self._calib_next_sub_id += 1
         subs = self._calib_subs.setdefault(norm, {})
         subs[sub_id] = (cb, rate)
+        if vitals:
+            self._calib_vitals_subs.setdefault(norm, set()).add(sub_id)
+            if norm not in self._calib_vitals:
+                self._calib_vitals[norm] = LiveVitalsEstimator()
         eff_rate = self._effective_calib_rate(norm)
         self._send_udp_control(norm, op=OP_START, rate_hz=eff_rate, ttl_s=12, flags=1)
         existing = self._calib_keepalive_tasks.get(norm)
@@ -944,6 +1019,67 @@ class OpenThingsHub:
             except RuntimeError:
                 pass
         return sub_id
+
+    def get_live_vitals(self, mac: str) -> dict[str, Any] | None:
+        """Newest heart/breathing result while a card is watching, else None."""
+        est = self._calib_vitals.get(normalize_mac(mac))
+        return est.latest if est is not None else None
+
+    async def async_record_live_stream(self, mac: str, seconds: float) -> dict[str, Any]:
+        """Collect raw live frames for ``seconds`` and save them for offline analysis."""
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or dev.model != MODEL_WSM02:
+            return {"ok": False, "error": "not_found", "mac": norm}
+        if (dev.firmware_version or 0) < 104:
+            return {
+                "ok": False,
+                "error": "firmware_upgrade_required",
+                "mac": norm,
+                "required_firmware_version": 104,
+            }
+        if norm in self._recording_macs:
+            return {"ok": False, "error": "already_recording", "mac": norm}
+
+        frames: list[list[int]] = []
+
+        def _collect(frame: dict[str, Any]) -> None:
+            frames.append(
+                [
+                    int(frame["uptime_ms"]),
+                    int(frame["press_mmhg100"]),
+                    1 if frame["in_bed"] else 0,
+                    int(frame["tx_seq"]),
+                ]
+            )
+
+        self._recording_macs.add(norm)
+        started_at = time.time()
+        sub_id = self.subscribe_calibration(norm, _collect, rate_hz=10)
+        try:
+            await asyncio.sleep(max(0.0, float(seconds)))
+        finally:
+            self.unsubscribe_calibration(norm, sub_id)
+            self._recording_macs.discard(norm)
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "mac": norm,
+            "started_at": started_at,
+            "seconds": float(seconds),
+            "firmware_version": dev.firmware_version,
+            "fields": ["uptime_ms", "press_mmhg100", "in_bed", "tx_seq"],
+            "count": len(frames),
+            "frames": frames,
+            "file": None,
+        }
+        if self.hass is not None:
+            out_dir = Path(self.hass.config.path("openthings_data"))
+            name = await self.hass.async_add_executor_job(
+                _write_live_recording, out_dir, norm, int(started_at), result
+            )
+            result["file"] = f"openthings_data/{name}"
+        return result
 
     def set_calibration_rate(self, mac: str, sub_id: int, rate_hz: int) -> int:
         norm = normalize_mac(mac)
@@ -966,6 +1102,12 @@ class OpenThingsHub:
         if not subs:
             return
         subs.pop(sub_id, None)
+        vit_subs = self._calib_vitals_subs.get(norm)
+        if vit_subs is not None:
+            vit_subs.discard(sub_id)
+            if not vit_subs:
+                self._calib_vitals_subs.pop(norm, None)
+                self._calib_vitals.pop(norm, None)
         if not subs:
             self._calib_subs.pop(norm, None)
             task = self._calib_keepalive_tasks.pop(norm, None)
@@ -1667,6 +1809,8 @@ class OpenThingsHub:
         for mac in list(self._calib_subs):
             self._send_udp_control(mac, op=OP_STOP, rate_hz=0, ttl_s=0)
         self._calib_subs.clear()
+        self._calib_vitals.clear()
+        self._calib_vitals_subs.clear()
         for key in list(self._calib_ack_waiters):
             fut = self._calib_ack_waiters.pop(key, None)
             if fut is not None and not fut.done():
@@ -1910,6 +2054,14 @@ class OpenThingsHub:
             self._tick_sleep(dev)
             dev.engine.ingest_event(ev_type, epoch)
             self._tick_sleep(dev)
+            if ev_type in (EVENT_ASLEEP, EVENT_AWAKE):
+                evidence = parse_sleep_push_evidence(params.get("data"))
+                if evidence:
+                    dev.sleep_push_evidence = {
+                        "event": "asleep" if ev_type == EVENT_ASLEEP else "awake",
+                        "epoch": epoch,
+                        **evidence,
+                    }
         ev_label = {
             EVENT_IN_BED: "in_bed",
             EVENT_OUT_OF_BED: "out_of_bed",

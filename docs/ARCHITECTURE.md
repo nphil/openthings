@@ -57,9 +57,22 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
 - **Shared bed**: `Anyone asleep` / `Both asleep` use the confirmed value and the same availability rule as the in-bed pair.
 - **Older firmware**: mats on <= 104 keep the sample-based `Asleep` unchanged (`sleep_signal: "samples"` in the snapshot, `"push"` otherwise).
 
+**Push evidence (firmware 106+)**: asleep/awake pushes may carry a JSON `data` body `{a, w, hf, hm, mp}`: still-awake and woke-up forest probabilities (0..1024, exposed as percent), free heap now and minimum ever (bytes), and microphone peak (raw 24-bit magnitude). `parse_sleep_push_evidence` decodes it; the last one per mat is kept in memory and returned as `sleep_push_evidence` by `openthings/list_devices`. It does not change the sleep state logic.
+
 ## AFib Probability
 
 The mat's per-minute `afib_proba` (0-100) is reduced per night to `afib_max` and `afib_high_minutes` (>= 50), counting asleep minutes only (awake and handling minutes produce false highs). Exposed as the `AFib probability` sensor (attribute `high_minutes`), in overview rows, and per minute as `series.afib`. It is a screening hint, not a diagnosis.
+
+## Live Heart Rate and Breathing (`live_vitals.py`, on demand, experimental)
+
+The Live view in the card shows heart rate and breathing computed in the hub from the pressure stream the mat already sends during a calibration subscription. No firmware change, no new entities, nothing stored.
+
+- **Opt-in**: `openthings/subscribe_calibration` takes `vitals: true` (default false) and `max_s` (10 to 300 s, default 300). Only then does the hub create a `LiveVitalsEstimator` for that mat; the Placement Studio pays nothing. The estimator is dropped with the last vitals subscriber.
+- **Output**: about once a second the `frame` event carries `frame.vitals`: `state`, per-signal `hr_state` / `rr_state` (`ok`, `measuring`, `no_signal`, `moving`, `empty_bed`, `rate_too_low`), `hr_bpm`, `rr_bpm`, a 0-100 confidence each, and a 100-point `wave` (breathing) and `pulse` trace with `wave_end_idx` on a 10 Hz grid. Vitals are not kept in the frame history.
+- **Method**: pressure is resampled to a 10 Hz grid and split into a breathing band (6-30 per min, 30 s window) and a heart band (42-150 bpm, 20 s window, breathing harmonics projected out). The rate is the shortest-lag autocorrelation peak within 85% of the best, parabolic interpolation. A value shows only when its confidence passes a gate (heart 58, breathing 80), at least 3 of the last 5 estimates agree (within 8% / 12%), and the signal is above a small amplitude floor. Large swings give `moving` (held 6 s, then a settle time); a gap over 1 s or a clock reset restarts the windows. Frame rates below 4.5 Hz give `rate_too_low`.
+- **Cost**: about 2 to 3 microseconds per frame and about 0.5 ms for the once-per-second estimate.
+- **Limits**: the hub ends a vitals subscription after `max_s` (`{event: "ended", reason: "time_limit"}`), so a forgotten card never keeps the mat streaming. While streaming, the mat pauses its snore detection. Needs firmware 104 or newer.
+- **Validation status**: tuned and tested on synthetic signals only (rates recovered within about 0.6 bpm heart and 0.1 per min breathing; no false values in about 35,000 noise-only updates). Accuracy on a real sleeper against a pulse reference is NOT validated, which is why the card calls it experimental. Admin command `openthings/record_live_stream` (`mac`, `seconds` 10 to 300) writes the raw frames to `openthings_data/live_recording_<mac>_<unix>.json.gz` (newest 5 kept) so the estimator can be replayed against a reference later.
 
 ## Debug Stream Capture (`debug_streams.py`, per mat, default off)
 

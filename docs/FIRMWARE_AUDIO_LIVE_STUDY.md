@@ -12,7 +12,7 @@ Addresses are virtual addresses in the stock image unless a `YOW_*` name is give
 
 | Feature | Verdict | Main risk |
 | :--- | :--- | :--- |
-| **A. Opt-in snoring audio clips** | **GO, in two steps.** Step 0 is a tiny measurement build; step 1 is the clip recorder. | **Code space.** Free extension space is 440 B (v105); a clip recorder needs about 1.5-2 KB. Internal flash is full, so the space must come from stock code that is dead on a normal mat (UART-shell commands, about 20 KB). The patch builder only knows one contiguous extension today. Second risk: free heap is unmeasured. |
+| **A. Opt-in snoring audio clips** | **GO, in two steps.** Step 0 is a tiny measurement build; step 1 is the clip recorder. | **Code space.** Free extension space is 190 B (v106; 440 B in v105); a clip recorder needs about 1.5-2 KB. Internal flash is full, so the space must come from stock code that is dead on a normal mat (UART-shell commands, about 20 KB). The patch builder only knows one contiguous extension today. Second risk: free heap is unmeasured. |
 | **B. Live HR/breathing on the card** | **GO, hub-side compute from the existing UDP stream (0 firmware bytes).** Optional 40-byte firmware extra. | The stream carries one pressure sample per frame at 1-10 Hz, not the 25 Hz waveform. Heart rate from that is fine at 10 Hz but unproven on real data. |
 
 Plain version: B can start now with no firmware change. A needs about 2 KB freed from stock code first, and one measurement of free memory.
@@ -24,7 +24,7 @@ Plain version: B can start now with no firmware change. A needs about 2 KB freed
 ### 1.1 Chip, memory map, heap
 
 - MCU is Kinetis K22-class Cortex-M4 (inferred: SIM at `0x40048000`, I2S0 at `0x4002F000`, SP `0x20010000`).
-- Internal flash is full. App slot ends at `FLASH_LIMIT = 0x7FFF8`; the v105 patched image ends at `0x7FE54`. Extension region is `0x7DA54..0x7FE54` (`EXTRA = 0x2400`); `extensionFreeBeforeTail = 440` B, `extensionUsedBeforeTail = 8772` B (verified, `wsm02_yow_105.candidate.json`). The earlier "500-600 B" figure is obsolete.
+- Internal flash is full. App slot ends at `FLASH_LIMIT = 0x7FFF8`; the v105 patched image ends at `0x7FE54`. Extension region is `0x7DA54..0x7FE54` (`EXTRA = 0x2400`); `extensionFreeBeforeTail = 440` B, `extensionUsedBeforeTail = 8772` B for v105 (verified, `wsm02_yow_105.candidate.json`); v106 uses 9,022 B and leaves **190 B** (`wsm02_yow_106.candidate.json`). The earlier "500-600 B" figure is obsolete.
 - RAM is `0x1FFF0000..0x20010000` (128 KB) (verified: heap descriptor `0x5DBB4`).
   - Static data/bss: `0x1FFF0000..0x1FFF5C68` = 23,656 B.
   - YOW state slot: `0x1FFF5C68`, 192 B (`yow_state_t`, `_Static_assert <= 0xC0`).
@@ -107,12 +107,35 @@ So a clip recorder can trigger on that flag without any new detector. Because th
 
 ### 2.4 Where code space can come from
 
-1. **Free extension**: 440 B. Not enough.
+1. **Free extension**: 190 B after v106 (440 B before). Not enough.
 2. **Grow the container**: not possible, internal flash ends at `0x7FFF8`. (verified)
 3. **Overwrite dead stock code (recommended).** The UART debug shell is only started when a console cable is detected (`0x77B4 "UART IS CONNECTED"` then `bl 0x26170`; `0x26114` allocates the 16 KB stack and 6.4 KB state). Its command table (`0x41E0..0x43A0`, about 50 entries: `i2s`, `spiflash`, `wifi`, `wftl`, `iflash`, `mcuflash`, `raw_data`, `reset_ctx`, ...) is referenced from nowhere else. A closure analysis (script run offline, not kept) of everything reachable **only** from those handlers found **160 functions, about 20.9 KB** (strict: any function with an outside caller, outside literal-pool pointer or data pointer was excluded). Largest single blocks: `wifi` `0x2B4F8` (1,868 B), `spiflash` `0x27890` (1,556 B), `pressure` `0x8900` (764 B), `bt` `0x16FE0` (700 B), `wftl` `0x2A814` (688 B), `raw_data` `0x253F8` (684 B). Sizes are to the next function start (estimate).
-   - Cost: UART commands stop working (developer cable only). The table entries must be removed or pointed at a stub so a console user cannot jump into new code (table size field not yet located, **unknown**).
+   - Cost: UART commands stop working (developer cable only). The table entries must be removed or pointed at a stub so a console user cannot jump into new code (see the findings below for the table layout).
    - Risk (inferred): calls through RAM function pointers built with `movw/movt` would be missed by the closure. Mitigation: first release fills the holes with a trap instruction and runs a night on the second mat before any real code goes in.
    - Needs builder work: v105 places code in one appended region; the holes are scattered, so the linker script needs one section per hole. Two holes (`0x2B4F8` plus `0x27890`) give about 3.4 KB.
+   **Findings of the v106 offline re-analysis (stock `v6201`, verified unless tagged).**
+
+   - **Gate.** The shell is started in exactly one place: `0x77C8 bl 0x26170`, behind a console-cable test (`0x77AE..0x77B4`: `0x4E820(0x5CAF0)` then `cbz`; `0x4E820` has no other caller). `0x26114` (task and 16 KB stack allocation) is called only from `0x26170`. Without a cable nothing in the shell runs. A user at the console can still run every command, so the commands go away with the cable-only feature.
+   - **Table.** 55 entries of 8 bytes (`name pointer, handler pointer|1`) at `0x41E0..0x43A0`, searched by the pointer pair `0x41E0`/`0x43A0` stored at `0x25E30`/`0x25E34` (the `0x2F630` hit is the unrelated YOW command table). Command names: `wifi spiflash pressure raw_data micro bt dblib wftl update push_button dhcpd i2s perso ktd2026 calibration iflash pls mcuflash mcu_temp gpio` and 35 more, including the ones that must stay usable on a cable (`help`, `reset`, `factory_reset`, `exit`).
+   - **Method.** Linear scan of the application image for direct `bl`/`b.w` targets, aligned literal-pool words that point into code, and `movw`/`movt` pairs that build a code address (all treated as references). Functions run from one referenced address to the next. Starting from the 55 handlers plus `0x26170`/`0x26114`, take everything reachable, then repeatedly drop every function that has a reference from outside the set (code that is not shell, or a data table above `0x5DB00`). The table and the gated call at `0x77C8` count as inside. The result is the set of functions whose **every** reference comes from shell code. All 55 handlers remain in the set, so no command is shared with normal code.
+   - **Size.** 200 functions, **26.4 KB** by extent (an upper bound: an extent includes literal pools and padding up to the next referenced address). The earlier stricter count of 160 functions / 20.9 KB is the safe planning number.
+   - **Largest contiguous regions** (extent, functions inside):
+
+     | Region | Bytes | Functions | Command(s) |
+     | :--- | ---: | ---: | :--- |
+     | `0x2B1EC..0x2BC30` | 2,628 | 6 | `wifi` (handler `0x2B4F8`; the command alone owns 3,788 B in 25 functions) |
+     | `0x276F0..0x27EA4` | 1,972 | 6 | `spiflash` (`0x27890`) |
+     | `0x085A8..0x08BFC` | 1,620 | 6 | `pressure` (`0x8900`) |
+     | `0x22D6C..0x23150` | 996 | 6 | `micro` and helpers |
+     | `0x16EF8..0x1729C` | 932 | 3 | `bt` |
+     | `0x253F8..0x25744` | 844 | 2 | `raw_data` |
+     | `0x2A814..0x2AAC4` | 688 | 1 | `wftl` |
+     | `0x1F078..0x1F31C` | 676 | 2 | `dblib` |
+
+     21 regions are at least 400 B and 3 are at least 1,000 B. The three largest alone give 6.2 KB, three times the 2 KB the clip recorder needs.
+   - **What is not proven.** Calls through RAM pointers that are built from data (a pointer table copied at run time) or from `adr`/computed addresses are invisible to this scan **(inferred)**. The trap-fill night (all chosen regions filled with a permanent-fault instruction, one night on the second mat) is still the real test, and its success is the evidence to go on.
+   - **What the patch builder needs** (not done in v106; the builder still writes one contiguous region). (1) A hole list (start, length, name) pinned in `constants.py` with the stock bytes of each hole, checked before overwriting. (2) Compile with one section per function and bin-pack functions into holes, then link once with a generated script that places each function section at its assigned address, so calls between holes and to stock code resolve (all addresses are within the 16 MB branch range). (3) Fill every unused hole byte with the trap instruction so a stray jump faults instead of running garbage. (4) Point the handler word of each removed command at one tiny existing stub (or remove the 8-byte entry and shrink the end pointer at `0x25E34`, which also needs the container size checks and the new table end to stay aligned). (5) Extend the `allowed` byte set, the recipe `writes` and the "only these bytes changed" assertion to the holes, and add a test that runs each removed command's table entry in the emulator to prove it no longer lands in a hole. The recipe format already stores each change with its before-hash, so it needs no change.
+
 4. Other candidates, not chosen: rodata debug strings (needs fixing every log call), the alternative presence forest selected by `debug_mask` (`0x9010`, data size not measured), BLE/WBS05 handlers (shared code, higher risk).
 
 Recommended: option 3, starting with `0x2B4F8` and `0x27890`.
@@ -244,6 +267,8 @@ Ship (a) now with no firmware change. Add (c) only if a recorded night shows the
 ---
 
 ## 4. Step 0: a measurement build (about 60 B)
+
+**Status (v106, built, not yet flashed):** free heap now (`hf`), minimum ever free heap (`hm`) and the per-minute-window microphone peak (`mp`) ride on the sleep push events; see `FIRMWARE_RESEARCH.md`, section "v106". `hr_x10` / `rr_x10` were left out.
 
 Before any clip code, a small probe release answers the unknowns that block A and cross-checks B. It reuses telemetry fields that only echo hub config:
 
