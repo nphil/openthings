@@ -12,9 +12,18 @@ OpenThings provides a frictionless Bluetooth onboarding wizard directly inside t
 - **Custom Firmware Image (`wsm02_yow_105.bin`)**:
   Only needed when flashing a stock mat for the first time (mats already running the custom firmware skip flashing automatically). `v105` is the current image; `v104` and `v103` builds are still accepted.
 
-### Building `wsm02_yow_105.bin` from Your Stock Backup
+### Building `wsm02_yow_105.bin` from the Stock Image
 
-For copyright hygiene, proprietary stock firmware binaries are not bundled in this repository. With Python 3.12+, `zig`, `capstone` and `pyelftools` installed, build the patched image locally from your own WSM02 v6201 stock firmware dump (914,360 bytes; the file starts with its own length, not a text marker):
+For copyright hygiene, proprietary stock firmware binaries are not bundled in this repository. With Python 3.12+, `zig`, `capstone` and `pyelftools` installed, build the patched image locally from the WSM02 v6201 stock firmware (914,360 bytes; the file starts with its own length, not a text marker).
+
+Download the stock image from Withings' own firmware server:
+
+```text
+https://cdnfw.withings.net/wsm02/wsm02_6201_ecJHuz.bin
+SHA-256 d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3
+```
+
+The build checks the size, SHA-256 and SHA-1 of the source and refuses any other file, so a changed or missing download cannot produce a bad image. If the link stops working, any copy with this SHA-256 is the same file.
 
 ```bash
 python3 firmware/wsm02_v105/build.py \

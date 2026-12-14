@@ -191,7 +191,7 @@ Analysis helper: [firmware/tools/fwdis.py](../firmware/tools/fwdis.py) (`dis`, `
 
 ## 8. Reproducing & Verifying the Firmware Locally
 
-No proprietary Withings firmware binary is distributed in this repository. To build and emulate `wsm02_yow_105.bin` from your own stock `WSM02` `v6201` image (`914,360` bytes, SHA-1 `53c555358613b96a4461553b0154dd678d660055`, SHA-256 `d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3`):
+No proprietary Withings firmware binary is distributed in this repository. To build and emulate `wsm02_yow_105.bin` from the stock `WSM02` `v6201` image (`914,360` bytes, SHA-1 `53c555358613b96a4461553b0154dd678d660055`, SHA-256 `d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3`), download it from Withings' firmware server, `https://cdnfw.withings.net/wsm02/wsm02_6201_ecJHuz.bin` (the URL the Withings cloud offers a mat in its session `syp` reply; public, checked 2026-12-14), then:
 
 ```bash
 # Requires Python 3.12+, zig, capstone, pyelftools, and unicorn
