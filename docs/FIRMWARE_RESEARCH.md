@@ -139,6 +139,45 @@ Consequence: the fastest trustworthy sleep signal is the real-time `still_awake`
 - **Only a real mat can confirm:** that `0x1FFF1858` holds the current minute's value at the moment of the hook and not the previous one's; that the heap counters are in use as expected (`hm` is only meaningful as a night-long minimum); the real scale of `mp`; and that the hub accepts the longer `data` body.
 - **Left out:** `hr_x10`/`rr_x10`, the debug-stream upload period (to be measured separately), and any console-code reclaim (analysis only: audio study, section 2.4).
 
+### v107: snoring clip recorder and its trap build ([firmware/wsm02_v107/](../firmware/wsm02_v107/))
+
+**Answer first.** v107 is two images, built and emulator-tested, **not flashed**. `wsm02_yow_107t.bin` is v106 with the dead UART-console code overwritten by a permanent-fault instruction (the "trap build"); one quiet night on the spare mat proves nothing ever runs that code. `wsm02_yow_107.bin` is the opt-in snoring clip recorder placed into that same dead space. Clips are off by default.
+
+**Required hardware order (do not skip or reorder):** (1) v105 for a night, (2) v106 for a night, (3) the trap build `107t` for a night on the spare mat, (4) only then the recorder `107`. A mat that faults or reboots on the trap night means a hole is not dead: stop.
+
+- **Variant: RAM only, no flash staging.** A clip is held in one 34,108 B heap block and uploaded at the next sync. Reason: whether the stock raw-data flash module would accept a custom record type cannot be proven offline (it is a task fed by a typed request queue, folding types and owning its own erase scheduling). RAM-only is fully provable in the emulator. Cost: 34 KB of heap is held from the start of a clip until it is uploaded or discarded, so the recorder refuses to start unless free heap is at least the block plus a margin (`CLIP_HEAP_MARGIN`, 24,576 B, a guess to be tuned from the v106 `hf`/`hm` numbers).
+- **Holes (stock bytes pinned by SHA-256 in `constants.py`, checked before writing).** Found with `firmware/tools/shell_closure.py` (functions reachable only from console commands; `--check START:END` lists any reference entering a region from outside it).
+
+| Hole | Range | Size | Used by recorder | Trap bytes | Only outside reference |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| wifi | `0x2B1EC..0x2BC30` | 2,628 | 1,753 | 875 | table `0x437C` -> `0x2B4F8` |
+| spiflash | `0x276F0..0x27EA4` | 1,972 | 0 | 1,972 | table `0x4344` -> `0x27890` |
+| pressure | `0x085A8..0x08BFC` | 1,620 | 0 | 1,620 | table `0x42FC` -> `0x8900` |
+
+  Total 6,220 B, 1,753 B used, 4,467 B stay trap. The three console commands `wifi`, `spiflash` and `pressure` now do nothing (their table handler points at a 4-byte stub in the extension). `help`, `reset`, `factory_reset` and `exit` are untouched. A console cable is the only thing that loses anything.
+- **Extension.** `107t`: 9,026 B used, 186 B free (the 4-byte stub). `107`: 9,050 B used, **162 B free** (three call sites and the stub).
+- **Builder.** `build.py --variant v106|107t|107`. Hole code is compiled with one section per function, packed first-fit-decreasing into the holes, linked with a generated script, and every unused hole byte is `FF DE` (`udf #0xFF`). `--variant v106` reproduces the v106 image byte for byte.
+- **Where it hooks.** Microphone block hook `0x80AE` (the v106 extension code calls `yow_clip_feed` first); minute record hook (reads the stock mic-mute item `0xF4` itself, loads the opt-in); `bl 0x1F3A0` at `0x1A8AC` (once per sync, right after the session starts) is redirected to `yow_clip_sync_hook`, which calls the stock function then uploads a ready clip; the end-of-sync cleanup persists a pending opt-in change; the response header scanner passes `X-Yow-Cmd: clips_on|clips_off` on.
+- **Gates (all must hold to start a clip).** Opt-in on; mic-mute item `0xF4` read back as clear (an unreadable item counts as muted; refreshed every minute, and read again live just before any upload); snoring flag rising edge; in bed; Wi-Fi manager state below 2 and no microphone blanking tail; at least 10 min since the last clip start; at most 6 clips per night (after the 6th, wait 8 h from the last start); free heap enough. Mid-clip: opt-out or mute discards the clip, Wi-Fi coming up or leaving bed ends it early with the abort flag.
+- **Opt-in.** `X-Yow-Cmd: clips_on` / `clips_off` (case-insensitive, exact). The RAM flag changes at once; the value is written to new NVRAM item `0x1F3` (`'YLC1'`, on, 3 pad) at the end of the sync. No item or a wrong magic means off. Residual risk: a reboot between an `off` command and the end of that sync can revert to the stored value.
+- **Wire format (contract with the hub).** `maint?action=store&source=1&type=9&format=bin` via the stock binary uploader (`0x31A0C`), `Session-Id` header as usual. Body: 16-byte header (little endian) then blocks.
+
+| Bytes | Field |
+| :--- | :--- |
+| 0-3 | `YSNC` |
+| 4 | version = 1 |
+| 5 | codec = 1 (IMA ADPCM, 4 bit, mono) |
+| 6 | right shift applied to the 24-bit samples (build constant `CLIP_SHIFT`, 8) |
+| 7 | flags, bit 0 = aborted early |
+| 8-9 | sample rate 8152 |
+| 10-11 | samples per block 1200 |
+| 12-15 | clip start, epoch seconds |
+
+  Each block: int16 predictor before the block, u8 step index before the block, u8 zero, then 600 bytes (two samples per byte, low nibble first, standard IMA tables). At most 56 blocks (33,840 B plus header); an aborted clip has fewer. One clip per POST. A clip is dropped when the hub answers status 0; otherwise kept for one retry, then dropped. No deviation from the contract was needed.
+- **Measured in the emulator.** Encoding one block: 54,581 instructions (about 45 per sample; a Cortex-M4 cycle count is roughly 1 to 2 times that, so a few percent of the 147 ms block period at any plausible clock; an estimate, not a cycle-accurate measurement). Idle block: 22 instructions. Stack: 52 B per block, 68 B at clip start (excludes stock callees `malloc`, epoch getter). Static RAM: none (the YOW slot is fully used at 192 B). Heap: 34,108 B per clip. Decoded with an independent Python IMA decoder: 29.7 dB SNR against the encoder input (29.4 dB against the clean 440 Hz tone) at the test amplitude.
+- **Build and test.** See section 8. The suite (`test_v107.py`, 77 tests) re-runs the whole v106 suite on all three images, checks byte identity of the v105 and v106 builds, that every hole byte is trap or recorder code, that the console table points nowhere into a hole, and drives the recorder in the emulator through the real hooks (gates one by one, abort on Wi-Fi, 7th clip, retry rules, opt-in persistence, exact upload bytes).
+- **Only a real mat can confirm.** Snoring flag at `0x1FFF2730`; that the sync hook runs with a live session so `0x31A0C` works there; free heap during a TLS upload; the real microphone scale (and so the shift); the hub's status reply and session keep-alive after a 34 KB body; behaviour of `db_get`/`db_set` for item `0x1F3`; that no hole is ever reached through a RAM pointer (that is the trap night); actual cycle cost.
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column / vasistas type `233`): collected and stored since the start; shown from integration `0.5.0`. On stored nights it is `0` in every asleep minute and only rises (75-99) in awake or handling minutes, so only asleep minutes are counted.
@@ -168,6 +207,14 @@ python3 firmware/wsm02_v105/test_v105.py
 python3 firmware/wsm02_v106/build.py --source "$WSM02_STOCK_PATH" --output wsm02_yow_106.bin
 # Expected output SHA-256: 62492728ca12573387983623a7fd9cedb35277e93e0adc4e140662cef875a288
 python3 firmware/wsm02_v106/test_v106.py
+
+# v107 (v106 + trap build + snoring clip recorder); 77 tests, includes the v106 suite on all three images:
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 107t --output wsm02_yow_107t.bin
+# Expected output SHA-256: c502a3572a1540537e381fc13ef30fb52761dea841d03f3495d4c8db660547e6
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 107 --output wsm02_yow_107.bin
+# Expected output SHA-256: b0674e6991657bf2050b02fb1f5b2da0fbe5b9c2f0b6105c0cf4082f2982d3c3
+# (--variant v106 rebuilds the exact v106 image)
+python3 firmware/wsm02_v107/test_v107.py
 
 # v104 (authenticated UDP 8446 live calibration & NVRAM 0x1F2) and v103 remain reproducible:
 python3 firmware/wsm02_v104/build.py --source "$WSM02_STOCK_PATH" --output wsm02_yow_104.bin

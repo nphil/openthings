@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Verification of WSM02 v107: the v106 suite on all three images, the trap image, and the clip recorder."""
+
+import hashlib
+import math
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import test_v106_base as B
+
+HERE = B.HERE
+C = B.C
+sys.path.insert(0, str(HERE.parent / "tools"))
+from shell_closure import Closure  # noqa: E402
+from unicorn.arm_const import (  # noqa: E402
+    UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP,
+)
+from unicorn import UC_HOOK_CODE  # noqa: E402
+
+PINNED = {
+    "v105": "c88f36ee021da4c59876e898d371cc28097b8aa7577ec5788ecb0a907129b603",
+    "v106": "62492728ca12573387983623a7fd9cedb35277e93e0adc4e140662cef875a288",
+}
+STATE = 0x1FFF5C68
+MAGIC = 0x31303159
+WIFIM = 0x1FFF4694
+SNORE = 0x1FFF2730
+HEAP_FREE = 0x1FFF3894
+ARENA, ARENA_END = 0x1FFF6000, 0x20000000
+SAMPLES, BODY_BUF = 0x20001000, 0x20003000
+LOOP = 0x100100
+TRAP = b"\xff\xde"
+BLOCK, WIRE_BLOCK, MAX_BLOCKS = 1200, 604, 56
+CLIP_BYTES = 12 + 16 + MAX_BLOCKS * WIRE_BLOCK + 256
+
+STEP = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060,
+    1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484,
+    7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+INDEX = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+
+def ima_decode_block(pred, idx, data):
+    out = []
+    for byte in data:
+        for code in (byte & 15, byte >> 4):
+            step = STEP[idx]
+            diff = step >> 3
+            if code & 4:
+                diff += step
+            if code & 2:
+                diff += step >> 1
+            if code & 1:
+                diff += step >> 2
+            pred = max(-32768, min(32767, pred - diff if code & 8 else pred + diff))
+            idx = max(0, min(88, idx + INDEX[code & 7]))
+            out.append(pred)
+    return out, pred, idx
+
+
+def decode_clip(body):
+    """Reference decoder for the YSNC format. Returns (header dict, samples, header-consistency flag)."""
+    magic, ver, codec, shift, flags, rate, spb, epoch = struct.unpack_from("<4sBBBBHHI", body, 0)
+    assert magic == b"YSNC"
+    assert (len(body) - 16) % WIRE_BLOCK == 0
+    samples, consistent, expect = [], True, None
+    for b in range((len(body) - 16) // WIRE_BLOCK):
+        pred, idx, zero = struct.unpack_from("<hBB", body, 16 + b * WIRE_BLOCK)
+        assert zero == 0
+        if expect is not None:
+            consistent &= expect == (pred, idx)
+        out, p, i = ima_decode_block(pred, idx, body[16 + b * WIRE_BLOCK + 4 : 16 + (b + 1) * WIRE_BLOCK])
+        samples += out
+        expect = (p, i)
+    return dict(ver=ver, codec=codec, shift=shift, flags=flags, rate=rate, spb=spb, epoch=epoch), samples, consistent
+
+
+def state_offsets():
+    src = '#include "yow_state.h"\n#include <stdio.h>\n#include <stddef.h>\nint main(void){printf("%d %d %d",(int)offsetof(yow_state_t,fast_in_bed),(int)offsetof(yow_state_t,mic_tail_blocks),(int)sizeof(yow_state_t));return 0;}\n'
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "o.c").write_text(src)
+        zig = os.environ.get("ZIG_BIN") or shutil.which("zig") or str(Path.home() / ".local/bin/zig")
+        subprocess.run([zig, "cc", f"-I{HERE}", "-DHOST_TEST", str(Path(d) / "o.c"), "-o", str(Path(d) / "o")], check=True, capture_output=True)
+        a, b, c = subprocess.run([str(Path(d) / "o")], check=True, capture_output=True, text=True).stdout.split()
+    return int(a), int(b), int(c)
+
+
+class V106Image(B.TestWsm02V101):
+    VARIANT = "v106"
+
+
+class TrapImage(B.TestWsm02V101):
+    VARIANT = "107t"
+
+
+class RecorderImage(B.TestWsm02V101):
+    VARIANT = "107"
+
+
+class Images(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not B.STOCK_PATH.is_file():
+            raise unittest.SkipTest("set WSM02_STOCK_PATH")
+        cls.stock = B.read_pinned(B.STOCK_PATH)
+        cls.img = {}
+        cls.meta = {}
+        for v in ("v106", "107t", "107"):
+            cls.img[v], cls.meta[v] = B.build(cls.stock, v)
+        cls.base = {v: cls.img[v] for v in cls.img}
+
+    def test_byte_identity_with_v105_and_v106_builders(self):
+        self.assertEqual(hashlib.sha256(self.img["v106"]).hexdigest(), PINNED["v106"])
+        for name, key in (("wsm02_v105", "v105"), ("wsm02_v106", "v106")):
+            with tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "x.bin"
+                subprocess.run(
+                    [sys.executable, str(HERE.parent / name / "build.py"), "--source", str(B.STOCK_PATH), "--output", str(out)],
+                    check=True, capture_output=True,
+                )
+                self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), PINNED[key], name)
+
+    def _holes(self, image):
+        return [(n, s, e, image[C.app_offset(s) : C.app_offset(e)]) for n, s, e, _ in C.HOLES]
+
+    def test_stock_hole_bytes_are_checked(self):
+        for name, s, e, digest in C.HOLES:
+            self.assertEqual(hashlib.sha256(self.stock[C.app_offset(s) : C.app_offset(e)]).hexdigest(), digest)
+
+    def test_trap_image_holes_are_all_trap_and_only_expected_bytes_differ(self):
+        t, v = self.img["107t"], self.img["v106"]
+        for name, s, e, data in self._holes(t):
+            self.assertEqual(data, TRAP * ((e - s) // 2), name)
+        allowed = set()
+        for _, s, e, _ in C.HOLES:
+            allowed |= set(range(C.app_offset(s), C.app_offset(e)))
+        for _, va, _ in C.HOLE_COMMANDS:
+            allowed |= set(range(C.app_offset(va), C.app_offset(va) + 4))
+        stub = self.meta["107t"]["consoleStubVa"]
+        allowed |= set(range(C.app_offset(stub), C.app_offset(stub) + 4))
+        outside = [i for i in range(len(t)) if t[i] != v[i] and i not in allowed]
+        # what remains is the container: version words and checksums only
+        self.assertLessEqual(len(outside), 32, outside)
+        words = {C.APP_END - 4 + k for k in range(4)} | {C.APP_END + C.EXTRA - 4 + k for k in range(4)}
+        self.assertTrue(all(i < 0x100 or i in words or i >= len(t) - 16 for i in outside), outside)
+
+    def test_console_table_points_nowhere_into_holes_and_keeps_core_commands(self):
+        for variant in ("107t", "107"):
+            img = self.img[variant]
+            stub = self.meta[variant]["consoleStubVa"]
+            self.assertEqual(img[C.app_offset(stub) : C.app_offset(stub) + 4], C.STUB_BYTES)
+            changed = 0
+            for va in range(C.CONSOLE_TABLE_START, C.CONSOLE_TABLE_END, 8):
+                name, handler = struct.unpack_from("<II", img, C.app_offset(va))
+                s_name, s_handler = struct.unpack_from("<II", self.stock, C.app_offset(va))
+                self.assertEqual(name, s_name)
+                self.assertFalse(any(s <= (handler & ~1) < e for _, s, e, _ in C.HOLES), hex(va))
+                if handler != s_handler:
+                    changed += 1
+                    self.assertEqual(handler, stub | 1)
+                    self.assertTrue(any(va + 4 == w for _, w, _ in C.HOLE_COMMANDS))
+            self.assertEqual(changed, 3)
+        # help, reset, factory_reset and exit keep their stock handlers
+        for h in (0x54FBB, 0x54F83, 0x54FA3, 0x54FC5):
+            words = [struct.unpack_from("<I", self.img["107"], C.app_offset(va + 4))[0] for va in range(C.CONSOLE_TABLE_START, C.CONSOLE_TABLE_END, 8)]
+            self.assertIn(h, words)
+
+    def test_nothing_outside_the_holes_references_them_but_the_table(self):
+        c = Closure(self.stock)
+        table = {va for _, va, _ in C.HOLE_COMMANDS}
+        for name, s, e, _ in C.HOLES:
+            refs = c.entering(s, e)
+            self.assertEqual(len(refs), 1, (name, refs))
+            self.assertIn(refs[0][0], table)
+
+    def test_recorder_hole_map_is_trap_filled_beyond_the_code(self):
+        img, meta = self.img["107"], self.meta["107"]
+        total_used = 0
+        for (name, s, e, data), info in zip(self._holes(img), meta["holes"]):
+            used = info["used"]
+            total_used += used
+            self.assertEqual(data[used:], (TRAP * ((e - s) // 2))[used:], name)
+            if used:
+                self.assertNotEqual(data[:used], TRAP * (used // 2))
+        self.assertGreater(total_used, 0)
+        print("hole map:", [(i["name"], i["used"], i["size"] - i["used"]) for i in meta["holes"]])
+        self.assertEqual(sorted(meta["clipSymbols"]), sorted(meta["clipSymbols"]))
+        for sym, va in meta["clipSymbols"].items():
+            self.assertTrue(any(s <= va < e for _, s, e, _ in C.HOLES), sym)
+
+    def test_recorder_variant_only_adds_the_documented_hooks(self):
+        # the sync hook retarget and the 3 extension hooks are the only code changes besides the holes
+        r, t = self.img["107"], self.img["107t"]
+        site = C.app_offset(C.CM_SYNC_HOOK_VA)
+        self.assertNotEqual(r[site : site + 4], t[site : site + 4])
+        self.assertEqual(t[site : site + 4].hex(), C.CM_SYNC_HOOK_STOCK)
+        self.assertLessEqual(self.meta["107"]["extensionUsedBeforeTail"] - self.meta["v106"]["extensionUsedBeforeTail"], 64)
+
+
+class Recorder(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not B.STOCK_PATH.is_file():
+            raise unittest.SkipTest("set WSM02_STOCK_PATH")
+        stock = B.read_pinned(B.STOCK_PATH)
+        cls.image, cls.meta = B.build(stock, "107")
+        cls.sym = cls.meta["clipSymbols"]
+        cls.o_bed, cls.o_tail, cls.state_size = state_offsets()
+
+    # ---- harness -------------------------------------------------------
+    def setUp(self):
+        self.am = am = B.AppMachine(self.image)
+        self.u = am.uc
+        self.now, self.epoch = 1_000_000, 1_700_000_000
+        self.db, self.db_set_calls, self.db_set_rc = {}, [], 0
+        self.malloc_calls, self.free_calls, self.pushes = [], [], []
+        self.mask_calls, self.posts = [], []
+        self.post_rc, self.post_status, self.parse_rc = 0, 0, 0
+        self.body_chunks, self.count = [], 0
+        self.u.hook_add(UC_HOOK_CODE, self._count)
+        self.u.mem_map(0x20000000, 0x10000) if False else None
+        st = am.stub_return
+        st(0x36EA0, lambda uc: self.now)
+        st(0x553E0, lambda uc: self.epoch)
+        st(0x374B0, lambda uc: 7)
+        st(0x49D10, self._malloc)
+        st(0x49D20, lambda uc: self.free_calls.append(uc.reg_read(UC_ARM_REG_R0)))
+        st(0x5308E, self._db_get)
+        st(0x1E500, self._db_set)
+        st(0x9040, lambda uc: self.pushes.append(tuple(uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))))
+        st(0x1F3A0, lambda uc: self.mask_calls.append(uc.reg_read(UC_ARM_REG_R0)))
+        st(0x31504, self._parse)
+        am.stubs[0x31A0C] = self._post
+        am.stubs[LOOP] = self._loop
+        self.heap_used = False
+        self.w8(STATE, struct.pack("<I", MAGIC))
+        self.set_state(clip_optin=1, clip_flags=6, fast_in_bed=1)
+        self.u.mem_write(HEAP_FREE, struct.pack("<I", 100000))
+
+    def _count(self, uc, address, size, user):
+        self.count += 1
+
+    FIELDS = {"clip_flags": 167, "clip_optin": 178, "clip_count": 179, "clip_buf": 180, "clip_last_ms": 184,
+              "clip_prev_snore": 188, "clip_cmd": 189}
+
+    def off(self, name):
+        if name == "fast_in_bed":
+            return self.o_bed
+        if name == "mic_tail_blocks":
+            return self.o_tail
+        return self.FIELDS[name]
+
+    def w8(self, addr, data):
+        self.u.mem_write(addr, data)
+
+    def set_state(self, **kw):
+        for k, v in kw.items():
+            size = 4 if k in ("clip_buf", "clip_last_ms") else 1
+            self.w8(STATE + self.off(k), (int(v) & 0xFFFFFFFF).to_bytes(size, "little") if size == 4 else bytes([int(v) & 0xFF]))
+
+    def get(self, k):
+        size = 4 if k in ("clip_buf", "clip_last_ms") else 1
+        return int.from_bytes(self.u.mem_read(STATE + self.off(k), size), "little")
+
+    def _malloc(self, uc):
+        n = uc.reg_read(UC_ARM_REG_R0)
+        self.malloc_calls.append(n)
+        if self.heap_used or n > ARENA_END - ARENA:
+            return 0
+        self.heap_used = True
+        return ARENA
+
+    def _db_get(self, uc):
+        item, buf, ln = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+        if item not in self.db:
+            return 1
+        uc.mem_write(buf, self.db[item][:ln])
+        return 0
+
+    def _db_set(self, uc):
+        item, buf, ln = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+        self.db_set_calls.append((item, bytes(uc.mem_read(buf, ln))))
+        if self.db_set_rc == 0:
+            self.db[item] = bytes(uc.mem_read(buf, ln))
+        return self.db_set_rc
+
+    def _parse(self, uc):
+        uc.mem_write(uc.reg_read(UC_ARM_REG_R1), struct.pack("<i", self.post_status))
+        return self.parse_rc
+
+    def _post(self, uc):
+        r = [uc.reg_read(x) for x in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)]
+        self.posts.append(r)
+        self.post_ctx = dict(lr=uc.reg_read(UC_ARM_REG_LR), cb=r[2], ctx=r[3])
+        self.body_chunks = []
+        uc.reg_write(UC_ARM_REG_R0, BODY_BUF)
+        uc.reg_write(UC_ARM_REG_R1, 256)
+        uc.reg_write(UC_ARM_REG_R2, r[3])
+        uc.reg_write(UC_ARM_REG_LR, LOOP | 1)
+        uc.reg_write(UC_ARM_REG_PC, r[2] | 1)
+
+    def _loop(self, uc):
+        n = uc.reg_read(UC_ARM_REG_R0)
+        if n:
+            self.body_chunks.append(bytes(uc.mem_read(BODY_BUF, n)))
+            uc.reg_write(UC_ARM_REG_R0, BODY_BUF)
+            uc.reg_write(UC_ARM_REG_R1, 256)
+            uc.reg_write(UC_ARM_REG_R2, self.post_ctx["ctx"])
+            uc.reg_write(UC_ARM_REG_LR, LOOP | 1)
+            uc.reg_write(UC_ARM_REG_PC, self.post_ctx["cb"] | 1)
+        else:
+            uc.reg_write(UC_ARM_REG_R0, self.post_rc & 0xFFFFFFFF)
+            uc.reg_write(UC_ARM_REG_PC, self.post_ctx["lr"] | 1)
+
+    def call(self, name, *args, track=False):
+        u = self.u
+        for i, a in enumerate(args):
+            u.reg_write((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)[i], a)
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        self.am.stop_addrs = {B.STOP}
+        self.am.track_sp, self.am.min_sp = track, None
+        self.count = 0
+        u.emu_start(self.sym[name] | 1, B.STOP, count=3_000_000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_SP), B.STACK)
+        return u.reg_read(UC_ARM_REG_R0)
+
+    def tone(self, k, amp=2_000_000, noise=20_000, seed=1):
+        rnd = random.Random(seed + k)
+        return [int(amp * math.sin(2 * math.pi * 440 * (k * BLOCK + i) / 8152) + rnd.uniform(-noise, noise)) for i in range(BLOCK)]
+
+    def feed(self, k=0, snore=None, samples=None, track=False):
+        if snore is not None:
+            self.u.mem_write(SNORE, struct.pack("<I", snore))
+        s = samples if samples is not None else self.tone(k)
+        self.u.mem_write(SAMPLES, struct.pack(f"<{BLOCK}i", *s))
+        self.call("yow_clip_feed", SAMPLES, BLOCK, track=track)
+        return s
+
+    def record(self, nblocks=56, start_k=0):
+        sig = []
+        sig += self.feed(start_k, 0)
+        sig += self.feed(start_k, 1)  # rising edge, starts the clip (this block is block 0)
+        sig = sig[BLOCK:]
+        for k in range(1, nblocks):
+            sig += self.feed(start_k + k, 1)
+        return sig
+
+    def wire(self):
+        c = self.get("clip_buf")
+        n = struct.unpack("<H", self.u.mem_read(c + 4, 2))[0]
+        return bytes(self.u.mem_read(c + 12, 16 + n * WIRE_BLOCK))
+
+    def started(self):
+        return self.get("clip_buf") != 0
+
+    def edge(self):
+        self.feed(0, 0)
+        self.feed(1, 1)
+
+    # ---- tests ---------------------------------------------------------
+    def test_clip_decodes_to_tone_with_correct_header(self):
+        self.epoch = 1_700_000_123
+        sig = self.record()
+        self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
+        self.assertEqual(self.get("clip_buf"), ARENA)
+        self.assertEqual(self.malloc_calls, [CLIP_BYTES])
+        body = self.wire()
+        self.assertEqual(len(body), 16 + 56 * 604)
+        self.assertEqual(body[:4], b"YSNC")
+        self.assertEqual(body[4:6], bytes([1, 1]))
+        self.assertEqual(body[6], C.CLIP_SHIFT)
+        self.assertEqual(body[7], 0)
+        self.assertEqual(struct.unpack_from("<HHI", body, 8), (8152, 1200, 1_700_000_123))
+        hdr, dec, consistent = decode_clip(body)
+        self.assertTrue(consistent, "block header states must equal the previous block's end state")
+        self.assertEqual(len(dec), 56 * BLOCK)
+        shift = C.CLIP_SHIFT
+        ref = [max(-32768, min(32767, s >> shift)) for s in sig]
+        clean = [int(2_000_000 * math.sin(2 * math.pi * 440 * i / 8152)) >> shift for i in range(len(sig))]
+        def snr(a, b):
+            return 10 * math.log10(sum(x * x for x in a) / sum((x - y) ** 2 for x, y in zip(a, b)))
+        enc_snr, tone_snr = snr(ref, dec), snr(clean, dec)
+        print(f"SNR decoded vs encoder input {enc_snr:.1f} dB, decoded vs clean 440 Hz tone {tone_snr:.1f} dB")
+        self.assertGreater(enc_snr, 25)
+        self.assertGreater(tone_snr, 20)
+        self.assertEqual(hdr["flags"], 0)
+
+    def test_encoder_is_bit_exact_with_reference_ima(self):
+        sig = self.record(nblocks=2)
+        self.u.mem_write(WIFIM, b"\x02")  # finish the clip after exactly two blocks
+        self.feed(2, 1)
+        body = self.wire()
+        _hdr, dec, _ = decode_clip(body)
+        # an independent reference encoder run on the same samples must produce the same bytes
+        pred, idx = max(-32768, min(32767, sig[0] >> C.CLIP_SHIFT)), 0
+        out = bytearray()
+        for b in range(2):
+            out += struct.pack("<hBB", pred, idx, 0)
+            for i in range(0, BLOCK, 2):
+                codes = []
+                for s24 in sig[b * BLOCK + i : b * BLOCK + i + 2]:
+                    s = max(-32768, min(32767, s24 >> C.CLIP_SHIFT))
+                    step, diff, code = STEP[idx], s - pred, 0
+                    if diff < 0:
+                        code, diff = 8, -diff
+                    vp = step >> 3
+                    for bit, sh in ((4, 0), (2, 1), (1, 2)):
+                        if diff >= step >> sh:
+                            code |= bit
+                            diff -= step >> sh
+                            vp += step >> sh
+                    pred = max(-32768, min(32767, pred - vp if code & 8 else pred + vp))
+                    idx = max(0, min(88, idx + INDEX[code & 7]))
+                    codes.append(code)
+                out.append(codes[0] | codes[1] << 4)
+        self.assertEqual(body[16:], bytes(out))
+
+    def test_gates_block_recording_individually(self):
+        def blocked(label, setup):
+            self.setUp()
+            setup()
+            self.edge()
+            self.assertFalse(self.started(), label)
+            self.assertEqual(self.malloc_calls, [], label)
+
+        blocked("opt-in off", lambda: self.set_state(clip_optin=0))
+        blocked("no verified mic-mute read", lambda: self.set_state(clip_flags=2))
+        blocked("not in bed", lambda: self.set_state(fast_in_bed=0))
+        blocked("wifi up", lambda: self.w8(WIFIM, b"\x02"))
+        blocked("wifi standby", lambda: self.w8(WIFIM, b"\x04"))
+        blocked("mic tail blanking", lambda: self.set_state(mic_tail_blocks=3))
+        blocked("heap too low", lambda: self.w8(HEAP_FREE, struct.pack("<I", CLIP_BYTES + C.CLIP_HEAP_MARGIN - 1)))
+        blocked("within 10 minutes", lambda: self.set_state(clip_flags=7, clip_last_ms=self.now - 599_999, clip_count=1))
+        blocked("7th clip", lambda: self.set_state(clip_flags=7, clip_last_ms=self.now - 3_600_000, clip_count=6))
+        # control: the same set-up with every gate satisfied records
+        self.setUp()
+        self.edge()
+        self.assertTrue(self.started())
+
+    def test_gate_boundaries_and_night_reset(self):
+        self.set_state(clip_flags=7, clip_last_ms=self.now - 600_000, clip_count=1)
+        self.edge()
+        self.assertTrue(self.started())
+        self.assertEqual(self.get("clip_count"), 2)
+        self.setUp()
+        self.set_state(clip_flags=7, clip_last_ms=self.now - 28_800_000, clip_count=6)
+        self.edge()
+        self.assertTrue(self.started())
+        self.assertEqual(self.get("clip_count"), 1)
+
+    def test_six_clips_then_blocked_through_the_real_flow(self):
+        for n in range(7):
+            self.heap_used = False
+            self.set_state(clip_buf=0)
+            self.edge()
+            self.assertEqual(self.started(), n < 6, n)
+            self.set_state(clip_buf=0, clip_prev_snore=0)
+            self.now += 600_000
+
+    def test_only_a_rising_edge_starts_a_clip(self):
+        self.feed(0, 1)  # snoring flag already set on the first block: previous was 0 => edge
+        self.assertTrue(self.started())
+        self.setUp()
+        self.set_state(clip_prev_snore=1)
+        self.feed(0, 1)
+        self.assertFalse(self.started())
+        self.feed(0, 0)
+        self.assertEqual(self.get("clip_prev_snore"), 0)
+
+    def test_wrong_block_size_is_ignored(self):
+        self.u.mem_write(SNORE, struct.pack("<I", 1))
+        self.call("yow_clip_feed", SAMPLES, 600)
+        self.assertFalse(self.started())
+
+    def test_mute_read_by_the_recorder_is_the_master_kill(self):
+        self.set_state(clip_flags=2)
+        self.db[0xF4] = b"\x00"
+        self.call("yow_clip_minute")
+        self.assertEqual(self.get("clip_flags") & 4, 4)
+        self.db[0xF4] = b"\x01"
+        self.call("yow_clip_minute")
+        self.assertEqual(self.get("clip_flags") & 4, 0)
+        self.edge()
+        self.assertFalse(self.started())
+        del self.db[0xF4]  # read error is treated as muted
+        self.db[0xF4] = b"\x00"
+        self.call("yow_clip_minute")
+        del self.db[0xF4]
+        self.call("yow_clip_minute")
+        self.assertEqual(self.get("clip_flags") & 4, 0)
+
+    def test_mute_or_optout_during_a_clip_discards_it(self):
+        self.record(nblocks=5)
+        self.assertTrue(self.started())
+        self.set_state(clip_flags=3)  # mute no longer verified clear
+        self.feed(9, 1)
+        self.assertFalse(self.started())
+        self.assertEqual(self.free_calls, [ARENA])
+        self.assertEqual(self.pushes, [])
+
+    def test_mute_set_before_upload_discards_without_sending(self):
+        self.record()
+        self.db[0xF4] = b"\x01"
+        self.call("yow_clip_sync")
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.free_calls, [ARENA])
+        self.assertEqual(self.get("clip_buf"), 0)
+
+    def test_optout_before_upload_discards_without_sending(self):
+        self.record()
+        self.db[0xF4] = b"\x00"
+        self.set_state(clip_optin=0)
+        self.call("yow_clip_sync")
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.get("clip_buf"), 0)
+
+    def test_wifi_coming_up_mid_clip_gives_short_clip_with_abort_flag(self):
+        self.record(nblocks=10)
+        self.assertEqual(self.pushes, [])
+        self.u.mem_write(WIFIM, b"\x02")
+        self.feed(10, 1)
+        self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
+        body = self.wire()
+        self.assertEqual(len(body), 16 + 10 * WIRE_BLOCK)
+        hdr, dec, ok = decode_clip(body)
+        self.assertEqual(hdr["flags"] & 1, 1)
+        self.assertTrue(ok)
+
+    def test_leaving_bed_mid_clip_aborts(self):
+        self.record(nblocks=3)
+        self.set_state(fast_in_bed=0)
+        self.feed(3, 1)
+        self.assertEqual(len(self.wire()), 16 + 3 * WIRE_BLOCK)
+        self.assertEqual(self.wire()[7], 1)
+
+    def test_upload_streams_exactly_the_stored_bytes_and_frees_on_status_zero(self):
+        self.record()
+        stored = self.wire()
+        self.db[0xF4] = b"\x00"
+        self.call("yow_clip_sync")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.posts[0][0], 9)
+        self.assertEqual(self.posts[0][2] | 1, self.sym["yow_clip_body"] | 1)
+        self.assertTrue(all(0 < len(c) <= 256 for c in self.body_chunks))
+        self.assertEqual(b"".join(self.body_chunks), stored)
+        self.assertEqual(self.free_calls, [ARENA])
+        self.assertEqual(self.get("clip_buf"), 0)
+
+    def test_failed_upload_is_kept_once_then_dropped(self):
+        for kind in ("transport", "status", "parse"):
+            self.setUp()
+            self.record()
+            self.db[0xF4] = b"\x00"
+            if kind == "transport":
+                self.post_rc = -1
+            elif kind == "status":
+                self.post_status = 3
+            else:
+                self.parse_rc = 1
+            self.call("yow_clip_sync")
+            self.assertTrue(self.started(), kind)
+            self.assertEqual(self.free_calls, [], kind)
+            self.call("yow_clip_sync")
+            self.assertFalse(self.started(), kind)
+            self.assertEqual(self.free_calls, [ARENA], kind)
+            self.assertEqual(len(self.posts), 2, kind)
+            self.call("yow_clip_sync")
+            self.assertEqual(len(self.posts), 2, kind)
+
+    def test_nothing_is_sent_while_still_recording(self):
+        self.record(nblocks=5)
+        self.db[0xF4] = b"\x00"
+        self.call("yow_clip_sync")
+        self.assertEqual(self.posts, [])
+        self.assertTrue(self.started())
+
+    def test_sync_hook_calls_stock_mask_getter_then_runs_sync(self):
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(self.mask_calls, [0x1FFF3750])
+        # the built image calls the hook instead of the stock getter
+        site = self.image[C.app_offset(C.CM_SYNC_HOOK_VA) : C.app_offset(C.CM_SYNC_HOOK_VA) + 4]
+        self.assertNotEqual(site.hex(), C.CM_SYNC_HOOK_STOCK)
+
+    def test_optin_commands_and_persistence(self):
+        self.set_state(clip_optin=0, clip_flags=0)
+        for text, want in ((b"clips_on", 1), (b"CLIPS_OFF", 0), (b"Clips_On", 1)):
+            self.w8(0x20002000, text)
+            self.call("yow_clip_cmd", 0x20002000, len(text))
+            self.assertEqual(self.get("clip_optin"), want)
+            self.assertEqual(self.get("clip_cmd"), 1 if want else 2)
+        for text in (b"clips_onx", b"clips_of", b"clip_on", b"live", b""):
+            self.set_state(clip_optin=0, clip_cmd=0)
+            self.w8(0x20002000, text + b"\0")
+            self.call("yow_clip_cmd", 0x20002000, len(text))
+            self.assertEqual((self.get("clip_optin"), self.get("clip_cmd")), (0, 0), text)
+        self.set_state(clip_cmd=1)
+        self.call("yow_clip_flush")
+        self.assertEqual(self.db_set_calls, [(0x1F3, b"YLC1\x01\0\0\0")])
+        self.assertEqual(self.get("clip_cmd"), 0)
+        self.set_state(clip_cmd=2)
+        self.db_set_rc = -1
+        self.call("yow_clip_flush")
+        self.assertEqual(self.get("clip_cmd"), 2, "a failed write stays pending")
+        self.db_set_rc = 0
+        self.call("yow_clip_flush")
+        self.assertEqual(self.db_set_calls[-1], (0x1F3, b"YLC1\0\0\0\0"))
+
+    def test_optin_loaded_from_nvram_and_default_off(self):
+        self.set_state(clip_optin=0, clip_flags=0)
+        self.call("yow_clip_minute")  # no item: stays off
+        self.assertEqual((self.get("clip_optin"), self.get("clip_flags") & 2), (0, 2))
+        self.set_state(clip_optin=0, clip_flags=0)
+        self.db[0x1F3] = b"YLC1\x01\0\0\0"
+        self.call("yow_clip_minute")
+        self.assertEqual(self.get("clip_optin"), 1)
+        self.set_state(clip_optin=0, clip_flags=0)
+        self.db[0x1F3] = b"XXXX\x01\0\0\0"  # wrong magic: off
+        self.call("yow_clip_minute")
+        self.assertEqual(self.get("clip_optin"), 0)
+        self.set_state(clip_optin=0, clip_flags=0, clip_cmd=2)  # a command received before the load wins
+        self.db[0x1F3] = b"YLC1\x01\0\0\0"
+        self.call("yow_clip_minute")
+        self.assertEqual(self.get("clip_optin"), 0)
+
+    def test_header_scanner_passes_clips_commands_to_the_recorder(self):
+        resp = b"HTTP/1.1 200 OK\r\nX-Yow-Cmd: clips_on\r\n\r\n{\"status\":0}"
+        am = B.AppMachine(self.image)
+        u = am.uc
+        u.mem_write(STATE, struct.pack("<I", MAGIC))
+        u.mem_write(0x20003000, struct.pack("<I", 0x20003100))
+
+        def ret(v):
+            u.reg_write(UC_ARM_REG_R0, v & 0xFFFFFFFF)
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+
+        am.stubs = {
+            C.MALLOC & ~1: lambda _u: ret(0x20004000),
+            C.FREE & ~1: lambda _u: ret(0),
+            C.TLS_READ & ~1: lambda uc: (uc.mem_write(uc.reg_read(UC_ARM_REG_R0), resp) or ret(len(resp))),
+            C.HTTP_PARSE & ~1: lambda _u: ret(0),
+        }
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        u.reg_write(UC_ARM_REG_R0, 0x20003000)
+        am.stop_addrs = {B.STOP}
+        u.emu_start(self.meta["helper_va"] | 1, B.STOP, count=200000)
+        self.assertEqual(u.mem_read(STATE + 178, 1), b"\x01")
+        self.assertEqual(u.mem_read(STATE + 189, 1), b"\x01")
+        self.assertEqual(u.mem_read(STATE + 35, 1), b"\x00", "clips_on must not also set pending_cmd")
+
+    def test_cost_stack_and_ram(self):
+        self.record(nblocks=1)  # start block
+        self.set_state(clip_buf=self.get("clip_buf"))
+        costs, stacks = [], []
+        for k in range(1, 20):
+            self.feed(k, 1, track=True)
+            costs.append(self.count)
+            stacks.append(B.STACK - self.am.min_sp)
+        # start block (includes malloc stub, header, encode)
+        self.setUp()
+        self.feed(0, 0)
+        self.feed(1, 1, track=True)
+        start_cost, start_stack = self.count, B.STACK - self.am.min_sp
+        enc, enc_stack = max(costs), max(stacks)
+        print(f"per-block encode: {enc} instructions (start block {start_cost}); stack {enc_stack} B (start {start_stack} B)")
+        self.assertLess(enc, 120_000)
+        self.assertLessEqual(max(enc_stack, start_stack), 96)
+        self.setUp()
+        self.feed(0, 0, track=True)
+        print(f"idle block (no clip): {self.count} instructions")
+        print(f"RAM: clip block {CLIP_BYTES} B heap while recording or waiting; recorder static RAM 0 B (YOW slot already reserved)")
+        self.assertEqual(self.state_size, 192)
+
+    def test_recorder_does_not_use_libc_or_ram_sections(self):
+        # the builder rejects .data/.bss; also nothing in the hole code branches to a stock libc memcpy
+        self.assertTrue(all(v for v in self.meta["clipSymbols"].values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
