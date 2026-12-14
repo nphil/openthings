@@ -89,6 +89,10 @@ MAX_STORED_NIGHTS = 365
 HA_STORAGE_MIRROR_NIGHTS = 30
 NONCE_HISTORY_LIMIT = 128
 
+# WSM02 debug streams: session `ind.stp` value that makes the mat upload its seven
+# per-minute debug records (only bit 4; bits 21/22 must stay clear). Never send another value.
+DEBUG_STREAMS_STP = 16
+
 DEFAULT_UI_SETTINGS: dict[str, str] = {
     "week_start": "monday",
 }

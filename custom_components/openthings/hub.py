@@ -41,6 +41,7 @@ from .const import (
     CONF_BED_NAME,
     CONF_BED_SIDE,
     CONF_PERSON_ENTITY_ID,
+    DEBUG_STREAMS_STP,
     DEFAULT_ENABLE_HTTP,
     DEFAULT_HTTP_PORT,
     DEFAULT_TLS_PORT,
@@ -76,7 +77,7 @@ from .dual_mat_fusion import (
 )
 from .presence import mat_is_stale, newer_presence
 from .sleep_engine import SleepEngine, _opt_float, _opt_int
-from .storage import RedundantSleepStore, build_sleep_export
+from .storage import DebugStreamStore, RedundantSleepStore, build_sleep_export
 
 try:
     from homeassistant.core import HomeAssistant
@@ -99,6 +100,7 @@ DEFAULT_HW_SETTINGS: dict[str, bool] = {
     "sensitive_presence": False,
     "apnea_detection": True,
     "high_frequency_sync": True,
+    "debug_streams": False,
 }
 
 
@@ -285,6 +287,13 @@ class OpenThingsHub:
             if hass is not None
             else None
         )
+        # Per-mat firmware debug streams (capture-first); one file per mat, off by default.
+        self._debug_store: DebugStreamStore | None = (
+            DebugStreamStore(Path(hass.config.path("openthings_data")))
+            if hass is not None
+            else None
+        )
+        self._debug_locks: dict[str, asyncio.Lock] = {}
         self._store: Any = (
             Store(hass, STORAGE_VERSION, STORAGE_KEY)
             if (hass is not None and Store is not None)
@@ -1670,7 +1679,7 @@ class OpenThingsHub:
                     "ctp": _compute_ctp(),
                     "ind": {
                         "lg": "en_US",
-                        "stp": 0,
+                        "stp": DEBUG_STREAMS_STP if hw.get("debug_streams", False) else 0,
                         "tmp": 0,
                         "mm": not bool(hw.get("microphone_snoring", True)),
                         "ps": bool(hw.get("sensitive_presence", False)),
@@ -1762,8 +1771,104 @@ class OpenThingsHub:
             extra_headers=self._cmd_headers(dev),
         )
 
+    async def _run_blocking(self, fn: Callable[..., Any], *args: Any) -> Any:
+        if self.hass is not None:
+            return await self.hass.async_add_executor_job(fn, *args)
+        return await asyncio.to_thread(fn, *args)
+
+    async def async_query_debug_streams(
+        self,
+        mac: str,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        section: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Stored debug-stream rows plus per-section stats for one mat."""
+        if self._debug_store is None:
+            return {}
+        return await self._run_blocking(
+            self._debug_store.query_sync, mac, start_ts, end_ts, section, limit
+        )
+
+    @staticmethod
+    def _is_binary_upload(request: web.Request) -> bool:
+        return (
+            request.query.get("format", "").lower() == "bin"
+            or request.content_type == "application/x-binary"
+        )
+
+    async def _handle_binary_upload(self, request: web.Request, t0: float) -> web.Response:
+        """`/maint` with `format=bin`: firmware debug upload. Always acknowledged with status 0.
+
+        A non-zero status makes the mat resend the same ~150 KB window at every sync, so a
+        failed parse, a disabled setting or a non-debug type (3/5/7) never changes the answer.
+        Only an unknown session is refused, like every other endpoint. The body is never
+        passed to the sleep-CSV parser.
+        """
+        params = dict(request.query)
+        sid = request.headers.get("Session-Id", "").strip()
+        if sid:
+            params["sessionid"] = sid
+        dev = self._resolve_device_by_session(params)
+        if dev is None:
+            return _json_keepalive_response({"status": 2555})
+
+        mtype = _opt_int(request.query.get("type"))
+        body = await request.read()
+        if (
+            mtype == 4
+            and dev.hardware_settings.get("debug_streams", False)
+            and self._debug_store is not None
+        ):
+            lock = self._debug_locks.setdefault(dev.mac, asyncio.Lock())
+            try:
+                async with lock:
+                    summary = await self._run_blocking(
+                        self._debug_store.ingest_sync, dev.mac, body, int(time.time())
+                    )
+            except Exception:  # noqa: BLE001 - the mat must still get status 0
+                _LOGGER.warning(
+                    "Debug streams upload mac=%s bytes=%d could not be stored",
+                    dev.mac,
+                    len(body),
+                    exc_info=True,
+                )
+            else:
+                issues = summary["issues"] or ([] if summary["rows"] else ["no rows found"])
+                if issues:
+                    _LOGGER.warning(
+                        "Debug streams upload mac=%s bytes=%d rows=%d problems: %s",
+                        dev.mac,
+                        len(body),
+                        summary["rows"],
+                        "; ".join(issues[:8]),
+                    )
+                else:
+                    _LOGGER.info(
+                        "Debug streams stored mac=%s bytes=%d rows=%d",
+                        dev.mac,
+                        len(body),
+                        summary["rows"],
+                    )
+        else:
+            _LOGGER.info(
+                "Debug upload acknowledged and dropped mac=%s type=%s bytes=%d (debug_streams=%s)",
+                dev.mac,
+                mtype,
+                len(body),
+                dev.hardware_settings.get("debug_streams", False),
+            )
+        self._touch_device(dev, request, t0)
+        return _json_keepalive_response(
+            {"status": 0, "body": {}},
+            extra_headers=self._cmd_headers(dev),
+        )
+
     async def _handle_maint(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
+        if self._is_binary_upload(request):
+            return await self._handle_binary_upload(request, t0)
         params = await self._merged_params(request)
         dev = self._resolve_device_by_session(params)
         if dev is None:
