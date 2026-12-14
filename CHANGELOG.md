@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+### Fixes
+- **Firmware upload accepts real images**: the wizard's **Upload .bin** (and `POST /api/openthings/upload_firmware`) rejected every genuine WSM02 image because it looked for a text marker only test files carry. It now checks the container's own length word.
+- **Docs**: setup guide updated to firmware v105 with the correct build command, plus the steps for updating an already set-up mat over Wi-Fi.
+
 ## 0.5.0
 
 ### New
