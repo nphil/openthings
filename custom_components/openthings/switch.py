@@ -13,6 +13,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import MODEL_WSM02
 from .entity import OpenThingsEntity, register_platform_devices
 from .hub import OpenThingsHub
+from .snore_clips import SNORE_CLIPS_MIN_FIRMWARE
 
 PARALLEL_UPDATES = 0
 
@@ -22,6 +23,8 @@ class OpenThingsSwitchDescription(SwitchEntityDescription):
     """Description for one WSM02 hardware session switch."""
 
     setting_key: str
+    # Unavailable (not merely off) while the mat's firmware is older than this.
+    min_firmware: int | None = None
 
 
 SWITCH_DESCRIPTIONS: tuple[OpenThingsSwitchDescription, ...] = (
@@ -55,6 +58,13 @@ SWITCH_DESCRIPTIONS: tuple[OpenThingsSwitchDescription, ...] = (
         name="Detailed night data",
         icon="mdi:chart-timeline-variant",
     ),
+    OpenThingsSwitchDescription(
+        key="snore_clips",
+        setting_key="snore_clips",
+        name="Snoring clips",
+        icon="mdi:microphone-message",
+        min_firmware=SNORE_CLIPS_MIN_FIRMWARE,
+    ),
 )
 
 
@@ -71,6 +81,13 @@ class OpenThingsSwitch(OpenThingsEntity, SwitchEntity):
     ) -> None:
         super().__init__(hub, mac, description.key)
         self.entity_description = description
+
+    @property
+    def available(self) -> bool:
+        if not super().available:
+            return False
+        need = self.entity_description.min_firmware
+        return need is None or (self.device.firmware_version or 0) >= need
 
     @property
     def is_on(self) -> bool | None:

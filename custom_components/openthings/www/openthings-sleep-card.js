@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.8.0";
-import "./openthings-onboarding-wizard.js?v=0.8.0";
+import { OT_BRAND } from "./openthings-brand.js?v=0.9.0";
+import "./openthings-onboarding-wizard.js?v=0.9.0";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -397,6 +397,12 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._curveMetric = "hr"; // "hr" | "rr" | "hrv" | "snoring"
     this._scrubIdx = null;
     this._scrubRaf = null;
+    // Snoring clip playback and deletion (admin only). The audio element lives here because _render() rebuilds the DOM.
+    this._clip = null; // { epoch, state: "loading" | "playing", audio, objUrl }
+    this._clipToken = 0;
+    this._clipError = "";
+    this._clipDeleteConfirm = false;
+    this._clipBusy = false;
     this._drawerOpen = false;
     this._drawerTab = "bed"; // "bed" | "placement" | "import" | "device"
     this._calendarOpen = false;
@@ -529,6 +535,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._stopCalibTimer();
     this._closeStudio(true);
     this._closeLive(true);
+    this._stopClip(false);
   }
 
   _readCachedWeekStart() {
@@ -2088,6 +2095,139 @@ export class OpenThingsSleepCard extends HTMLElement {
     }
   }
 
+  // True while the Snoring chart shows clip markers for the night on screen.
+  _clipMarkersShown() {
+    const clips = this._data?.night_detail?.snore_clips;
+    return (
+      this._curveMetric === "snoring" &&
+      Boolean(this._hass?.user?.is_admin) &&
+      Array.isArray(clips) &&
+      clips.length > 0
+    );
+  }
+
+  _stopClip(render = true) {
+    this._clipToken += 1;
+    const c = this._clip;
+    this._clip = null;
+    if (c?.audio) {
+      c.audio.onended = null;
+      c.audio.onerror = null;
+      try {
+        c.audio.pause();
+        c.audio.removeAttribute("src");
+        c.audio.load();
+      } catch (_e) {
+        // nothing to release
+      }
+    }
+    if (c?.objUrl) URL.revokeObjectURL(c.objUrl);
+    if (render && c) this._render();
+  }
+
+  async _playClip(epoch) {
+    if (!this._hass || !this._selectedMac || !Number.isFinite(epoch)) return;
+    if (this._clip?.epoch === epoch) {
+      this._stopClip();
+      return;
+    }
+    this._stopClip(false);
+    const token = this._clipToken;
+    this._clipError = "";
+    this._clip = { epoch, state: "loading", audio: null, objUrl: "" };
+    this._render();
+    let objUrl = "";
+    try {
+      const url = `/api/${OT_BRAND.domain}/snore_clip/${encodeURIComponent(this._selectedMac)}/${epoch}`;
+      const resp = this._hass.fetchWithAuth
+        ? await this._hass.fetchWithAuth(url)
+        : await fetch(url, { headers: { Authorization: `Bearer ${this._hass.auth?.data?.access_token || ""}` } });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      if (token !== this._clipToken) return;
+      objUrl = URL.createObjectURL(blob);
+      const audio = new Audio(objUrl);
+      const clip = { epoch, state: "playing", audio, objUrl };
+      const done = () => {
+        if (this._clip === clip) this._stopClip();
+      };
+      audio.onended = done;
+      audio.onerror = () => {
+        if (this._clip !== clip) return;
+        this._clipError = "Could not play that clip.";
+        this._stopClip();
+      };
+      this._clip = clip;
+      this._render();
+      await audio.play();
+    } catch (_err) {
+      if (token !== this._clipToken) {
+        if (objUrl) URL.revokeObjectURL(objUrl);
+        return;
+      }
+      this._clipError = "Could not play that clip.";
+      if (this._clip) this._stopClip();
+      else if (objUrl) URL.revokeObjectURL(objUrl);
+      this._render();
+    }
+  }
+
+  async _deleteAllClips() {
+    if (!this._hass || !this._selectedMac || this._clipBusy) return;
+    this._clipBusy = true;
+    this._stopClip(false);
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: `${OT_BRAND.wsPrefix}/delete_snore_clips`,
+        mac: this._selectedMac,
+      });
+      this._hwNotice = "All snoring clips deleted.";
+    } catch (err) {
+      this._hwNotice = err?.message || "Could not delete the clips.";
+    }
+    this._clipBusy = false;
+    this._clipDeleteConfirm = false;
+    await this._fetchDevicesAndAreas();
+    await this._fetchData(true);
+  }
+
+  // Play markers under the Snoring chart, one per stored clip. Nothing is drawn when the night has none.
+  _renderClipStrip(detail, series) {
+    if (!this._clipMarkersShown() || !series?.t?.length) return "";
+    const t = series.t;
+    const len = t.length;
+    const nearest = (ep) => {
+      let lo = 0;
+      let hi = len - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (Number(t[mid]) < ep) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo > 0 && Math.abs(Number(t[lo - 1]) - ep) <= Math.abs(Number(t[lo]) - ep) ? lo - 1 : lo;
+    };
+    const cur = this._clip;
+    const marks = detail.snore_clips
+      .map((c) => ({ epoch: Number(c.epoch) }))
+      .filter((c) => Number.isFinite(c.epoch))
+      .map((c) => {
+        const pct = Math.max(3, Math.min(97, ((nearest(c.epoch) + 0.5) / len) * 100));
+        const on = cur?.epoch === c.epoch;
+        const label = `${on ? "Stop" : "Play"} snoring clip at ${fmtTime(c.epoch)}`;
+        const glyph = on
+          ? `<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><rect x="2" y="2" width="6" height="6" fill="currentColor"/></svg>`
+          : `<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2.5 1.2 8.6 5 2.5 8.8z" fill="currentColor"/></svg>`;
+        return `<button type="button" class="ot-clip-mark ${on ? "on" : ""} ${on && cur.state === "loading" ? "busy" : ""}" style="left:${pct.toFixed(2)}%" data-clip="${c.epoch}" aria-label="${esc(label)}" title="${esc(label)}">${glyph}</button>`;
+      })
+      .join("");
+    const caption = cur
+      ? `<span class="num">${cur.state === "loading" ? "Loading" : "Playing"} ${esc(fmtTime(cur.epoch))}</span><button type="button" class="ot-btn-mini" data-clip="${cur.epoch}">Stop</button>`
+      : `<span>Snoring clips: tap a marker to listen</span>`;
+    const err = this._clipError ? `<span class="ot-clip-err">${esc(this._clipError)}</span>` : "";
+    return `<div class="ot-clips"><div class="ot-clip-track">${marks}</div><div class="ot-clip-cap">${caption}${err}</div></div>`;
+  }
+
   async _toggleHardwareSetting(setting, nextValue) {
     if (!this._hass || !this._selectedMac) return;
     const dev = this._data?.device;
@@ -2939,6 +3079,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         <line id="ot-scrub-line" x1="${scrubX.toFixed(1)}" y1="4" x2="${scrubX.toFixed(1)}" y2="${H - 4}" stroke="currentColor" stroke-opacity="0.65" stroke-dasharray="3 3" style="visibility:${scrubVis}" />
       </svg>
       <div class="ot-time-axis num">${ticks.map((tk) => `<span>${esc(tk)}</span>`).join("")}</div>
+      ${this._renderClipStrip(detail, series)}
       <div class="ot-legend">
         <span><i style="background:#4338ca"></i>Deep</span>
         <span><i style="background:#8b5cf6"></i>REM</span>
@@ -3523,6 +3664,28 @@ export class OpenThingsSleepCard extends HTMLElement {
         { key: "high_frequency_sync", title: "High-Frequency Telemetry", desc: "Capture richer minute-by-minute HRV & cardiac data" },
         { key: "debug_streams", title: "Detailed night data", desc: "Uploads the mat's own confidence, heart-rhythm and snoring detail a few times a day. Off by default." },
       ];
+      if (curFull.supports_snore_clips) {
+        hwDefs.push({
+          key: "snore_clips",
+          title: "Snoring clips",
+          desc: "Records up to 6 short sound clips a night while snoring is detected. Bedroom audio can include speech. Kept 7 days. Off by default.",
+        });
+      }
+      const clipCount = curFull.supports_snore_clips ? Number(curFull.snore_clip_count || 0) : 0;
+      const clipsDeleteRow = clipCount > 0
+        ? this._clipDeleteConfirm
+          ? `<div class="ot-hw-row">
+               <div><strong>Delete all ${clipCount} clips?</strong><small>This cannot be undone.</small></div>
+               <div class="ot-clip-del-btns">
+                 <button type="button" class="ot-btn-mini" data-clip-del-cancel ${this._clipBusy ? "disabled" : ""}>Cancel</button>
+                 <button type="button" class="ot-btn-mini danger" data-clip-del-confirm ${this._clipBusy ? "disabled" : ""}>Delete</button>
+               </div>
+             </div>`
+          : `<div class="ot-hw-row">
+               <div><strong>${clipCount} stored ${clipCount === 1 ? "clip" : "clips"}</strong><small>Played from the Snoring chart</small></div>
+               <button type="button" class="ot-btn-mini" data-clip-del>Delete all clips</button>
+             </div>`
+        : "";
       const weekStartCur = this._getWeekStart();
       body = `
         <div class="ot-panel">
@@ -3562,6 +3725,7 @@ export class OpenThingsSleepCard extends HTMLElement {
                   </div>`;
               })
               .join("")}
+            ${clipsDeleteRow}
           </div>
         </div>
         <div class="ot-panel">
@@ -4471,9 +4635,23 @@ export class OpenThingsSleepCard extends HTMLElement {
     root.querySelectorAll("[data-curve]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this._curveMetric = btn.getAttribute("data-curve");
+        if (this._curveMetric !== "snoring") this._stopClip(false);
         this._render();
       });
     });
+
+    root.querySelectorAll("[data-clip]").forEach((btn) => {
+      btn.addEventListener("click", () => this._playClip(Number(btn.getAttribute("data-clip"))));
+    });
+    root.querySelector("[data-clip-del]")?.addEventListener("click", () => {
+      this._clipDeleteConfirm = true;
+      this._render();
+    });
+    root.querySelector("[data-clip-del-cancel]")?.addEventListener("click", () => {
+      this._clipDeleteConfirm = false;
+      this._render();
+    });
+    root.querySelector("[data-clip-del-confirm]")?.addEventListener("click", () => this._deleteAllClips());
 
     const svgEl = root.querySelector("#ot-hypno-svg");
     const series = this._data?.night_detail?.series;
@@ -4607,6 +4785,10 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   _render() {
     if (!this.shadowRoot) return;
+    // Playback stops by itself once its markers are no longer on screen (other night, other tab, other mat).
+    if (this._clip && !(this._clipMarkersShown() && this._data.night_detail.snore_clips.some((c) => Number(c.epoch) === this._clip.epoch))) {
+      this._stopClip(false);
+    }
     const d = this._data;
     const dev = d?.device || null;
     const partner = d?.partner || null;
@@ -5381,6 +5563,21 @@ export class OpenThingsSleepCard extends HTMLElement {
           border: 1px solid var(--ot-border); background: var(--ot-bg); color: var(--ot-fg);
         }
         .ot-btn-mini.active { background: var(--ot-accent-solid); color: #fff; border-color: var(--ot-accent-solid); }
+        .ot-btn-mini.danger { background: #b91c1c; color: #fff; border-color: #b91c1c; }
+        .ot-btn-mini:disabled { opacity: 0.55; cursor: default; }
+        .ot-clip-del-btns { display: flex; gap: 6px; }
+        .ot-clips { margin-top: 6px; }
+        .ot-clip-track { position: relative; height: 32px; border-radius: 8px; background: var(--ot-surface); border: 1px solid var(--ot-border); }
+        .ot-clip-mark {
+          position: absolute; top: 50%; transform: translate(-50%, -50%); width: 24px; height: 24px; padding: 0;
+          border-radius: 999px; border: 1.5px solid #f59e0b; background: var(--ot-bg); color: var(--ot-fg);
+          display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+        }
+        .ot-clip-mark.on { background: #f59e0b; color: #fff; }
+        .ot-clip-mark.busy { opacity: 0.6; }
+        .ot-clip-mark:focus-visible { outline: 2px solid var(--ot-accent); outline-offset: 2px; }
+        .ot-clip-cap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--ot-muted); margin-top: 4px; }
+        .ot-clip-err { color: #dc2626; font-weight: 600; }
         .ot-st-tune-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
         .ot-st-control {
           background: var(--ot-surface); border: 1px solid var(--ot-border); border-radius: 10px;

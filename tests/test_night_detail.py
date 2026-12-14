@@ -355,7 +355,7 @@ def test_entities_follow_the_snapshot_and_switch_exists() -> None:
     assert limb.native_value > 0 and limb.extra_state_attributes == {"total": 2}
     assert rmssd.extra_state_attributes == {"pnn50": 10.0, "sdann": 44.0, "quality": 80.0}
     assert conf.entity_description.native_unit_of_measurement == "%"
-    assert limb.entity_description.native_unit_of_measurement == "/h"
+    assert limb.entity_description.native_unit_of_measurement == "events/h"
 
     sw = next(d for d in SWITCH_DESCRIPTIONS if d.key == "debug_streams")
     assert sw.setting_key == "debug_streams" and sw.name == "Detailed night data"
