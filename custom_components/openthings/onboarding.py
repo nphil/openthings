@@ -1084,9 +1084,12 @@ class OpenThingsFirmwareUploadView(HomeAssistantView):
 
         if raw_bytes is None:
             return web.json_response({"ok": False, "error": "Missing multipart firmware file"}, status=400)
-        if len(raw_bytes) < 0x1000 or raw_bytes[:4] != b"WSM2":
+        # A real WSM02 container starts with its own total length (little-endian);
+        # the legacy b"WSM2" marker is still accepted.
+        header_ok = raw_bytes[:4] == b"WSM2" or int.from_bytes(raw_bytes[:4], "little") == len(raw_bytes)
+        if len(raw_bytes) < 0x1000 or not header_ok:
             return web.json_response(
-                {"ok": False, "error": "Invalid WSM02 firmware image (expected WSM2 header and >= 4 KB)"},
+                {"ok": False, "error": "Invalid WSM02 firmware image (bad container header or smaller than 4 KB)"},
                 status=400,
             )
         ver = int.from_bytes(raw_bytes[8:12], "little")

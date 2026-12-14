@@ -390,6 +390,19 @@ def test_firmware_upload_view_auth_size_magic_and_atomic_save(tmp_path: Path) ->
     saved = tmp_path / "openthings_firmware" / "wsm02_yow_103.bin"
     assert saved.read_bytes() == raw
 
+    # 5. Real container layout (first word = total file length) is accepted too
+    real = bytearray(8192)
+    struct.pack_into("<I", real, 0, len(real))
+    struct.pack_into("<I", real, 8, 105)
+    r_real = asyncio.run(view.post(_Req(True, [_MockPart("file", bytes(real))])))  # type: ignore[arg-type]
+    assert r_real.status == 200
+    assert (tmp_path / "openthings_firmware" / "wsm02_yow_105.bin").read_bytes() == bytes(real)
+
+    # 6. A length word that does not match the file is rejected
+    struct.pack_into("<I", real, 0, len(real) + 4)
+    r_bad = asyncio.run(view.post(_Req(True, [_MockPart("file", bytes(real))])))  # type: ignore[arg-type]
+    assert r_bad.status == 400
+
 
 def test_ws_set_hardware_setting_and_ota_security(tmp_path: Path) -> None:
     hub = OpenThingsHub(
