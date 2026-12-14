@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.5.1";
-import "./openthings-onboarding-wizard.js?v=0.5.1";
+import { OT_BRAND } from "./openthings-brand.js?v=0.6.0";
+import "./openthings-onboarding-wizard.js?v=0.6.0";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },

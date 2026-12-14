@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 ### New
 - **Debug stream capture (off by default)**: per-mat `debug_streams` setting lets the hub receive and store the mat's own per-minute sleep-confidence, HRV-detail, snoring-intensity, movement and presence streams (14 days kept) and inspect them with `openthings/get_debug_streams`. No entities yet.
