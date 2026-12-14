@@ -61,6 +61,10 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
 
 The mat's per-minute `afib_proba` (0-100) is reduced per night to `afib_max` and `afib_high_minutes` (>= 50), counting asleep minutes only (awake and handling minutes produce false highs). Exposed as the `AFib probability` sensor (attribute `high_minutes`), in overview rows, and per minute as `series.afib`. It is a screening hint, not a diagnosis.
 
+## Debug Stream Capture (`debug_streams.py`, per mat, default off)
+
+The mat records seven per-minute debug streams (PRESENCE, PSG, SNORING, ASLEEP, LM, HRV, MOV) in a ~20 h ring whether or not anyone reads them; protocol in [FIRMWARE_DEBUG_STREAMS.md](FIRMWARE_DEBUG_STREAMS.md). The per-mat hardware setting `debug_streams` (set with `openthings/set_hardware_setting`) makes the session response send `ind.stp = 16`, which only switches the upload on (at most once per 6 h on stock timing). `/maint` recognises `format=bin` / `application/x-binary` before the sleep-CSV path, resolves the mat from the `Session-Id` header and always answers `{"status":0,"body":{}}` so a mat can never loop on a 150 KB retry. Parsed rows are merged by timestamp into `openthings_data/debug_streams_<mac>.json.gz` (same checksummed envelope as the sleep archive, executor I/O, 14 days kept). `openthings/get_debug_streams` (admin) returns counts, time ranges and rows. Nothing is derived from this data yet: units and scales are confirmed from real uploads before entities or card elements are built on it.
+
 ## Non-Destructive Dual-Mat Cross-Correlation Fusion (`dual_mat_fusion.py`)
 
 When two `WSM02` mats share a `bed_id` (`left` + `right`), `OpenThingsHub` pairs both `SleepEngine` instances read-only at query time, producing fused snapshots, hypnograms, and scores without mutating stored raw `MinuteSample` records:
