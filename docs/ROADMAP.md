@@ -1,5 +1,34 @@
 # OpenThings Roadmap & Future Ideas
 
+## Current Field Test and Open Items (state after 0.9.0)
+
+Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed):
+
+- **Right mat: firmware `v105`** (sleep-state push). First night not yet reviewed.
+- **Left mat: trap build `107t`** (reports version 107): v105 push, v106 measurements in the push (`a`, `w`, `hf`, `hm`, `mp`), and the dead-code holes filled with a fault instruction. `Detailed night data` is on for this mat only. Its empty-bed pressure rose from about 42 to 51 mmHg after the update reboot (both mats pump up a little after a reboot); check presence stayed correct.
+
+Morning review after the first night, in this order:
+
+1. Both mats healthy (checking in, no repeated reboots, session count not jumping), presence correct, stored nights unchanged.
+2. Push timing: `Likely asleep` / `Asleep` change times against the report's sleep onset and wake, per mat; count false flips.
+3. Left mat only: `sleep_push_evidence` from `openthings/list_devices` (free heap `heap_free`, `heap_min_free`, microphone peak `mic_peak`). These set the recorder's heap margin (`CLIP_HEAP_MARGIN`, a guess of 24,576 B) and the 24-to-16-bit shift (`CLIP_SHIFT`, currently 8).
+4. Heart-rate, HRV and snoring coverage on each mat against earlier nights (the 6-hourly detail upload must not cost data).
+5. If the trap night is clean: flash `v105` or newer to the right mat only after its own night is good; then the recorder (below). Each flash needs the owner's OK.
+
+Must be done before the recorder is flashed:
+
+- **Renumber the recorder to 108.** The trap build already reports 107, so today the `Snoring clips` switch shows as available on the trap mat although nothing can record. Rebuild `firmware/wsm02_v107` recorder as version 108 and raise `SNORE_CLIPS_MIN_FIRMWARE` (in `snore_clips.py`) to 108, with tests.
+- **Fix `openthings.stage_wifi_ota` file selection.** A bare file name in `firmware_path` is rejected (it is resolved against the process directory; only the full path under the config directory's `openthings_firmware/` works), and the default pick only knows a fixed list of names ending at v105 (`FIRMWARE_CANDIDATE_FILENAMES`). The upload endpoint stores an image as `wsm02_yow_<version>.bin`, so `107t` is stored as `wsm02_yow_107.bin`. Always pass `sha256`; it is what stopped a wrong image being staged.
+- Consent for bedroom audio is given for both sleepers; the switch still stays off until the recorder is on a mat, and the microphone switch remains the master off.
+
+Other open items:
+
+- **Live heart/breathing view is unvalidated on a person.** Record 2 minutes with someone lying still and a pulse reference (`openthings/record_live_stream`), then tune or reject the estimator.
+- **Detailed night data needs a week of nights** before its numbers are trusted: one night showed snoring intensity on 51 minutes against a much lower snoring count from the normal report, and 33 limb movements per hour.
+- **Score formula review** (deferred by the owner): extra light sleep past 7.5 h lowers the Sleep Score; efficiency can read 100 % when sleep over time-in-bed is about 80 %; Recovery gives decent scores for missing data.
+- The `Stage confidence` line wraps in the narrow score box (cosmetic; the owner asked for no further card changes for now).
+- Calibration after moving the mats under the topper is not needed: empty versus occupied contrast is about 35 to 42 mmHg on factory defaults.
+
 ## Planned Next (in this order; one firmware change on a mat at a time)
 
 1. **Prove firmware `v105` sleep-state push on one mat**, then flash the second. Compare push times with the morning report's onset and with heart-rate and snoring coverage on the unflashed mat.
