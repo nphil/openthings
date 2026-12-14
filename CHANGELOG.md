@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+### New
+- **Detailed night data** (per-mat switch, off by default): the mat's own minute-by-minute detail on the Sleep Card and as sensors. Stage confidence (strip under the sleep stages, "Stage confidence 82%"), snoring intensity (chart bars and peak), limb movements (count and per hour), and fuller heart-rhythm numbers (pNN50, SDNN, quality). New sensors `Sleep stage confidence`, `Snoring intensity`, `Limb movements`. Sleep totals and scores are unchanged by it.
+
+### Fixes
+- **Mat settings apply within minutes**: changing a mat switch (microphone, sensitive presence, apnea, high-frequency sync, detailed night data) used to wait until the mat happened to open a new session, which could take hours. The hub now asks the mat to reopen its session once.
+
 ## 0.6.0
 
 ### New

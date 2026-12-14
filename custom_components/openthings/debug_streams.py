@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
+from statistics import median
 from typing import Any
 
 # Upload order of the sections, with the exact header lines from the firmware.
@@ -265,3 +266,197 @@ def query_payload(
             ],
         }
     return out
+
+
+# ---------------------------------------------------------------------------
+# Night detail: per-minute series and per-night statistics from the debug rows.
+# Scales (measured on a real mat): the four ASLEEP class scores sum to about 255 per
+# in-bed minute; the *_forest_* values run 0..1024; HRV values are plain ms / % numbers.
+# ---------------------------------------------------------------------------
+
+# Columns the night detail reads; the hub keeps only these in memory.
+NIGHT_DETAIL_COLUMNS: dict[str, tuple[str, ...]] = {
+    "ASLEEP": (
+        "wokeup_forest_proba",
+        "score_awake",
+        "score_light",
+        "score_deep",
+        "score_rem",
+        "presence",
+    ),
+    "HRV": ("sdann", "sdnn", "rmssd_5_instant", "pnn50_5_instant", "quality_score", "is_censored"),
+    "SNORING": ("snor_forest_output", "snor_intensity"),
+    "LM": ("count_1min",),
+}
+MIN_DETAIL_MINUTES = 30
+LOW_CONFIDENCE_BELOW = 45.0
+HRV_MIN_QUALITY = 50
+_FOREST_MAX = 1024.0
+_SERIES_KEYS = (
+    "confidence",
+    "p_awake",
+    "p_light",
+    "p_deep",
+    "p_rem",
+    "wake_probability",
+    "snore_intensity",
+    "snore_probability",
+    "limb_movements",
+)
+
+Rows = dict[str, dict[int, Row]]
+
+
+def payload_to_night_rows(payload: dict[str, Any] | None) -> Rows:
+    """Stored payload -> ``{NAME: {start_time: {column: int}}}`` limited to the night-detail
+    sections and columns (what the hub keeps in memory)."""
+    stored = (payload or {}).get("sections")
+    stored = stored if isinstance(stored, dict) else {}
+    out: Rows = {}
+    for name, wanted in NIGHT_DETAIL_COLUMNS.items():
+        sec = stored.get(name)
+        if not isinstance(sec, dict) or not sec.get("rows"):
+            continue
+        cols = [str(c) for c in sec.get("cols", [])]
+        idx = [(c, cols.index(c) + 1) for c in wanted if c in cols]
+        rows: dict[int, Row] = {}
+        for rec in sec["rows"]:
+            row = {c: rec[i] for c, i in idx if rec[i] is not None}
+            if row:
+                rows[rec[0]] = row
+        if rows:
+            out[name] = rows
+    return out
+
+
+def _minute(ts: int) -> int:
+    return ts - ts % 60
+
+
+def _by_minute(rows: dict[int, Row] | None) -> dict[int, Row]:
+    return {_minute(ts): row for ts, row in rows.items()} if rows else {}
+
+
+def _pct(value: float, total: float) -> float:
+    return round(max(0.0, min(100.0, value / total * 100.0)), 1)
+
+
+def _med(values: list[float]) -> float | None:
+    return round(median(values), 1) if values else None
+
+
+def _empty_detail(matched: int) -> dict[str, Any]:
+    return {
+        "available": False,
+        "matched_minutes": matched,
+        "confidence_avg": None,
+        "low_confidence_minutes": None,
+        "snore_intensity_max": None,
+        "snore_minutes": None,
+        "limb_movements": None,
+        "limb_movements_per_hour": None,
+        "hrv": {"sdnn": None, "sdann": None, "rmssd": None, "pnn50": None, "quality": None},
+    }
+
+
+def derive_night_detail(
+    rows_by_section: Rows,
+    minute_ts: list[int],
+    sleep_start_ts: int | None,
+    sleep_end_ts: int | None,
+) -> dict[str, Any]:
+    """Per-minute series (aligned 1:1 with ``minute_ts``) and night statistics.
+
+    ``rows_by_section`` is ``{NAME: {start_time: {column: int}}}``. A minute without a debug
+    row gets ``None`` in the series of that section. Statistics only look at in-bed minutes
+    inside ``[sleep_start_ts, sleep_end_ts]``; ``detail["available"]`` needs at least
+    ``MIN_DETAIL_MINUTES`` in-bed minutes that have an ASLEEP row.
+    """
+    asleep = _by_minute(rows_by_section.get("ASLEEP"))
+    hrv = _by_minute(rows_by_section.get("HRV"))
+    snoring = _by_minute(rows_by_section.get("SNORING"))
+    limbs = _by_minute(rows_by_section.get("LM"))
+
+    series: dict[str, list[Any]] = {k: [] for k in _SERIES_KEYS}
+    in_window = sleep_start_ts is not None and sleep_end_ts is not None
+    matched = 0
+    in_bed_matched = 0
+    conf_win: list[float] = []
+    snore_win: list[int] = []
+    limb_win: list[int] = []
+    hrv_win: dict[str, list[float]] = {k: [] for k in ("sdnn", "sdann", "rmssd", "pnn50", "quality")}
+
+    for ts in minute_ts:
+        m = _minute(ts)
+        a = asleep.get(m)
+        sn = snoring.get(m)
+        lm = limbs.get(m)
+        conf = None
+        probs: tuple[float | None, ...] = (None, None, None, None)
+        wake = None
+        present = False
+        if a is not None:
+            scores = [a.get(k) for k in ("score_awake", "score_light", "score_deep", "score_rem")]
+            if all(v is not None for v in scores):
+                total = float(sum(scores))
+                if total > 0:
+                    conf = _pct(max(scores), total)
+                    probs = tuple(_pct(v, total) for v in scores)
+            w = a.get("wokeup_forest_proba")
+            if w is not None:
+                wake = _pct(w, _FOREST_MAX)
+            present = conf is not None and a.get("presence", 1) != 0
+        series["confidence"].append(conf)
+        for key, val in zip(("p_awake", "p_light", "p_deep", "p_rem"), probs):
+            series[key].append(val)
+        series["wake_probability"].append(wake)
+        intensity = sn.get("snor_intensity") if sn else None
+        prob = sn.get("snor_forest_output") if sn else None
+        series["snore_intensity"].append(intensity)
+        series["snore_probability"].append(None if prob is None else _pct(prob, _FOREST_MAX))
+        count = lm.get("count_1min") if lm else None
+        series["limb_movements"].append(count)
+
+        if a is not None or sn is not None or lm is not None or m in hrv:
+            matched += 1
+        if present:
+            in_bed_matched += 1
+        if not (in_window and present and sleep_start_ts <= ts <= sleep_end_ts):
+            continue
+        conf_win.append(conf)
+        if intensity is not None:
+            snore_win.append(intensity)
+        if count is not None:
+            limb_win.append(count)
+        h = hrv.get(m)
+        if (
+            h is not None
+            and h.get("is_censored", 0) == 0
+            and (h.get("quality_score") or 0) >= HRV_MIN_QUALITY
+        ):
+            for key, col in (
+                ("sdnn", "sdnn"),
+                ("sdann", "sdann"),
+                ("rmssd", "rmssd_5_instant"),
+                ("pnn50", "pnn50_5_instant"),
+                ("quality", "quality_score"),
+            ):
+                if h.get(col) is not None:
+                    hrv_win[key].append(h[col])
+
+    if in_bed_matched < MIN_DETAIL_MINUTES:
+        return {"series": series, "detail": _empty_detail(matched)}
+
+    detail = _empty_detail(matched)
+    detail["available"] = True
+    if conf_win:
+        detail["confidence_avg"] = round(sum(conf_win) / len(conf_win), 1)
+    detail["low_confidence_minutes"] = sum(1 for c in conf_win if c < LOW_CONFIDENCE_BELOW)
+    if snore_win:
+        detail["snore_intensity_max"] = max(snore_win)
+        detail["snore_minutes"] = sum(1 for v in snore_win if v > 0)
+    if limb_win:
+        detail["limb_movements"] = sum(limb_win)
+        detail["limb_movements_per_hour"] = round(sum(limb_win) / (len(limb_win) / 60.0), 1)
+    detail["hrv"] = {k: _med(v) for k, v in hrv_win.items()}
+    return {"series": series, "detail": detail}

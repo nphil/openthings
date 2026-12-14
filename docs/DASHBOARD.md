@@ -8,6 +8,15 @@ Sleep minutes that dual-mat fusion guessed (partner hid your heartbeat; sleep in
 
 **Heart rhythm.** Under the night's heart, breathing and HRV tiles, a calm line reads "No irregular rhythm signs" on a normal night. If the mat flagged an irregular rhythm, an amber line reads "Irregular rhythm flagged for N min (peak P%)" and those minutes are marked as small amber bars under the heart-rate chart. It always carries the note "Screening hint from the mat, not a diagnosis". Nights without rhythm data (older mats or older history) show no heart-rhythm line at all.
 
+**Detailed night data (optional).** Turn on Settings > Sleep Mat Hardware Controls > "Detailed night data" and the mat uploads its own confidence, heart-rhythm and snoring detail a few times a day (off by default). Once a night has it, the card adds, and only then:
+
+- **Stage confidence.** A thin strip under the sleep-stage bars shows how sure the mat was of each minute's stage: stronger colour means more sure. Hovering or dragging along the timeline adds "confidence 82%" to the readout. Beside total sleep a muted line reads "Stage confidence 82%", plus "N min uncertain" when 20 or more minutes were unsure.
+- **Snoring.** The Snoring chart tab draws how loud each minute was as amber bars (the snoring minutes stay marked along the bottom), and the Snoring & Rest tile adds "peak intensity N".
+- **Heart rhythm detail.** The HRV tile keeps RMSSD as the big number and adds "pNN50 26% · SDNN 90 ms" underneath.
+- **Limb movements.** The Snoring & Rest tile adds "Limb movements 14 (2.3/h)", and minutes with a movement get small pink ticks under the stage bars.
+
+With the setting off, or for nights recorded before it was on, none of this appears and the card looks as it always did.
+
 Even without creating any custom dashboard view, every mat creates standard Home Assistant `binary_sensor`, `sensor`, `switch`, and `button` entities (plus shared-bed `anyone_in_bed` / `both_in_bed` and `anyone_asleep` / `both_asleep` sensors), which render natively on the Device page, Area cards, and standard built-in cards. For automations use `Asleep` (confirmed) or `Both asleep`; `Likely asleep` is the instant, unconfirmed signal for anything that should react sooner and can be undone.
 
 ---

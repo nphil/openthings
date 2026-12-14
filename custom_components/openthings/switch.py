@@ -49,6 +49,12 @@ SWITCH_DESCRIPTIONS: tuple[OpenThingsSwitchDescription, ...] = (
         name="High-frequency vasistas sync",
         icon="mdi:waveform",
     ),
+    OpenThingsSwitchDescription(
+        key="debug_streams",
+        setting_key="debug_streams",
+        name="Detailed night data",
+        icon="mdi:chart-timeline-variant",
+    ),
 )
 
 
