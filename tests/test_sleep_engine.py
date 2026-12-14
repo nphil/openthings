@@ -205,6 +205,36 @@ def test_in_bed_stage_never_shows_not_in_bed() -> None:
     assert snap2["asleep"] is True
 
 
+def test_storewamhf_row_lands_in_the_same_fields_as_the_csv() -> None:
+    # Real WSM02 wire layout: the live upload and the 6-hourly CSV of one asleep
+    # minute must agree field by field, and the live row carries no AFib value.
+    eng = SleepEngine()
+    t0 = 1797246900
+    eng.ingest_event(74, t0 - 3600)
+    eng.ingest_storewamhf(
+        [
+            {
+                "model": 63,
+                "format": "byvasistas",
+                "types": [44, 11, 57, 66, 121, 129, 132, 153, 154, 206, 233],
+                "dates": [t0],
+                "vasistas": [[1, 59, 15, 7612, 100, -22, -11, 55, 64, 3, 87]],
+            }
+        ]
+    )
+    live = eng._latest_night().samples[t0]
+    assert live.afib_proba is None
+    assert live.still_awake is None
+    eng.ingest_maint_csv(
+        HEADER
+        + "\n"
+        + _sample_row(t0, 1, 59.7, 15.9, pm=7612, sn=1, bp=-22, ahi=-11, sd=55, rm=64, mv=3, hq=87, af=0)
+    )
+    csv = eng._latest_night().samples[t0]
+    for attr in ("stage", "press_mean", "snoring", "breathing_prob", "ahi", "hrv_sdnn", "hrv_rmssd", "mvt_score", "hrv_quality"):
+        assert getattr(live, attr) == getattr(csv, attr), attr
+
+
 def test_storewamhf_type66_snapshot_cache_and_merge_imported_nights() -> None:
     from custom_components.openthings.sleep_engine import NightSession
 

@@ -158,8 +158,9 @@ class OpenThingsDevice:
     active_activity_id: int | None = None
 
     calibration_profile: dict[str, Any] = field(default_factory=dict)
-    # Mat's own numbers on the last asleep/awake push (firmware 106+); memory only.
-    sleep_push_evidence: dict[str, Any] = field(default_factory=dict)
+    # Mat's own numbers on recent asleep/awake pushes (firmware 106+), oldest first;
+    # stored so a Home Assistant restart does not lose them.
+    sleep_push_evidence: list[dict[str, Any]] = field(default_factory=list)
 
     def to_storage_dict(self, max_nights: int | None = None) -> dict[str, Any]:
         return {
@@ -186,6 +187,7 @@ class OpenThingsDevice:
             "mfg_id": self.mfg_id,
             "session_count": self.session_count,
             "active_activity_id": self.active_activity_id,
+            "sleep_push_evidence": [dict(e) for e in self.sleep_push_evidence],
         }
 
 
@@ -196,6 +198,9 @@ _PUSH_EVIDENCE_FIELDS: tuple[tuple[str, str, float | None], ...] = (
     ("hm", "heap_min_free", None),
     ("mp", "mic_peak", None),
 )
+
+# Pushes kept per mat: a few nights of asleep/awake events.
+SLEEP_PUSH_EVIDENCE_KEEP = 48
 
 
 def parse_sleep_push_evidence(raw: Any) -> dict[str, Any]:
@@ -1660,6 +1665,11 @@ class OpenThingsHub:
             dev.active_activity_id = _opt_int(state.get("active_activity_id"))
             if isinstance(state.get("calibration_profile"), dict):
                 dev.calibration_profile = dict(state["calibration_profile"])
+            saved_evidence = state.get("sleep_push_evidence")
+            if isinstance(saved_evidence, list):
+                dev.sleep_push_evidence = [
+                    dict(e) for e in saved_evidence if isinstance(e, dict)
+                ][-SLEEP_PUSH_EVIDENCE_KEEP:]
 
         # If archive was loaded alongside an HA .storage mirror, merge any missing
         # nights from .storage (e.g. if a crash happened between mirror and archive).
@@ -2237,6 +2247,7 @@ class OpenThingsHub:
             dev.model = ev_model
         ev_type = _opt_int(params.get("type"))
         epoch = _opt_int(params.get("epoch")) or int(time.time())
+        evidence: dict[str, Any] = {}
         if ev_type is not None:
             self._tick_sleep(dev)
             dev.engine.ingest_event(ev_type, epoch)
@@ -2244,11 +2255,14 @@ class OpenThingsHub:
             if ev_type in (EVENT_ASLEEP, EVENT_AWAKE):
                 evidence = parse_sleep_push_evidence(params.get("data"))
                 if evidence:
-                    dev.sleep_push_evidence = {
-                        "event": "asleep" if ev_type == EVENT_ASLEEP else "awake",
-                        "epoch": epoch,
-                        **evidence,
-                    }
+                    dev.sleep_push_evidence.append(
+                        {
+                            "event": "asleep" if ev_type == EVENT_ASLEEP else "awake",
+                            "epoch": epoch,
+                            **evidence,
+                        }
+                    )
+                    del dev.sleep_push_evidence[:-SLEEP_PUSH_EVIDENCE_KEEP]
         ev_label = {
             EVENT_IN_BED: "in_bed",
             EVENT_OUT_OF_BED: "out_of_bed",
@@ -2257,13 +2271,14 @@ class OpenThingsHub:
         }.get(ev_type, "telemetry")
         self._touch_device(dev, request, t0)
         _LOGGER.info(
-            "Event ingested mac=%s type=%s (%s) epoch=%s in_bed=%s latency_ms=%.2f",
+            "Event ingested mac=%s type=%s (%s) epoch=%s in_bed=%s latency_ms=%.2f%s",
             dev.mac,
             ev_type,
             ev_label,
             epoch,
             dev.engine.in_bed,
             dev.last_sync_latency_ms,
+            f" evidence={evidence}" if evidence else "",
         )
         self._notify_device_and_partner(dev.mac)
         self._schedule_save()

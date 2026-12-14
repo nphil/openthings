@@ -1,18 +1,18 @@
 # OpenThings Roadmap & Future Ideas
 
-## Current Field Test and Open Items (state after 0.9.0)
+## Current Field Test and Open Items (state after 0.9.1)
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed):
 
-- **Right mat: firmware `v105`** (sleep-state push). First night not yet reviewed.
-- **Left mat: trap build `107t`** (reports version 107): v105 push, v106 measurements in the push (`a`, `w`, `hf`, `hm`, `mp`), and the dead-code holes filled with a fault instruction. `Detailed night data` is on for this mat only. Its empty-bed pressure rose from about 42 to 51 mmHg after the update reboot (both mats pump up a little after a reboot); check presence stayed correct.
+- **Right mat: firmware `v105`** (sleep-state push). First night (2026-12-14) good: `Likely asleep` came on 1 min after the report's onset, `Asleep` 11 min after (the 10 min confirm), both off at bed exit; four 1-3 min `Likely asleep` blips, each a minute after getting into bed, none reached `Asleep`.
+- **Left mat: trap build `107t`** (reports version 107): v105 push, v106 measurements in the push (`a`, `w`, `hf`, `hm`, `mp`), and the dead-code holes filled with a fault instruction. `Detailed night data` is on for this mat only. First night (2026-12-14): push timing as on the right mat (+1 / +11 min); 30 min syncs all night, CSV and debug uploads on their 6 h rhythm, no sign of a reboot (info logging was off, so a reboot is not proven absent). The `heap`/`mic_peak` numbers were lost: before 0.9.1 they were memory-only and Home Assistant restarted three times during the night. Needs a second night on 0.9.1 for them.
 
-Morning review after the first night, in this order:
+Morning review after a night, in this order:
 
-1. Both mats healthy (checking in, no repeated reboots, session count not jumping), presence correct, stored nights unchanged.
+1. Both mats healthy (checking in, no repeated reboots, session count not jumping), presence correct, stored nights unchanged. With info logging on for `openthings`, a reboot shows as `Session opened` with no Home Assistant restart before it.
 2. Push timing: `Likely asleep` / `Asleep` change times against the report's sleep onset and wake, per mat; count false flips.
-3. Left mat only: `sleep_push_evidence` from `openthings/list_devices` (free heap `heap_free`, `heap_min_free`, microphone peak `mic_peak`). These set the recorder's heap margin (`CLIP_HEAP_MARGIN`, a guess of 24,576 B) and the 24-to-16-bit shift (`CLIP_SHIFT`, currently 8).
-4. Heart-rate, HRV and snoring coverage on each mat against earlier nights (the 6-hourly detail upload must not cost data).
+3. Left mat only: the `sleep_push_evidence` list from `openthings/list_devices` (stored since 0.9.1; free heap `heap_free`, `heap_min_free`, microphone peak `mic_peak`, one entry per asleep/awake push). These set the recorder's heap margin (`CLIP_HEAP_MARGIN`, a guess of 24,576 B) and the 24-to-16-bit shift (`CLIP_SHIFT`, currently 8).
+4. Heart-rate, HRV and snoring coverage on each mat against earlier nights (the 6-hourly detail upload must not cost data). Minutes after the mat's last `/maint` CSV upload are live-only (no microphone, mat temperature or AFib) until the next CSV, about 6 h later; judge coverage after it.
 5. If the trap night is clean: flash `v105` or newer to the right mat only after its own night is good; then the recorder (below). Each flash needs the owner's OK.
 
 Must be done before the recorder is flashed:

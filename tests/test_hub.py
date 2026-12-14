@@ -704,6 +704,82 @@ def test_model_metadata_storage_device_info_and_summary(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
+def test_push_evidence_survives_restart(tmp_path: Path) -> None:
+    cfg = {"mac": TEST_MAC, "name": "Mat", "model": MODEL_WSM02, "secret": TEST_SECRET, "user_id": 42}
+
+    async def _post(hub: OpenThingsHub, path: str, params: dict[str, object]) -> dict[str, object]:
+        body = urlencode(params).encode("ascii")
+        reader, writer = await asyncio.open_connection("127.0.0.1", hub.bound_http_port)
+        try:
+            writer.write(
+                (
+                    f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    f"Content-Type: application/x-www-form-urlencoded\r\n"
+                    f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                ).encode("ascii")
+                + body
+            )
+            await writer.drain()
+            raw = await reader.read()
+            return json.loads(raw.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+        finally:
+            writer.close()
+
+    async def _run() -> dict[str, Any]:
+        hub = OpenThingsHub(
+            None, lan_host="127.0.0.1", tls_port=0, http_port=0, enable_http=True,
+            certs_dir=tmp_path / "certs", device_configs=[cfg],
+        )
+        await hub.async_start()
+        try:
+            once = (await _post(hub, "/once", {"action": "get"}))["body"]["once"]
+            digest = hashlib.sha256(f"{TEST_MAC}:{TEST_SECRET}:{once}".encode()).hexdigest()
+            sid = (
+                await _post(
+                    hub,
+                    "/session",
+                    {"action": "new", "auth": TEST_MAC, "hash": digest, "currentfw": 107, "hashmethod": "sha256"},
+                )
+            )["body"]["sessionid"]
+            await _post(hub, "/v2/event", {"action": "fire", "sessionid": sid, "type": 74, "epoch": 1796605500})
+            await _post(
+                hub,
+                "/v2/event",
+                {
+                    "action": "fire",
+                    "sessionid": sid,
+                    "type": 76,
+                    "epoch": 1796605800,
+                    "data": '{"a":10,"w":5,"hf":61234,"hm":40120,"mp":123456}',
+                },
+            )
+        finally:
+            await hub.async_stop()
+        return hub._build_storage_payload()
+
+    payload = asyncio.run(_run())
+
+    class _MemStore:
+        async def async_load(self) -> dict[str, Any]:
+            return payload
+
+        async def async_save(self, _d: Any) -> None:
+            return None
+
+        def async_delay_save(self, *_a: Any) -> None:
+            return None
+
+    hub2 = OpenThingsHub(None, lan_host="127.0.0.1", tls_port=0, http_port=0, certs_dir=tmp_path / "c2", device_configs=[cfg])
+    hub2._store = _MemStore()
+    asyncio.run(hub2.async_load_storage())
+    evidence = _serialize_device_summary(hub2.devices[TEST_MAC])["sleep_push_evidence"]
+    assert len(evidence) == 1
+    assert evidence[0]["event"] == "asleep"
+    assert evidence[0]["epoch"] == 1796605800
+    assert evidence[0]["heap_min_free"] == 40120
+    assert evidence[0]["mic_peak"] == 123456
+
+
 def test_person_linking_persistence_and_serialization(tmp_path: Path) -> None:
     from types import SimpleNamespace
 

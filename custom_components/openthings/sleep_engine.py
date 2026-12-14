@@ -1384,19 +1384,22 @@ class SleepEngine:
         if not isinstance(groups, list):
             return 0
 
-        # WSM02 measure type IDs from storewamhf payload (66 is bladder press_mean).
+        # WSM02 storewamhf type IDs, read from the stock v6201 builder (types at 0x47252,
+        # row at 0x473C6) and matched minute by minute against the /maint CSV of the same
+        # record. The row carries no still_awake and no afib_proba; 121 is the snoring
+        # flag sent as 0 or 100.
         type_field_map = {
             44: "stage",
             11: "hr",
             57: "rr",
             66: "press_mean",
-            121: "breathing_prob",
-            129: "hrv_sdnn",
-            132: "hrv_rmssd",
-            153: "still_awake",
-            154: "mvt_score",
-            206: "ahi",
-            233: "afib_proba",
+            121: "snoring",
+            129: "breathing_prob",
+            132: "ahi",
+            153: "hrv_sdnn",
+            154: "hrv_rmssd",
+            206: "mvt_score",
+            233: "hrv_quality",
         }
         rows_added = 0
         touched: set[str] = set()
@@ -1418,8 +1421,11 @@ class SleepEngine:
                     if not attr:
                         continue
                     parsed = _opt_float(val_raw) if attr in ("hr", "rr") else _opt_int(val_raw)
-                    if parsed is not None:
-                        parsed_fields[attr] = parsed
+                    if parsed is None:
+                        continue
+                    if attr == "snoring":
+                        parsed = 1 if parsed > 0 else 0
+                    parsed_fields[attr] = parsed
 
                 if ts >= self.last_idle_ts and parsed_fields:
                     self.last_idle_ts = ts
