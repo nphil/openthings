@@ -142,7 +142,7 @@ sections:
 
       - type: tile
         entity: sensor.<person_b_slug>_mat_pressure
-        name: Mat pressure (mmHg x100)
+        name: Mat pressure
         grid_options:
           columns: 12
         visibility:
