@@ -19,6 +19,8 @@ Sleep minutes that dual-mat fusion guessed (partner hid your heartbeat; sleep in
 
 With the setting off, or for nights recorded before it was on, none of this appears and the card looks as it always did.
 
+**Snoring clips (optional, firmware 107 or newer).** Turn on Settings > Sleep Mat Hardware Controls > "Snoring clips" (it also needs "Snoring Microphone" on) and the mat records up to 6 short sound clips a night, only while it hears snoring. This is bedroom audio and can pick up speech, so it is off by default, clips are kept 7 days and then deleted automatically, and only Home Assistant administrators can hear or delete them. The switch only appears for mats on firmware 107 or newer. When a night has clips, the Snoring chart tab shows a small play button for each one under the chart, at the time it was taken: tap one to listen, tap it again (or Stop) to stop. Settings also lists how many clips are stored with a "Delete all clips" button that asks for confirmation. Nothing else on the card changes, and with the setting off, or when no clips exist, the card looks exactly as before.
+
 Even without creating any custom dashboard view, every mat creates standard Home Assistant `binary_sensor`, `sensor`, `switch`, and `button` entities (plus shared-bed `anyone_in_bed` / `both_in_bed` and `anyone_asleep` / `both_asleep` sensors), which render natively on the Device page, Area cards, and standard built-in cards. For automations use `Asleep` (confirmed) or `Both asleep`; `Likely asleep` is the instant, unconfirmed signal for anything that should react sooner and can be undone.
 
 ---
@@ -99,7 +101,7 @@ sections:
 
       - type: tile
         entity: sensor.<person_a_slug>_mat_pressure
-        name: Mat pressure (mmHg x100)
+        name: Mat pressure
         grid_options:
           columns: 12
         visibility:
@@ -264,9 +266,8 @@ tap_action:
     option: Alex
 ```
 
-Example `mmHg` readout inside the hardware summary template card:
+Example pressure readout inside the hardware summary template card (the sensor is a real pressure sensor in mmHg since 0.9.0, so it follows whatever unit is chosen for the entity):
 
 ```jinja
-{% set raw_p = states('sensor.<person_a_slug>_mat_pressure') | float(0) %}
-{{ (raw_p / 100) | round(1) }} mmHg
+{{ states('sensor.<person_a_slug>_mat_pressure') | float(0) | round(1) }} {{ state_attr('sensor.<person_a_slug>_mat_pressure', 'unit_of_measurement') }}
 ```

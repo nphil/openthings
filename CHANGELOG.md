@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0
+
+### Changed
+- **Mat pressure is a real pressure sensor**: it now reports mmHg (for example 40.5) with the pressure device class instead of a raw number (4054). Home Assistant can convert it to psi, kPa or other units in the entity's settings. Dashboards or templates that divided the old value by 100 must drop the division, and the sensor's old statistics should be cleared once. Limb movements now reads `events/h`.
+
+### New
+- **Snoring clips, hub and card side (inactive until firmware v107)**: opt-in per mat, off by default, obeys the microphone switch, kept 7 days and at most 60 clips, admin-only playback from the Snoring chart tab and a delete action. The switch is unavailable on older firmware and nothing new shows on the card until a clip exists.
+
 ## 0.8.0
 
 ### New

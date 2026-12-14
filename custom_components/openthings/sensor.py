@@ -17,6 +17,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
     UnitOfMass,
+    UnitOfPressure,
     UnitOfTemperature,
     UnitOfTime,
 )
@@ -330,7 +331,7 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
     OpenThingsSensorDescription(
         key="limb_movements_per_hour",
         name="Limb movements",
-        native_unit_of_measurement="/h",
+        native_unit_of_measurement="events/h",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:run",
         value_fn=lambda _d, s: s.get("limb_movements_per_hour"),
@@ -348,9 +349,13 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
     OpenThingsSensorDescription(
         key="bladder_pressure",
         name="Mat pressure",
+        device_class=SensorDeviceClass.PRESSURE,
+        native_unit_of_measurement=UnitOfPressure.MMHG,
+        suggested_unit_of_measurement=UnitOfPressure.MMHG,
+        suggested_display_precision=1,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:gauge",
-        value_fn=lambda _d, s: s.get("bladder_pressure"),
+        value_fn=lambda _d, s: s.get("bladder_pressure_mmhg"),
     ),
     OpenThingsSensorDescription(
         key="mat_temperature",
