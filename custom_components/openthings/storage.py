@@ -17,6 +17,7 @@ from typing import Any
 import zipfile
 
 from .const import SLEEP_STAGE_MAP
+from .debug_streams import merge_payload, parse_debug_body, query_payload
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -199,6 +200,76 @@ class RedundantSleepStore:
             "last_saved_at": self.last_saved_at,
             "loaded_from": self.last_loaded_source or "primary",
         }
+
+
+class DebugStreamStore:
+    """Per-mat compressed store for the firmware debug streams (capture-first).
+
+    One file per mat next to the sleep archive: ``debug_streams_<mac>.json.gz`` (same
+    checksummed gzip envelope, atomic writes). Every call is blocking and meant for the
+    executor. Rows are merged by timestamp and pruned to the last 14 days.
+    """
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root_dir = Path(root_dir)
+
+    def path_for(self, mac: str) -> Path:
+        return self.root_dir / f"debug_streams_{mac.replace(':', '').lower()}.json.gz"
+
+    def load_sync(self, mac: str) -> dict[str, Any] | None:
+        path = self.path_for(mac)
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        try:
+            payload, _meta = decode_envelope_gz(raw)
+        except Exception as err:  # noqa: BLE001
+            bad = path.with_name(path.name + ".corrupt")
+            _LOGGER.warning(
+                "Debug stream file %s failed its integrity check (%s); moved to %s",
+                path.name,
+                err,
+                bad.name,
+            )
+            try:
+                os.replace(path, bad)
+            except OSError:
+                pass
+            return None
+        return payload
+
+    def ingest_sync(self, mac: str, body: bytes, now: int | None = None) -> dict[str, Any]:
+        """Parse one upload body and merge it into the mat's file.
+
+        Returns ``{"rows": parsed row count, "issues": [...], "stored": {NAME: count}}``.
+        Nothing is written when the body yielded no rows.
+        """
+        parsed = parse_debug_body(body)
+        summary: dict[str, Any] = {
+            "rows": parsed.row_count,
+            "issues": parsed.issues,
+            "stored": {},
+        }
+        if not parsed.row_count:
+            return summary
+        payload = merge_payload(
+            self.load_sync(mac), parsed.sections, int(time.time()) if now is None else now
+        )
+        gz_bytes, _digest = encode_envelope_gz(payload)
+        _atomic_write_bytes(self.path_for(mac), gz_bytes)
+        summary["stored"] = {n: len(s["rows"]) for n, s in payload["sections"].items()}
+        return summary
+
+    def query_sync(
+        self,
+        mac: str,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        section: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        return query_payload(self.load_sync(mac), start_ts, end_ts, section, limit)
 
 
 def _iso_utc(epoch: int | float | None) -> str:

@@ -48,6 +48,7 @@ from .const import (
     normalize_person_entity_id,
     slugify_bed_id,
 )
+from .debug_streams import SECTION_NAMES
 from .importers import (
     async_discover_sleep_sources,
     async_import_from_ha_withings,
@@ -922,6 +923,7 @@ async def ws_update_bed_assignment(
                 "sensitive_presence",
                 "apnea_detection",
                 "high_frequency_sync",
+                "debug_streams",
             ]
         ),
         vol.Required("value"): bool,
@@ -949,6 +951,50 @@ async def ws_set_hardware_setting(
             "ok": True,
             "mac": norm_mac,
             "hardware_settings": dict(dev.hardware_settings),
+        },
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/get_debug_streams",
+        vol.Required("mac"): str,
+        vol.Optional("start_ts"): int,
+        vol.Optional("end_ts"): int,
+        vol.Optional("section"): vol.In(list(SECTION_NAMES)),
+        vol.Optional("limit", default=5000): vol.All(int, vol.Range(min=1, max=50000)),
+    }
+)
+@websocket_api.async_response
+async def ws_get_debug_streams(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Raw stored firmware debug-stream rows (newest `limit` per section in range)."""
+    hub, _entry = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    norm_mac = normalize_mac(msg["mac"])
+    if norm_mac not in hub.devices:
+        connection.send_error(msg["id"], "not_found", f"Unknown device: {norm_mac}")
+        return
+    sections = await hub.async_query_debug_streams(
+        norm_mac,
+        msg.get("start_ts"),
+        msg.get("end_ts"),
+        msg.get("section"),
+        msg["limit"],
+    )
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "mac": norm_mac,
+            "enabled": bool(hub.devices[norm_mac].hardware_settings.get("debug_streams", False)),
+            "sections": sections,
         },
     )
 
@@ -1225,6 +1271,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_get_sleep_data,
         ws_get_sleep_history,
         ws_get_night_detail,
+        ws_get_debug_streams,
         ws_list_devices,
         ws_ping_device,
         ws_ble_discover,
