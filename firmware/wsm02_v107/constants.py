@@ -1,0 +1,166 @@
+"""Pinned WSM02 v6201 addresses for building the v107 snoring clip recorder firmware (and the v107 trap image)."""
+
+SOURCE_SHA256 = "d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3"
+SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
+SOURCE_SIZE = 914360
+STOCK_VERSION = 6201
+YOW_VERSION = 107
+VERSIONS = {"v106": 106, "107t": 107, "107": 107}
+BOOTLOADER = 6
+
+APP_FILE = 0x84
+APP_VA = 0x4000
+APP_SIZE = 0x79A54
+APP_END = APP_FILE + APP_SIZE
+EXTRA = 0x2400
+FLASH_LIMIT = 0x7FFF8
+MAX_SIZE = 0xFA000
+
+DB_GET = 0x5308F
+DB_SET = 0x1E501
+SETUP_ACTIVE = 0x0E4D5
+WPP_STATE_ADDR = 0x1FFF47B0
+
+REPLY_INIT = 0x56261
+WPP_CONTEXT = 0x56255
+WPP_REPLY = 0x2D52D
+REPLY_LEN_OFFSET = 0x80
+REPLY_BUF_SIZE = 0x84
+
+TABLE_OLD_VA = 0x43A0
+TABLE_OLD_END = 0x4400
+TABLE_CMD_IDS = (0x134, 0x123, 0x98C, 0x98B, 0x157, 0x997, 0x156, 0x155)
+DISPATCH = 0x2F5F8
+DISPATCH_END_POOL_VA = 0x2F62C
+DISPATCH_START_POOL_VA = 0x2F630
+
+URL_HOOK_VA = 0x313A8
+URL_HOOK_POST_VA = 0x313AC
+URL_HOOK_POST_OLD = "689bcdf80090012b0cbf"
+URL_HOOK_POST_NEW = "022b11d200bf012b0cbf"
+
+OTA_HANDOFF_BL_VA = 0x321A4
+OTA_DRIVER_VA = 0x325EC
+RUNTIME_GETTER = 0x0E2CC
+
+WRITER_VA = 0x34A16
+WRITER_HELPER = 0x5747C
+HTTP_HOOK_VA = 0x210E2
+HTTP_RESUME_ERR_VA = 0x210E6
+HTTP_RESUME_OK_VA = 0x21142
+MALLOC = 0x49D11
+FREE = 0x49D21
+TLS_READ = 0x46D61
+HTTP_PARSE = 0x382D9
+HTTP_GLOBAL = 0x1FFF3864
+
+# Reserved 192-byte state slot carved between _ebss and xHeapRegions[0]
+YOW_STATE_ADDR = 0x1FFF5C68
+YOW_STATE_RESERVE = 0xC0
+YOW_EBSS_PTR_VA = 0x0E2BC
+YOW_HEAP_DESC_VA = 0x5DBB4
+YOW_DUMP_LOW1_VA = 0x28130
+YOW_DUMP_LOW2_VA = 0x28278
+
+# v101-v104 functional hook sites
+PRESENCE_STEP_HOOK_VA = 0x44E02
+PRESENCE_STEP_STOCK = 0x458CD
+PRESENCE_GET_HOOK_VA = 0x0A456
+PRESENCE_GET_STOCK = 0x5965F
+
+WIFIM_REQ_HOOK_VA = 0x1A550
+WIFIM_REQ_STOCK = 0x2BEA5
+WIFIM_CONN_HOOK_VA = 0x1A65C
+WIFIM_CONN_STOCK = 0x2C7D9
+WIFIM_CLEANUP_HOOK_VA = 0x1A684
+WIFIM_RELEASE_STOCK = 0x2C75D
+WIFIM_DEINIT_STOCK = 0x2BECD
+CM_COLD_RETRY_VA = 0x1A4E6
+CM_BLE_START_VA = 0x1A5A4
+
+BLE_START_HOOK_VA = 0x1A5A6
+LED_SET_STOCK = 0x32815
+
+MIC_BLOCK_HOOK_VA = 0x080AE
+MIC_BLOCK_STOCK = 0x5A3CB
+
+HIGHFREQSYNC_PERIOD_VA = 0x4D2E0
+
+# v105: push event when the minute record's "asleep" flag changes
+SLEEP_HOOK_VA = 0x308EC  # bl printf(fmt, still_awake & 1, minute_ts) in minute record creation
+SLEEP_HOOK_STOCK = "f7f798fe"
+SLEEP_LOG_PRINTF = 0x28621
+EVENT_POST = 0x318D9
+USER_ID = 0x28781
+SYNC_TICK = 0x374B1
+SYNC_PUSH = 0x9041
+EVENT_ASLEEP = 0x4C
+EVENT_AWAKE = 0x4D
+
+# v106: evidence carried by the sleep events (all addresses verified in stock v6201)
+ASLEEP_PROBA_ADDR = 0x1FFF1858  # u32 (low 16 bits used): ctx 0x1FFF0E78 + 0x9E0, "asleep_forest_proba"
+WOKEUP_PROBA_ADDR = 0x1FFF18D4  # u32 (low 16 bits used): ctx 0x1FFF0E78 + 0xA5C, "wokeup_forest_proba"
+HEAP_FREE_ADDR = 0x1FFF3894  # heap_5 bytes free now (getter 0x226BC)
+HEAP_MIN_ADDR = 0x1FFF3890  # heap_5 minimum ever free (getter 0x226C8)
+SNPRINTF = 0x4AE49
+# Event body formatter 0x30D4C: shared "unhandled type" exit, 8 stock bytes (movs r0,#0; pop {r4}; bx lr)
+EVENT_BODY_HOOK_VA = 0x30D66
+EVENT_BODY_STOCK = "00205df8044b7047"
+MIC_PEAK_WINDOW_BLOCKS = 400  # unblanked 1200-sample blocks per peak window (about 59 s)
+
+# v107: dead UART-shell code holes (analysis: firmware/tools/shell_closure.py). Each hole is the extent of
+# functions referenced only from the console command table, so it can never run without a console cable.
+# (name, start VA, end VA exclusive, SHA-256 of the stock bytes)
+HOLES = (
+    ("wifi", 0x2B1EC, 0x2BC30, "254b301a12fae3fa2c98e0ef3acbcdbb25f682c332f8eb29a8933297db67e893"),
+    ("spiflash", 0x276F0, 0x27EA4, "7751d55718caa61e9e14a9fab69997942dc7e2aaec00b1fafe3b7c22f1248719"),
+    ("pressure", 0x85A8, 0x8BFC, "32cae1fcbd356fae374c861f7cc56414c4c935cefe54636095756eb79d034e08"),
+)
+# Console command table entries (handler word VA, stock handler | 1) whose handler lives in a hole.
+CONSOLE_TABLE_START, CONSOLE_TABLE_END = 0x41E0, 0x43A0
+HOLE_COMMANDS = (
+    ("wifi", 0x437C, 0x2B4F9),
+    ("spiflash", 0x4344, 0x27891),
+    ("pressure", 0x42FC, 0x8901),
+)
+STUB_BYTES = bytes.fromhex("00207047")  # movs r0,#0 ; bx lr  (handler stub: does nothing, returns 0)
+
+# v107 recorder hook sites
+CM_SYNC_HOOK_VA = 0x1A8AC  # bl 0x1F3A0 (copy debug mask) right after the session started
+CM_SYNC_HOOK_STOCK = "04f078fd"
+CLIP_HEAP_MARGIN = 24576  # free heap that must remain besides the 34,108 byte clip block (tune from v106 hm/hf)
+CLIP_SHIFT = 8  # right shift from 24-bit samples to 16-bit before ADPCM (tune from v106 mp)
+
+PATCHES = {
+    0x3630E: ("40f08180", "00bf00bf"),
+    0x3648C: ("7ff41bac", "00bf00bf"),
+    0x364A8: ("0ad0", "0ae0"),
+    0x364D2: ("7ff4ddac", "002500bf"),
+    0x3608E: ("7ff41aae", "3ff61aae"),
+    0x366A8: ("4ff44871", "4ff48051"),
+    0x3674A: ("4ff44873", "4ff48053"),
+    0x46D88: ("40f21629", "41f21609"),
+    # Enable native Wi-Fi chunked OTA from /session syp (no-op unless blc+sha1 offered)
+    0x3218C: ("22d0", "00bf"),
+    0x1A976: ("87b1", "00bf"),
+    # Reserve 192 bytes (0xC0) at 0x1FFF5C68..0x1FFF5D27 before heap start
+    YOW_EBSS_PTR_VA: ("645cff1f", "245dff1f"),
+    YOW_HEAP_DESC_VA: ("685cff1f98a30000", "285dff1fd8a20000"),
+    YOW_DUMP_LOW1_VA: ("685cff1f", "285dff1f"),
+    YOW_DUMP_LOW2_VA: ("685cff1f", "285dff1f"),
+    # Tighten highfreqsync period from 540s (0x21c) to 120s (0x78)
+    HIGHFREQSYNC_PERIOD_VA: ("4ff40770", "4ff07800"),
+    # Extend BLE advertising window from 45s (0xafc8) to 65.5s (0xffff)
+    0x1A5F4: ("4af6c873", "4ff6ff73"),
+    # Allow BLE SMP pairing during remote cmd=ble too (WPP 0x0128 kl_secret auth stays enforced)
+    0x167E0: ("10b5f7f7", "00207047"),
+}
+
+SIGNATURE_SCHEMES = bytes.fromhex(
+    "0403 0503 0603 0804 0805 0806 0809 080a 080b 0401 0501 0601 0807"
+)
+
+
+def app_offset(va):
+    """Translate flash virtual address in sec1 to file offset."""
+    return APP_FILE + va - APP_VA
