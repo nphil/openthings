@@ -233,6 +233,13 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:sine-wave",
         value_fn=lambda _d, s: s.get("hrv_rmssd"),
+        attrs_fn=lambda _d, s: {
+            "pnn50": s.get("hrv_pnn50"),
+            "sdann": s.get("hrv_sdann"),
+            "quality": s.get("hrv_quality"),
+        }
+        if s.get("detail_available")
+        else None,
     ),
     OpenThingsSensorDescription(
         key="hrv_sdnn",
@@ -274,6 +281,13 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         value_fn=lambda _d, s: s.get("snoring_episodes"),
     ),
     OpenThingsSensorDescription(
+        key="snoring_intensity",
+        name="Snoring intensity",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:volume-high",
+        value_fn=lambda _d, s: s.get("snoring_intensity"),
+    ),
+    OpenThingsSensorDescription(
         key="mic_sound_level",
         name="Microphone RMS level",
         state_class=SensorStateClass.MEASUREMENT,
@@ -304,6 +318,25 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:respiratory-rate",
         value_fn=lambda _d, s: s.get("apnea_hypopnea_index"),
+    ),
+    OpenThingsSensorDescription(
+        key="sleep_confidence",
+        name="Sleep stage confidence",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:target",
+        value_fn=lambda _d, s: s.get("sleep_confidence"),
+    ),
+    OpenThingsSensorDescription(
+        key="limb_movements_per_hour",
+        name="Limb movements",
+        native_unit_of_measurement="/h",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:run",
+        value_fn=lambda _d, s: s.get("limb_movements_per_hour"),
+        attrs_fn=lambda _d, s: {"total": s.get("limb_movements")}
+        if s.get("detail_available")
+        else None,
     ),
     OpenThingsSensorDescription(
         key="movement_score",

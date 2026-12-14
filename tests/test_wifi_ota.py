@@ -472,3 +472,109 @@ def test_wait_for_ble_device_fast_rssi_and_short_settle() -> None:
         ble_mod.bluetooth = orig_bt
         ble_mod.time = orig_time
         ble_mod.asyncio.sleep = orig_sleep
+
+
+def test_hardware_setting_change_nudges_session_reopen_once(tmp_path: Path) -> None:
+    async def _run() -> None:
+        hub = OpenThingsHub(
+            None,
+            lan_host="127.0.0.1",
+            tls_port=0,
+            http_port=0,
+            enable_http=False,
+            certs_dir=tmp_path / "certs",
+            device_configs=[
+                {
+                    "mac": TEST_MAC,
+                    "name": "Sleep 10",
+                    "model": MODEL_WSM02,
+                    "secret": TEST_SECRET,
+                    "user_id": 42,
+                    "user_name": "Alex",
+                }
+            ],
+        )
+        await hub.async_start()
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", hub.bound_tls_port, ssl=ctx
+            )
+            try:
+
+                async def new_session() -> dict:
+                    _, r_once = await _raw_http_exchange(
+                        reader, writer, "/once", {"action": "get"}
+                    )
+                    nonce = r_once["body"]["once"]
+                    digest = hashlib.sha256(
+                        f"{TEST_MAC}:{TEST_SECRET}:{nonce}".encode()
+                    ).hexdigest()
+                    _, r = await _raw_http_exchange(
+                        reader,
+                        writer,
+                        "/session",
+                        {
+                            "action": "new",
+                            "auth": TEST_MAC,
+                            "hash": digest,
+                            "currentfw": 103,
+                            "hashmethod": "sha256",
+                        },
+                    )
+                    return r
+
+                async def measure(sid: str) -> int:
+                    _, r = await _raw_http_exchange(
+                        reader,
+                        writer,
+                        "/v2/measure",
+                        {"action": "store", "sessionid": sid, "measuregrps": "[]"},
+                    )
+                    return r["status"]
+
+                r0 = await new_session()
+                sid = r0["body"]["sessionid"]
+                assert r0["body"]["ind"]["mm"] is False
+                assert await measure(sid) == 0
+
+                # Unchanged value: no nudge.
+                current = hub.devices[TEST_MAC].hardware_settings["microphone_snoring"]
+                hub.set_hardware_setting(TEST_MAC, "microphone_snoring", current)
+                assert await measure(sid) == 0
+
+                # Changed value: exactly one nudge, then a new session carries it.
+                hub.set_hardware_setting(TEST_MAC, "microphone_snoring", not current)
+                assert await measure(sid) == 2555
+                assert await measure(sid) == 0
+                hub.set_hardware_setting(TEST_MAC, "microphone_snoring", current)
+                hub.set_hardware_setting(TEST_MAC, "microphone_snoring", not current)
+                r1 = await new_session()
+                assert r1["body"]["ind"]["mm"] is current
+                sid1 = r1["body"]["sessionid"]
+                assert await measure(sid1) == 0
+
+                # Binary debug upload is never nudged.
+                hub.set_hardware_setting(TEST_MAC, "microphone_snoring", current)
+
+                class _Req:
+                    query = {"type": "4"}
+                    headers = {"Session-Id": sid1}
+                    content_type = "application/x-binary"
+                    remote = "127.0.0.1"
+
+                    async def read(self) -> bytes:
+                        return b"\x00" * 16
+
+                resp = await hub._handle_binary_upload(_Req(), 0.0)  # type: ignore[arg-type]
+                assert b'"status": 0' in resp.body or b'"status":0' in resp.body
+                assert await measure(sid1) == 2555
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            await hub.async_stop()
+
+    asyncio.run(_run())

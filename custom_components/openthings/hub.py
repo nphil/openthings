@@ -75,8 +75,15 @@ from .dual_mat_fusion import (
     build_fused_overview,
     build_fused_snapshot,
 )
+from .debug_streams import derive_night_detail
 from .presence import mat_is_stale, newer_presence
-from .sleep_engine import SleepEngine, _opt_float, _opt_int
+from .sleep_engine import (
+    SleepEngine,
+    _derive_night_metrics,
+    _opt_float,
+    _opt_int,
+    compute_withings_score,
+)
 from .storage import DebugStreamStore, RedundantSleepStore, build_sleep_export
 
 try:
@@ -258,6 +265,8 @@ class OpenThingsHub:
         self._sessions: dict[str, str] = {}
         self._pending_cmds: dict[str, str] = {}
         self._wifi_ota: dict[str, dict[str, Any]] = {}
+        # MACs whose hardware settings changed since their last session (in-memory only).
+        self._settings_refresh: set[str] = set()
         self._wifi_ota_by_token: dict[str, str] = {}
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
@@ -294,6 +303,12 @@ class OpenThingsHub:
             else None
         )
         self._debug_locks: dict[str, asyncio.Lock] = {}
+        # In-memory night-detail view of each mat's debug file ({mac: {NAME: {ts: row}}}),
+        # replaced wholesale (never edited in place) so reads on the event loop never touch disk.
+        self._debug_rows: dict[str, dict[str, dict[int, dict[str, int]]]] = {}
+        self._debug_rev: dict[str, int] = {}
+        self._detail_cache: dict[tuple[str, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        self._snap_detail_cache: dict[str, tuple[dict[str, Any], int, dict[str, Any]]] = {}
         self._store: Any = (
             Store(hass, STORAGE_VERSION, STORAGE_KEY)
             if (hass is not None and Store is not None)
@@ -475,14 +490,14 @@ class OpenThingsHub:
             return {}
         partner = self.get_partner_device(norm)
         if partner is None:
-            return dev.engine.current_snapshot()
+            return self._with_snapshot_detail(dev, dev.engine.current_snapshot())
         cache_key = (dev.engine._rev, partner.mac, partner.engine._rev)
         cached = self._fusion_snap_cache.get(norm)
         if cached is not None and cached[0] == cache_key:
-            return cached[1]
+            return self._with_snapshot_detail(dev, cached[1])
         snap = build_fused_snapshot(dev.engine, partner.engine, partner.mac)
         self._fusion_snap_cache[norm] = (cache_key, snap)
-        return snap
+        return self._with_snapshot_detail(dev, snap)
 
     def get_night_detail(
         self, mac: str, night_id: str | None = None
@@ -494,10 +509,27 @@ class OpenThingsHub:
             return None
         partner = self.get_partner_device(norm)
         if partner is None:
-            return dev.engine.get_night_detail(night_id)
-        return build_fused_night_detail(
-            dev.engine, partner.engine, partner.mac, night_id=night_id
+            result = dev.engine.get_night_detail(night_id)
+        else:
+            result = build_fused_night_detail(
+                dev.engine, partner.engine, partner.mac, night_id=night_id
+            )
+        rows = self._debug_rows.get(norm)
+        if result is None or not rows:
+            return result
+        derived = derive_night_detail(
+            rows,
+            result["series"]["t"],
+            result.get("sleep_start_ts"),
+            result.get("sleep_end_ts"),
         )
+        if not derived["detail"]["matched_minutes"]:
+            return result
+        return {
+            **result,
+            "series": {**result["series"], **derived["series"]},
+            "detail": derived["detail"],
+        }
 
     def get_sleep_overview(self, mac: str, nights: int = 14) -> dict[str, Any]:
         """Return multi-night sleep overview, applying dual-mat fusion on shared beds."""
@@ -507,10 +539,123 @@ class OpenThingsHub:
             return {"in_bed": False, "snapshot": {}, "nights": []}
         partner = self.get_partner_device(norm)
         if partner is None:
-            return dev.engine.get_overview(nights=nights)
-        return build_fused_overview(
-            dev.engine, partner.engine, partner.mac, nights=nights
+            result = dev.engine.get_overview(nights=nights)
+        else:
+            result = build_fused_overview(
+                dev.engine, partner.engine, partner.mac, nights=nights
+            )
+        snapshot = self._with_snapshot_detail(dev, result["snapshot"])
+        if not self._debug_rows.get(norm):
+            return {**result, "snapshot": snapshot}
+        rows = []
+        for row in result["nights"]:
+            night = dev.engine.nights.get(row["night_id"])
+            detail = (
+                self._night_detail_stats(
+                    norm, night, row.get("sleep_start_ts"), row.get("sleep_end_ts")
+                )
+                if night is not None
+                else None
+            )
+            if detail is not None and detail["available"]:
+                row = {
+                    **row,
+                    "confidence_avg": detail["confidence_avg"],
+                    "snore_intensity_max": detail["snore_intensity_max"],
+                    "limb_movements": detail["limb_movements"],
+                    "limb_movements_per_hour": detail["limb_movements_per_hour"],
+                    "hrv_pnn50": detail["hrv"]["pnn50"],
+                }
+            rows.append(row)
+        return {
+            **result,
+            "snapshot": snapshot,
+            "nights": rows,
+        }
+
+    # -- debug-stream night detail (in-memory rows; see debug_streams.derive_night_detail) --
+
+    def _apply_debug_rows(
+        self, mac: str, rows: dict[str, dict[int, dict[str, int]]]
+    ) -> None:
+        """Swap in a mat's fresh in-memory debug rows (event loop only)."""
+        self._debug_rows[mac] = rows
+        self._debug_rev[mac] = self._debug_rev.get(mac, 0) + 1
+        self._snap_detail_cache.pop(mac, None)
+        self._notify_update(mac)
+
+    async def _load_debug_rows(self) -> None:
+        """Load every mat's existing debug file into memory (executor, once at startup)."""
+        store = self._debug_store
+        if store is None:
+            return
+        for mac, dev in self.devices.items():
+            if dev.model != MODEL_WSM02 or not store.path_for(mac).exists():
+                continue
+            try:
+                rows = await self._run_blocking(store.load_night_rows_sync, mac)
+            except Exception:  # noqa: BLE001 - detail is optional; never block startup
+                _LOGGER.warning("Could not load debug streams for mac=%s", mac, exc_info=True)
+                continue
+            if rows:
+                self._debug_rows[mac] = rows
+                self._debug_rev[mac] = self._debug_rev.get(mac, 0) + 1
+
+    def _night_detail_stats(
+        self, mac: str, night: Any, sleep_start_ts: int | None, sleep_end_ts: int | None
+    ) -> dict[str, Any] | None:
+        """Cached `detail` block for one stored night, None when the mat has no rows."""
+        rows = self._debug_rows.get(mac)
+        if not rows:
+            return None
+        key = (
+            self._debug_rev.get(mac, 0),
+            len(night.samples),
+            night.start_ts,
+            night.end_ts,
+            sleep_start_ts,
+            sleep_end_ts,
         )
+        cache_id = (mac, night.night_id)
+        cached = self._detail_cache.get(cache_id)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        detail = derive_night_detail(rows, sorted(night.samples), sleep_start_ts, sleep_end_ts)[
+            "detail"
+        ]
+        if len(self._detail_cache) >= 64:
+            self._detail_cache.clear()
+        self._detail_cache[cache_id] = (key, detail)
+        return detail
+
+    def _with_snapshot_detail(self, dev: OpenThingsDevice, base: dict[str, Any]) -> dict[str, Any]:
+        """Copy of an engine/fusion snapshot plus the debug-stream keys (cached per base)."""
+        rev = self._debug_rev.get(dev.mac, 0)
+        cached = self._snap_detail_cache.get(dev.mac)
+        if cached is not None and cached[0] is base and cached[1] == rev:
+            return cached[2]
+        extra: dict[str, Any] = {"detail_available": False}
+        night = dev.engine.nights.get(base.get("night_id") or "")
+        if night is not None and self._debug_rows.get(dev.mac):
+            ws = night.withings_score or compute_withings_score(night)
+            m = ws.get("metrics") or _derive_night_metrics(night)
+            detail = self._night_detail_stats(
+                dev.mac, night, m.get("sleep_start_ts"), m.get("sleep_end_ts")
+            )
+            if detail is not None and detail["available"]:
+                extra = {
+                    "detail_available": True,
+                    "sleep_confidence": detail["confidence_avg"],
+                    "snoring_intensity": detail["snore_intensity_max"],
+                    "limb_movements": detail["limb_movements"],
+                    "limb_movements_per_hour": detail["limb_movements_per_hour"],
+                    "hrv_pnn50": detail["hrv"]["pnn50"],
+                    "hrv_sdann": detail["hrv"]["sdann"],
+                    "hrv_quality": detail["hrv"]["quality"],
+                }
+        merged = {**base, **extra}
+        self._snap_detail_cache[dev.mac] = (base, rev, merged)
+        return merged
 
     def is_mat_stale(self, mac: str) -> bool:
         """True when a sleep mat seen before has stopped reporting (see presence.py)."""
@@ -1091,6 +1236,20 @@ class OpenThingsHub:
             return 2555
         return 0
 
+    def _session_nudge_status(self, dev: OpenThingsDevice) -> int:
+        """Return 2555 once when the mat must reopen its session (OTA or new settings)."""
+        ota = self._wifi_ota_session_nudge_status(dev)
+        pending = dev.mac in self._settings_refresh
+        if ota:
+            # Reopening the session delivers the settings too; never stack two nudges.
+            self._settings_refresh.discard(dev.mac)
+            return ota
+        if pending:
+            self._settings_refresh.discard(dev.mac)
+            _LOGGER.info("Nudging WSM02 session reopen for hardware settings mac=%s", dev.mac)
+            return 2555
+        return 0
+
     def get_wifi_ota_status(self, mac: str) -> dict[str, Any] | None:
         """Return metadata for any currently staged Wi-Fi OTA payload."""
         staged = self._wifi_ota.get(normalize_mac(mac))
@@ -1412,12 +1571,15 @@ class OpenThingsHub:
         dev = self.devices.get(normalize_mac(mac))
         if dev is None:
             return
+        if dev.hardware_settings.get(key) != bool(value):
+            self._settings_refresh.add(dev.mac)
         dev.hardware_settings[key] = bool(value)
         self._notify_update(dev.mac)
         self._schedule_save()
 
     async def async_start(self) -> None:
         await self.async_load_storage()
+        await self._load_debug_rows()
 
         if self.hass is not None:
             ssl_ctx = await self.hass.async_add_executor_job(
@@ -1639,6 +1801,7 @@ class OpenThingsHub:
             dev.session_count += 1
             self._touch_device(dev, request, t0)
 
+            self._settings_refresh.discard(dev.mac)
             hw = dev.hardware_settings
             syp_obj: dict[str, Any] = {"utc": int(time.time())}
             staged = self._wifi_ota.get(dev.mac)
@@ -1765,7 +1928,7 @@ class OpenThingsHub:
         )
         self._notify_device_and_partner(dev.mac)
         self._schedule_save()
-        nudge = self._wifi_ota_session_nudge_status(dev)
+        nudge = self._session_nudge_status(dev)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {}},
             extra_headers=self._cmd_headers(dev),
@@ -1835,6 +1998,8 @@ class OpenThingsHub:
                     exc_info=True,
                 )
             else:
+                if "night_rows" in summary:
+                    self._apply_debug_rows(dev.mac, summary["night_rows"])
                 issues = summary["issues"] or ([] if summary["rows"] else ["no rows found"])
                 if issues:
                     _LOGGER.warning(
@@ -1892,7 +2057,7 @@ class OpenThingsHub:
         )
         self._notify_device_and_partner(dev.mac)
         self._schedule_save()
-        nudge = self._wifi_ota_session_nudge_status(dev)
+        nudge = self._session_nudge_status(dev)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {}},
             extra_headers=self._cmd_headers(dev),
@@ -1921,7 +2086,7 @@ class OpenThingsHub:
         )
         self._notify_device_and_partner(dev.mac)
         self._schedule_save()
-        nudge = self._wifi_ota_session_nudge_status(dev)
+        nudge = self._session_nudge_status(dev)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {"id": aid}},
             extra_headers=self._cmd_headers(dev),
@@ -1958,7 +2123,7 @@ class OpenThingsHub:
         self._touch_device(dev, request, t0)
         self._notify_device_and_partner(dev.mac)
         self._schedule_save()
-        nudge = self._wifi_ota_session_nudge_status(dev)
+        nudge = self._session_nudge_status(dev)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {}},
             extra_headers=self._cmd_headers(dev),

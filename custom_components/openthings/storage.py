@@ -17,7 +17,7 @@ from typing import Any
 import zipfile
 
 from .const import SLEEP_STAGE_MAP
-from .debug_streams import merge_payload, parse_debug_body, query_payload
+from .debug_streams import merge_payload, parse_debug_body, payload_to_night_rows, query_payload
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -242,7 +242,8 @@ class DebugStreamStore:
     def ingest_sync(self, mac: str, body: bytes, now: int | None = None) -> dict[str, Any]:
         """Parse one upload body and merge it into the mat's file.
 
-        Returns ``{"rows": parsed row count, "issues": [...], "stored": {NAME: count}}``.
+        Returns ``{"rows": parsed row count, "issues": [...], "stored": {NAME: count},
+        "night_rows": in-memory night-detail view of the merged file}``.
         Nothing is written when the body yielded no rows.
         """
         parsed = parse_debug_body(body)
@@ -259,7 +260,13 @@ class DebugStreamStore:
         gz_bytes, _digest = encode_envelope_gz(payload)
         _atomic_write_bytes(self.path_for(mac), gz_bytes)
         summary["stored"] = {n: len(s["rows"]) for n, s in payload["sections"].items()}
+        # Fresh in-memory view of the merged file for the hub (built here, off the event loop).
+        summary["night_rows"] = payload_to_night_rows(payload)
         return summary
+
+    def load_night_rows_sync(self, mac: str) -> dict[str, dict[int, dict[str, int]]]:
+        """The night-detail view of a mat's file (empty when there is none)."""
+        return payload_to_night_rows(self.load_sync(mac))
 
     def query_sync(
         self,
