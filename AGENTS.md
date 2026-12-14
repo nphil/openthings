@@ -1,0 +1,24 @@
+# OpenThings: contributor map
+
+Local Home Assistant integration for Withings devices (WSM02 sleep mat with custom "YOW" firmware, WBS05 scale, SCT01 thermometer). The hub inside Home Assistant impersonates the vendor cloud; nothing leaves the LAN.
+
+## Layout
+- `custom_components/openthings/`: the integration. `hub.py` (device HTTP/UDP endpoints, sessions, commands), `sleep_engine.py` (minutes to nights, scores, live sleep state), `dual_mat_fusion.py` (two mats on one bed), `debug_streams.py` (detailed night data), `live_vitals.py` (live heart/breathing), `snore_clips.py` (clip format, decode, store), `websocket_api.py`, entity platforms, `www/openthings-sleep-card.js` (dependency-free Lovelace card).
+- `firmware/wsm02_v10x/`: patch source, builder and emulator tests per firmware version; `firmware/tools/` analysis helpers. Built `.bin` images are git-ignored and never committed; they need the owner's own stock dump (`WSM02_STOCK_PATH`).
+- `docs/`: `ARCHITECTURE.md` (how it works now), `ROADMAP.md` (current field test, open items, order of work), `FIRMWARE_RESEARCH.md`, `FIRMWARE_DEBUG_STREAMS.md`, `FIRMWARE_AUDIO_LIVE_STUDY.md`, `ONBOARDING.md`, `DASHBOARD.md`, `TROUBLESHOOTING.md`.
+
+## Run and test
+- Integration tests: `uv run -q --no-project --python 3.14 --with pytest,pytest-asyncio,aiohttp,cryptography,voluptuous,homeassistant,pyyaml,bleak-retry-connector env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -p asyncio -q tests`
+- Firmware tests: `WSM02_STOCK_PATH=<stock dump> uv run -q --no-project --python 3.12 --with capstone,unicorn,pyelftools python firmware/wsm02_v107/test_v107.py` (same pattern for v105, v106).
+- Card: `node --check custom_components/openthings/www/openthings-sleep-card.js`, then look at it in a browser.
+
+## Release
+Bump the version in `const.py`, `manifest.json`, `pyproject.toml` and the `?v=` strings in `www/*.js`; add a `CHANGELOG.md` entry; commit and push; run the `release.yml` workflow with `version=X.Y.Z`; install from the Home Assistant Marketplace and restart Home Assistant.
+
+## Rules
+- Never restart Home Assistant, reboot or flash a mat while someone is in the bed. One firmware change per mat at a time; watch a night before the next. Flashing needs the owner's OK each time; always pin `sha256`.
+- CI audits tracked text: no local filesystem paths, LAN addresses, personal names, device MACs, or en/em dashes.
+- Unavailable or unknown states must never drive an automation. Keep entities few; detail goes in attributes or on the card. Sensors carry real units and device classes.
+- The card's main view gets no new elements without the owner asking; new features go behind one small control or inside existing tabs and drawers. Custom cards on dashboards are optional extras, never required.
+- Bedroom audio (snoring clips) is opt-in, off by default, obeys the microphone switch, and is kept 7 days.
+- Docs change in the same commit as behaviour. `ROADMAP.md` holds the current state and next steps.
