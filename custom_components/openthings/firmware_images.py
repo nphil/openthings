@@ -44,6 +44,16 @@ def image_filename(version: int) -> str:
     return f"wsm02_yow_{int(version)}.bin"
 
 
+def recipe_versions() -> list[int]:
+    """Firmware versions that ship a recipe, lowest first (blocking: lists a folder)."""
+    found = []
+    for path in RECIPE_DIR.glob("wsm02_yow_*.recipe.json"):
+        tail = path.name[len("wsm02_yow_") : -len(".recipe.json")]
+        if tail.isdigit():
+            found.append(int(tail))
+    return sorted(found)
+
+
 def load_recipe(version: int = RECOMMENDED_FIRMWARE) -> dict[str, Any]:
     """Read the shipped recipe for one firmware version."""
     path = RECIPE_DIR / f"wsm02_yow_{int(version)}.recipe.json"

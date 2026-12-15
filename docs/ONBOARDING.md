@@ -42,6 +42,8 @@ Each mat has a **Firmware** update entity (on its device page and under Settings
 2. On its next check-in (within about 2 minutes on an empty bed) the mat downloads it over Wi-Fi in chunks from the hub's `/fw/<token>` endpoint, verifies it and reboots. Bootloader 6 only switches to an image whose checksums validate, so a broken download leaves the old firmware running.
 3. The entity shows the new version once the mat reports it.
 
+To install a build that is not the recommended one (an experimental build that ships with your OpenThings version, or going back to the recommended one), call the action `update.install` on that entity with `version` set to the build number. The entity's `installable_versions` attribute lists what your OpenThings version can build.
+
 Rules built in: it never installs by itself; it refuses while anyone is in that bed (either side of a shared bed), because the mat reboots; only the recommended build is offered, and a mat on a newer experimental build is never offered a downgrade. Update one mat first and watch a night before doing the next.
 
 If a firmware ever boots but cannot reach Home Assistant, it cannot be replaced over Wi-Fi: recover with the Bluetooth setup wizard after a 5-second pinhole reset (Path A below).

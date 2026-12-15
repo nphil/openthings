@@ -1,6 +1,6 @@
 # OpenThings Roadmap & Future Ideas
 
-## Current Field Test and Open Items (state after 0.10.0)
+## Current Field Test and Open Items (state after 0.10.1)
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
@@ -17,8 +17,9 @@ Morning review after a night, in this order:
 
 Must be done before the recorder is flashed:
 
+- **Flash through the update entity.** From 0.10.1 every firmware change goes to a mat with `update.install` and `version` on its `Firmware` entity, after its recipe shipped in an integration release (steps in [ARCHITECTURE.md](ARCHITECTURE.md), Firmware Preparation and Update). The trap build and the recorder both report 107 today, so neither ships a recipe until they have their own numbers.
 - **Renumber the recorder to 108.** The trap build already reports 107, so today the `Snoring clips` switch shows as available on the trap mat although nothing can record. Rebuild `firmware/wsm02_v107` recorder as version 108 and raise `SNORE_CLIPS_MIN_FIRMWARE` (in `snore_clips.py`) to 108, with tests.
-- **Flash experimental images by file name and hash.** `openthings.stage_wifi_ota` takes a file name inside `openthings_firmware/` (fixed in 0.10.0) and must always get `sha256`; with no path it uses the recommended build, never an experimental one. The upload endpoint stores an image as `wsm02_yow_<version>.bin`, so `107t` is stored as `wsm02_yow_107.bin`.
+- **Images that are in no release** (a one-off test build) still go through `openthings.stage_wifi_ota`: give a file name inside `openthings_firmware/` and always its `sha256`. The upload endpoint stores an image as `wsm02_yow_<version>.bin`, so two builds with the same number overwrite each other.
 - Consent for bedroom audio is given for both sleepers; the switch still stays off until the recorder is on a mat, and the microphone switch remains the master off.
 
 Other open items:
@@ -38,6 +39,14 @@ Other open items:
 5. **Opt-in snoring clips** (firmware + hub + card): firmware `v107` now exists as two emulator-tested images (not flashed): `107t`, a trap build that fills the dead UART-console code with a permanent-fault instruction, and `107`, the recorder linked into that space (RAM only, off by default, mic-mute master kill, at most 6 clips per night, only while Wi-Fi is down, uploaded as `YSNC` IMA ADPCM through the stock binary uploader). Hardware order: v105 night, v106 night, trap night on the spare mat, then the recorder. Still to do: hub `/maint` type 9 receiver and decoder, retention and delete, the opt-in switch with auto-off, card timeline playback, tuning `CLIP_SHIFT`/`CLIP_HEAP_MARGIN` from v106 data. Optional local classifier to confirm true snoring afterwards.
 
 Known no-op: the session flag `livezcr` has no reader in the firmware (see the audio/live study), so the hub's setting does nothing.
+
+## Long-Term Direction: Fully Own Firmware
+
+The goal is a firmware written from scratch for the mat's hardware, with no vendor code in it. Until then every image is the vendor's v6201 plus the OpenThings patch, which is why the integration ships recipes and builds the image inside Home Assistant.
+
+- **When that exists, the updater gets simpler, not different.** An image that is entirely OpenThings code can be published as a release file on GitHub. `async_ensure_firmware` then downloads that file and checks its pinned SHA-256 instead of downloading the vendor image and applying a recipe. The `Firmware` update entity, the bed rule, the named-version install and the Wi-Fi delivery stay as they are.
+- **The vendor stock image stays archived** (owner's local `firmware_archive/`, never published) as the reference for that work and to rebuild every patched image if the vendor download disappears.
+- Not started. First steps would be the hardware map (MCU, pressure sensor, pump, microphone, Wi-Fi/BLE module) and which stock behaviours must be reproduced; see [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).
 
 ## Calibration & Dual-Mat Follow-Ups
 - Compare under-mattress factory-default baseline vs under-top-layer calibrated placement (`dp_enter_min` + empty baseline anchor) using tonight's raw vs fused crosstalk telemetry.

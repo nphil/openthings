@@ -21,6 +21,7 @@ from .firmware_images import (
     FirmwareBuildError,
     async_ensure_firmware,
     load_recipe,
+    recipe_versions,
 )
 from .hub import OpenThingsHub
 
@@ -43,11 +44,16 @@ def occupied_bed_blocker(hub: OpenThingsHub, mac: str) -> str | None:
 
 
 class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
-    """Offers the recommended custom firmware to a mat that runs an older one."""
+    """Offers the recommended custom firmware to a mat that runs an older one.
+
+    Every firmware change goes through this entity. A build that ships a recipe but
+    is not the recommended one (an experiment, or a rollback) is never offered; it
+    is installed by naming it: `update.install` with `version`.
+    """
 
     _attr_name = "Firmware"
     _attr_device_class = UpdateDeviceClass.FIRMWARE
-    _attr_supported_features = UpdateEntityFeature.INSTALL
+    _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.SPECIFIC_VERSION
     _attr_title = "OpenThings sleep mat firmware"
     _attr_release_url = RELEASE_URL
     _attr_release_summary = (
@@ -55,8 +61,16 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
         "then the mat reboots. Refused while someone is in the bed."
     )
 
-    def __init__(self, hub: OpenThingsHub, mac: str) -> None:
+    def __init__(self, hub: OpenThingsHub, mac: str, installable: list[int]) -> None:
         super().__init__(hub, mac, "firmware_update")
+        self._installable = installable
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "recommended_version": str(RECOMMENDED_FIRMWARE),
+            "installable_versions": [str(v) for v in self._installable],
+        }
 
     @property
     def installed_version(self) -> str | None:
@@ -76,6 +90,14 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
         return self.hub.get_wifi_ota_status(self.mac) is not None
 
     async def async_install(self, version: str | None, backup: bool, **kwargs: Any) -> None:
+        target = RECOMMENDED_FIRMWARE
+        if version is not None:
+            if not str(version).isdigit() or int(version) not in self._installable:
+                raise HomeAssistantError(
+                    f"Firmware version {version} is not available. Installable: "
+                    + ", ".join(str(v) for v in self._installable)
+                )
+            target = int(version)
         blocker = occupied_bed_blocker(self.hub, self.mac)
         if blocker is not None:
             raise HomeAssistantError(
@@ -83,8 +105,8 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
                 "update, so try again when the bed is empty."
             )
         try:
-            _path, image = await async_ensure_firmware(self.hass, RECOMMENDED_FIRMWARE)
-            recipe = await self.hass.async_add_executor_job(load_recipe, RECOMMENDED_FIRMWARE)
+            _path, image = await async_ensure_firmware(self.hass, target)
+            recipe = await self.hass.async_add_executor_job(load_recipe, target)
             self.hub.stage_wifi_ota(self.mac, image, expected_sha256=recipe["outputSha256"])
         except (FirmwareBuildError, ValueError) as exc:
             raise HomeAssistantError(str(exc)) from exc
@@ -97,11 +119,12 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up one firmware update entity per sleep mat."""
+    installable = await hass.async_add_executor_job(recipe_versions)
 
     def _build(hub: OpenThingsHub, mac: str) -> list[UpdateEntity]:
         dev = hub.devices.get(mac)
         if dev is None or dev.model != MODEL_WSM02:
             return []
-        return [OpenThingsFirmwareUpdate(hub, mac)]
+        return [OpenThingsFirmwareUpdate(hub, mac, installable)]
 
     register_platform_devices(hass, entry, async_add_entities, _build)
