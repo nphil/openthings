@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.3
+
+### New
+- **Test firmware 108 can be installed by name** (`update.install` with `version: "108"` on a mat's `Firmware` entity; never offered automatically). It is the trap build plus a measurement of free memory while Wi-Fi is idle, which decides how large a snoring clip may be. The hub shows the two readings as `heap_idle_free` and `heap_idle_min` in `sleep_push_evidence`.
+
+### Firmware (source in `firmware/`; nothing is flashed automatically)
+- **v108**: builder variant `108` in `firmware/wsm02_v107` (104 emulator tests). Details: [FIRMWARE_RESEARCH.md](docs/FIRMWARE_RESEARCH.md).
+
 ## 0.10.2
 
 ### Fixed

@@ -177,7 +177,8 @@ def build(source, variant="107"):
     """Build an image from the pinned v6201 binary.
 
     variant "v106": byte-identical v106 image; "107t": v106 behaviour plus trap-filled dead-code holes
-    and neutralised console commands; "107": the snoring clip recorder linked into those holes.
+    and neutralised console commands; "107": the snoring clip recorder linked into those holes;
+    "108": the "107t" image plus the idle-heap measurement (YOW_IDLE_HEAP), reporting version 108.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -191,6 +192,8 @@ def build(source, variant="107"):
             require(u32(source, C.app_offset(va)) == stock, f"stock console handler {name}")
     hole_blobs, clip_syms, hole_used = {}, {}, []
     clip_defs, clip_cflags = [], []
+    if variant == "108":
+        clip_cflags = ["-DYOW_IDLE_HEAP"]
     if clip:
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",

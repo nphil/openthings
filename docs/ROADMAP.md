@@ -1,6 +1,6 @@
 # OpenThings Roadmap & Future Ideas
 
-## Current Field Test and Open Items (state after 0.10.2)
+## Current Field Test and Open Items (state after 0.10.3)
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
@@ -17,12 +17,12 @@ Morning review after a night, in this order:
 2. Push timing: `Likely asleep` / `Asleep` change times against the report's sleep onset and wake, per mat; count false flips.
 3. Left mat only: the `sleep_push_evidence` list from `openthings/list_devices` (stored since 0.9.1; free heap `heap_free`, `heap_min_free`, microphone peak `mic_peak`, one entry per asleep/awake push). These set the recorder's heap margin (`CLIP_HEAP_MARGIN`, a guess of 24,576 B) and the 24-to-16-bit shift (`CLIP_SHIFT`, currently 8).
 4. Heart-rate, HRV and snoring coverage on each mat against earlier nights (the 6-hourly detail upload must not cost data). Minutes after the mat's last `/maint` CSV upload are live-only (no microphone, mat temperature or AFib) until the next CSV, about 6 h later; judge coverage after it.
-5. If the trap night is clean: flash `v105` or newer to the right mat only after its own night is good; then the recorder (below). Each flash needs the owner's OK. State 2026-12-15: both conditions hold, but the recorder is blocked by the heap finding above. Next firmware step is a measurement build (free heap while Wi-Fi is down, minimum over the night), then a clip design that fits.
+5. If the trap night is clean: flash `v105` or newer to the right mat only after its own night is good; then the recorder (below). Each flash needs the owner's OK. State 2026-12-15: both conditions hold, but the recorder is blocked by the heap finding above. Next firmware step: measurement build `108` (the trap image plus free heap sampled while Wi-Fi is down: push keys `fi` last and `mi` minimum, hub names `heap_idle_free` and `heap_idle_min`). It is built, emulator-tested and ships as a recipe from 0.10.3; installing it on the left mat (`update.install`, `version: "108"`) waits for the owner's OK. After a night, read `heap_idle_min` from the push at the next bed entry: it covers the whole previous night. Then design a clip that fits.
 
 Must be done before the recorder is flashed:
 
 - **Flash through the update entity.** From 0.10.1 every firmware change goes to a mat with `update.install` and `version` on its `Firmware` entity, after its recipe shipped in an integration release (steps in [ARCHITECTURE.md](ARCHITECTURE.md), Firmware Preparation and Update). The trap build and the recorder both report 107 today, so neither ships a recipe until they have their own numbers.
-- **Renumber the recorder to 108.** The trap build already reports 107, so today the `Snoring clips` switch shows as available on the trap mat although nothing can record. Rebuild `firmware/wsm02_v107` recorder as version 108 and raise `SNORE_CLIPS_MIN_FIRMWARE` (in `snore_clips.py`) to 108, with tests.
+- **Renumber the recorder to 109.** The trap build reports 107 and the measurement build 108, so today the `Snoring clips` switch shows as available on those mats although nothing can record. Rebuild the `firmware/wsm02_v107` recorder as version 109 and raise `SNORE_CLIPS_MIN_FIRMWARE` (in `snore_clips.py`) to 109, with tests.
 - **Images that are in no release** (a one-off test build) still go through `openthings.stage_wifi_ota`: give a file name inside `openthings_firmware/` and always its `sha256`. The upload endpoint stores an image as `wsm02_yow_<version>.bin`, so two builds with the same number overwrite each other.
 - Consent for bedroom audio is given for both sleepers; the switch still stays off until the recorder is on a mat, and the microphone switch remains the master off.
 

@@ -79,15 +79,19 @@ def test_shipped_recipe_is_pinned_to_the_vendor_stock_image() -> None:
         load_recipe(999)
 
 
-def test_shipped_recipe_rebuilds_the_real_image() -> None:
+def test_every_shipped_recipe_rebuilds_its_real_image() -> None:
     stock_path = os.environ.get("WSM02_STOCK_PATH")
     if not stock_path or not Path(stock_path).is_file():
         pytest.skip("needs the vendor stock image (WSM02_STOCK_PATH)")
-    recipe = load_recipe(RECOMMENDED_FIRMWARE)
-    image = apply_recipe(Path(stock_path).read_bytes(), recipe)
-    assert _sha(image) == recipe["outputSha256"]
-    assert int.from_bytes(image[8:12], "little") == RECOMMENDED_FIRMWARE
-    assert int.from_bytes(image[:4], "little") == len(image)
+    from custom_components.openthings.firmware_images import recipe_versions
+
+    stock = Path(stock_path).read_bytes()
+    for version in recipe_versions():
+        recipe = load_recipe(version)
+        image = apply_recipe(stock, recipe)
+        assert _sha(image) == recipe["outputSha256"], version
+        assert int.from_bytes(image[8:12], "little") == version
+        assert int.from_bytes(image[:4], "little") == len(image)
 
 
 def _hub(tmp_path: Path):
