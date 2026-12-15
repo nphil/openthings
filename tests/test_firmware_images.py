@@ -1,0 +1,140 @@
+"""Firmware recipe builder and the firmware update entity's guards."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+pytest.importorskip("aiohttp")
+
+from custom_components.openthings.const import MODEL_WSM02
+from custom_components.openthings.firmware_images import (
+    RECOMMENDED_FIRMWARE,
+    FirmwareBuildError,
+    apply_recipe,
+    load_recipe,
+)
+
+STOCK_SHA256 = "d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3"
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _toy() -> tuple[bytes, dict, bytes]:
+    source = bytes(range(64))
+    # 8 bytes inserted at 32, bytes 4..7 copied to the gap, two patches.
+    expected = bytearray(source[:32] + bytes(8) + source[32:])
+    expected[32:36] = source[4:8]
+    before_a, before_b = bytes(expected[2:4]), bytes(expected[36:39])
+    expected[2:4] = b"\xaa\xbb"
+    expected[36:39] = b"\x01\x02\x03"
+    recipe = {
+        "sourceSize": 64,
+        "sourceSha256": _sha(source),
+        "expansionAt": 32,
+        "expansionSize": 8,
+        "sourceCopies": [{"sourceOffset": 4, "offset": 32, "length": 4}],
+        "writes": [
+            {"offset": 2, "length": 2, "beforeSha256": _sha(before_a), "hex": "aabb"},
+            {"offset": 36, "length": 3, "beforeSha256": _sha(before_b), "hex": "010203"},
+        ],
+        "outputSize": 72,
+        "outputSha256": _sha(bytes(expected)),
+    }
+    return source, recipe, bytes(expected)
+
+
+def test_apply_recipe_builds_the_exact_image() -> None:
+    source, recipe, expected = _toy()
+    assert apply_recipe(source, recipe) == expected
+
+
+def test_apply_recipe_refuses_a_different_stock_file() -> None:
+    source, recipe, _ = _toy()
+    with pytest.raises(FirmwareBuildError):
+        apply_recipe(source[:-1] + b"\x00", recipe)
+
+
+def test_apply_recipe_refuses_a_tampered_recipe() -> None:
+    source, recipe, _ = _toy()
+    recipe["writes"][0]["hex"] = "aabc"
+    with pytest.raises(FirmwareBuildError):
+        apply_recipe(source, recipe)
+
+
+def test_shipped_recipe_is_pinned_to_the_vendor_stock_image() -> None:
+    recipe = load_recipe(RECOMMENDED_FIRMWARE)
+    assert recipe["sourceSha256"] == STOCK_SHA256
+    assert recipe["sourceSize"] == 914_360
+    assert recipe["version"] == RECOMMENDED_FIRMWARE
+    with pytest.raises(FirmwareBuildError):
+        load_recipe(999)
+
+
+def test_shipped_recipe_rebuilds_the_real_image() -> None:
+    stock_path = os.environ.get("WSM02_STOCK_PATH")
+    if not stock_path or not Path(stock_path).is_file():
+        pytest.skip("needs the vendor stock image (WSM02_STOCK_PATH)")
+    recipe = load_recipe(RECOMMENDED_FIRMWARE)
+    image = apply_recipe(Path(stock_path).read_bytes(), recipe)
+    assert _sha(image) == recipe["outputSha256"]
+    assert int.from_bytes(image[8:12], "little") == RECOMMENDED_FIRMWARE
+    assert int.from_bytes(image[:4], "little") == len(image)
+
+
+def _hub(tmp_path: Path):
+    from custom_components.openthings.hub import OpenThingsHub
+
+    def cfg(mac: str, side: str) -> dict:
+        return {"mac": mac, "name": f"Mat {side}", "model": MODEL_WSM02, "secret": "s" * 32,
+                "bed_name": "Main Bed", "bed_side": side}
+
+    return OpenThingsHub(
+        None, lan_host="127.0.0.1", tls_port=0, http_port=0, certs_dir=tmp_path / "certs",
+        device_configs=[cfg("aa:bb:cc:dd:ee:01", "left"), cfg("aa:bb:cc:dd:ee:02", "right")],
+    )
+
+
+def test_update_is_blocked_while_anyone_is_in_that_bed(tmp_path: Path) -> None:
+    from custom_components.openthings.update import occupied_bed_blocker
+
+    hub = _hub(tmp_path)
+    left, right = "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"
+    assert occupied_bed_blocker(hub, left) is None
+    hub.devices[right].engine.ingest_event(74, 1796605500)  # partner gets into bed
+    assert occupied_bed_blocker(hub, left) == "Mat right"
+    assert occupied_bed_blocker(hub, right) == "Mat right"
+
+
+def test_update_offers_recommended_and_never_a_downgrade(tmp_path: Path) -> None:
+    from custom_components.openthings.update import OpenThingsFirmwareUpdate
+
+    hub = _hub(tmp_path)
+    mac = "aa:bb:cc:dd:ee:01"
+    ent = OpenThingsFirmwareUpdate(hub, mac)
+    hub.devices[mac].firmware_version = 104
+    assert (ent.installed_version, ent.latest_version) == ("104", str(RECOMMENDED_FIRMWARE))
+    hub.devices[mac].firmware_version = 107
+    assert (ent.installed_version, ent.latest_version) == ("107", "107")
+    hub.devices[mac].firmware_version = None
+    assert ent.latest_version is None
+
+
+def test_bare_firmware_file_name_is_found_in_the_firmware_folder(tmp_path: Path) -> None:
+    from custom_components.openthings import _safe_resolve_allowed_file
+
+    folder = tmp_path / "openthings_firmware"
+    folder.mkdir()
+    (folder / "wsm02_yow_107.bin").write_bytes(b"x")
+    found = _safe_resolve_allowed_file(None, "wsm02_yow_107.bin", roots=[folder])
+    assert found == (folder / "wsm02_yow_107.bin").resolve()
+    assert _safe_resolve_allowed_file(None, "../secrets.yaml", roots=[folder]) is None
+    assert _safe_resolve_allowed_file(None, "missing.bin", roots=[folder]) is None

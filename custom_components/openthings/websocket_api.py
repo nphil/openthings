@@ -224,13 +224,15 @@ def _serialize_device_summary(
 
 def _safe_resolve_firmware_path(hass: HomeAssistant, req_path: str) -> Path | None:
     """Restrict explicit firmware_path to allowed firmware directories."""
-    candidate = Path(req_path).resolve()
+    requested = Path(req_path)
     allowed_roots = [
         Path(hass.config.path(FIRMWARE_DIR_NAME)).resolve(),
         (Path(__file__).resolve().parent / "firmware").resolve(),
         Path(hass.config.path("openwithings_firmware")).resolve(),
     ]
     for root in allowed_roots:
+        # A bare or relative name is looked up inside each allowed folder.
+        candidate = (requested if requested.is_absolute() else root / requested).resolve()
         try:
             candidate.relative_to(root)
             if candidate.is_file():

@@ -36,6 +36,9 @@ While you sleep, the mat sends a short live update every 30 to 33 minutes and it
 
 This is by design (firmware `v105` and newer). `Likely asleep` is the mat's own call the minute it changes; `Asleep` waits 10 minutes so short dozes do not count, turns off 5 minutes after waking, and turns off at once when you leave the bed. Use `Asleep` in automations.
 
-### `openthings.stage_wifi_ota` Rejects the Firmware File
+### Firmware Could Not Be Prepared, or the Firmware Update Will Not Install
 
-Give `firmware_path` as the full path inside `<ha_config>/openthings_firmware/` (a bare file name is rejected; known issue), and always pass `sha256` so only that exact image can be staged. An image uploaded in the setup wizard is stored as `wsm02_yow_<version>.bin`.
+- **"Someone is in the bed"**: the mat reboots during an update, so Install is refused until both sides of that bed are empty.
+- **Download failed**: Home Assistant needs internet access once to fetch the original image from `cdnfw.withings.net`. After a failure it waits 5 minutes before trying again. Without internet, copy the stock file into `<ha_config>/openthings_firmware/wsm02_6201_stock.bin` (SHA-256 in the [Onboarding Guide](ONBOARDING.md#how-the-firmware-is-prepared-and-updated)).
+- **Update stays "installing"**: the mat fetches the image at its next check-in, about 2 minutes on an empty bed and up to 33 minutes while someone sleeps on it. After three unanswered offers the update is withdrawn and can be started again.
+- **`openthings.stage_wifi_ota` with your own image**: `firmware_path` may be a file name inside `openthings_firmware/`; always pass `sha256` so only that exact image can be staged. An image uploaded in the setup wizard is stored as `wsm02_yow_<version>.bin`.
