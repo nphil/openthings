@@ -53,7 +53,13 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
 
     _attr_name = "Firmware"
     _attr_device_class = UpdateDeviceClass.FIRMWARE
-    _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.SPECIFIC_VERSION
+    # PROGRESS makes Home Assistant read in_progress below, so the entity shows
+    # "installing" until the mat has fetched the image and reports the new version.
+    _attr_supported_features = (
+        UpdateEntityFeature.INSTALL
+        | UpdateEntityFeature.SPECIFIC_VERSION
+        | UpdateEntityFeature.PROGRESS
+    )
     _attr_title = "OpenThings sleep mat firmware"
     _attr_release_url = RELEASE_URL
     _attr_release_summary = (
@@ -88,6 +94,13 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
     @property
     def in_progress(self) -> bool:
         return self.hub.get_wifi_ota_status(self.mac) is not None
+
+    @property
+    def update_percentage(self) -> int | None:
+        staged = self.hub.get_wifi_ota_status(self.mac)
+        if staged is None or not staged.get("size"):
+            return None
+        return min(100, int(staged.get("bytes_served") or 0) * 100 // int(staged["size"]))
 
     async def async_install(self, version: str | None, backup: bool, **kwargs: Any) -> None:
         target = RECOMMENDED_FIRMWARE
