@@ -29,7 +29,7 @@ stage_wifi_ota:
         text:
     firmware_path:
       name: Firmware File Path (Optional)
-      description: Optional path inside openthings_firmware/ or component firmware/. Defaults to latest local wsm02_yow_105.bin.
+      description: Optional file name or path inside openthings_firmware/. Without it the recommended build is used (built automatically if missing). The Firmware update entity on the mat does all of this in one click.
       selector:
         text:
     sha256:

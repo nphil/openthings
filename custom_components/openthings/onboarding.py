@@ -54,6 +54,7 @@ from .const import (
     normalize_person_entity_id,
     slugify_bed_id,
 )
+from .firmware_images import RECOMMENDED_FIRMWARE, FirmwareBuildError, async_ensure_firmware
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -123,13 +124,32 @@ async def async_find_local_firmware(
     *,
     load_bytes: bool = False,
 ) -> tuple[FirmwareArtifact | None, bytes | None]:
-    """Find local YOW firmware off the event loop."""
+    """Find the firmware to flash: a local YOW image, else the recommended build.
+
+    A local image at or above the recommended version wins (so a self-built one is
+    used as is). Otherwise the recommended image is built from the vendor's stock
+    download; when that is not possible an older local image is still returned.
+    """
     dirs = [
         Path(hass.config.path(FIRMWARE_DIR_NAME)),
         Path(__file__).resolve().parent / "firmware",
         Path(hass.config.path("openwithings_firmware")),
     ]
     art, data = await hass.async_add_executor_job(_scan_firmware_sync, dirs)
+    if art is None or art.version < RECOMMENDED_FIRMWARE:
+        try:
+            path, image = await async_ensure_firmware(hass)
+        except FirmwareBuildError as exc:
+            _LOGGER.warning("Recommended firmware could not be prepared: %s", exc)
+        else:
+            art = FirmwareArtifact(
+                path=str(path),
+                filename=path.name,
+                size=len(image),
+                version=int.from_bytes(image[8:12], "little"),
+                sha256=hashlib.sha256(image).hexdigest(),
+            )
+            data = image
     return art, (data if load_bytes else None)
 
 

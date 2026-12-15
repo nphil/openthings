@@ -59,6 +59,7 @@ PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.SWITCH,
     Platform.BUTTON,
+    Platform.UPDATE,
 ]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -99,9 +100,11 @@ def _safe_resolve_allowed_file(
     *,
     roots: list[Path],
 ) -> Path | None:
-    candidate = Path(req_path).resolve()
+    requested = Path(req_path)
     for root in roots:
         resolved_root = root.resolve()
+        # A bare or relative name is looked up inside each allowed folder.
+        candidate = (requested if requested.is_absolute() else resolved_root / requested).resolve()
         try:
             candidate.relative_to(resolved_root)
             if candidate.is_file():
@@ -188,13 +191,16 @@ def _async_register_services(hass: HomeAssistant) -> None:
             )
             if safe_path is None:
                 raise HomeAssistantError(
-                    "firmware_path must point to a file inside openthings_firmware/ or component firmware/"
+                    "firmware_path must name a file inside openthings_firmware/ or component firmware/"
                 )
             image = await hass.async_add_executor_job(safe_path.read_bytes)
         else:
             art, image = await async_find_local_firmware(hass, load_bytes=True)
             if art is None or image is None:
-                raise HomeAssistantError("No local firmware image found in openthings_firmware/")
+                raise HomeAssistantError(
+                    "No firmware image: the recommended build could not be prepared "
+                    "(see the log) and openthings_firmware/ holds none"
+                )
         try:
             hub.stage_wifi_ota(
                 mac,

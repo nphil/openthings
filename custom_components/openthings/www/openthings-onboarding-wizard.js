@@ -784,7 +784,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         </div>
       </div>
       ${this._fwNotice ? `<div class="ot-alert ot-alert-info"><div class="ot-alert-head">${svgIcon("check", 16)} <strong>${escHtml(this._fwNotice)}</strong></div></div>` : ""}
-      ${!this._firmwareReady ? `<p class="ot-muted-text">First-time setup requires a built <code>wsm02_yow_105.bin</code> image. Click <strong>Upload .bin</strong> above or copy it into <code>openthings_firmware/</code>.</p>` : ""}
+      ${!this._firmwareReady ? `<p class="ot-muted-text">The firmware is prepared automatically: Home Assistant downloads the original image from the Withings server once and patches it. That needs internet access; if it stays unavailable, check the Home Assistant log, or build <code>wsm02_yow_105.bin</code> yourself and click <strong>Upload .bin</strong>.</p>` : ""}
       ${listHtml}
       <label class="ot-toggle-line">
         <input id="ot-all-ble" type="checkbox" ${this._includeAllBle ? "checked" : ""} />

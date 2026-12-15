@@ -76,7 +76,7 @@
 
 ### Option 1: HACS / Home Assistant Marketplace (Recommended)
 1. Ensure Home Assistant's built-in **Bluetooth** integration is active (via a local adapter, USB dongle, or any optional active ESPHome Bluetooth Proxy) and that ports `8445` (HTTPS), `8085` (HTTP), and `8446` (UDP, live calibration) on your Home Assistant host are reachable from your Wi-Fi LAN.
-2. For a stock mat, build the custom firmware first: download the stock image from Withings' server and run the build script, as described in the [Onboarding Guide](docs/ONBOARDING.md#building-wsm02_yow_105bin-from-the-stock-image).
+2. Nothing to build: for a stock mat the setup wizard prepares the custom firmware itself (it downloads the original image from the Withings server once and patches it), and later firmware updates are one click on the mat's **Firmware** update entity. Details: [Onboarding Guide](docs/ONBOARDING.md#how-the-firmware-is-prepared-and-updated).
 3. Click the **Open in HACS** badge above, or manually add `https://github.com/nphil/openthings` as a custom **Integration** repository in HACS (or Home Assistant 2026.11+ Marketplace).
 4. Download **OpenThings** and restart Home Assistant.
 5. Add the **OpenThings** integration via **Settings > Devices & Services > Add Integration**, entering your Home Assistant LAN IP or hostname.
