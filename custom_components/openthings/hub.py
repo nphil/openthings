@@ -197,7 +197,11 @@ _PUSH_EVIDENCE_FIELDS: tuple[tuple[str, str, float | None], ...] = (
     ("hf", "heap_free", None),
     ("hm", "heap_min_free", None),
     ("mp", "mic_peak", None),
+    ("fi", "heap_idle_free", None),
+    ("mi", "heap_idle_min", None),
 )
+# Firmware 108 sends these as 0 until it has taken a first sample with Wi-Fi down.
+_PUSH_EVIDENCE_ZERO_MEANS_UNSET = frozenset({"heap_idle_free", "heap_idle_min"})
 
 # Pushes kept per mat: a few nights of asleep/awake events.
 SLEEP_PUSH_EVIDENCE_KEEP = 48
@@ -215,6 +219,8 @@ def parse_sleep_push_evidence(raw: Any) -> dict[str, Any]:
     for key, name, scale in _PUSH_EVIDENCE_FIELDS:
         value = _opt_int(body.get(key))
         if value is None or value < 0:
+            continue
+        if value == 0 and name in _PUSH_EVIDENCE_ZERO_MEANS_UNSET:
             continue
         out[name] = round(value * scale, 1) if scale else value
     return out

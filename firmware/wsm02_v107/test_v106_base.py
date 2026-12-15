@@ -580,6 +580,7 @@ class AppMachine:
 
 class TestWsm02V101(unittest.TestCase):
     VARIANT = "v106"
+    BODY_TAIL = ""  # extra keys an image variant appends to the asleep/awake body (v108: idle heap)
 
     @classmethod
     def setUpClass(cls):
@@ -1751,12 +1752,12 @@ class TestWsm02V101(unittest.TestCase):
             return am, calls, STACK - am.min_sp
 
         am, calls, depth = run(C.EVENT_ASLEEP, 744 | (301 << 16))
-        self.assertEqual(calls, ['{"a":744,"w":301,"hf":61234,"hm":40120,"mp":0}'])
+        self.assertEqual(calls, ['{"a":744,"w":301,"hf":61234,"hm":40120,"mp":0%s}' % self.BODY_TAIL])
         self.assertEqual(am.uc.reg_read(UC_ARM_REG_R0), len(calls[0]))
         print(f"event body stack use incl. stock formatter prologue: {depth} bytes (excludes snprintf)")
         self.assertLessEqual(depth, 64)
         am, calls, _ = run(C.EVENT_AWAKE, 0 | (1024 << 16))
-        self.assertEqual(calls, ['{"a":0,"w":1024,"hf":61234,"hm":40120,"mp":0}'])
+        self.assertEqual(calls, ['{"a":0,"w":1024,"hf":61234,"hm":40120,"mp":0%s}' % self.BODY_TAIL])
         # Stock behaviour is intact: presence start event, and unhandled types.
         am, calls, _ = run(0x4A, 1700000000)
         self.assertEqual(calls, ['{"startdate":1700000000}'])

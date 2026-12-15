@@ -86,8 +86,14 @@ typedef struct {
     uint8_t clip_count;  /* v107: clips started in the current night */
 
     /* v107: snoring clip recorder (zero in v105/v106 images). */
+#ifdef YOW_IDLE_HEAP
+    /* v108 has no recorder: the same 8 bytes hold the idle-heap measurement. */
+    uint32_t idle_heap_last; /* most recent HEAP_FREE_VAR sample taken with Wi-Fi down, 0 = none yet */
+    uint32_t idle_heap_min;  /* smallest such sample since boot, 0 = none yet */
+#else
     uint32_t clip_buf;     /* heap block of the clip in progress or waiting for upload, 0 = none */
     uint32_t clip_last_ms; /* tick of the last clip start */
+#endif
     uint8_t clip_prev_snore;
     uint8_t clip_cmd; /* 1 = clips_on and 2 = clips_off received, not yet written to NVRAM */
     uint16_t clip_pad;
@@ -111,6 +117,13 @@ _Static_assert(offsetof(yow_state_t, sleep_sent) == 166, "sleep_sent must replac
 _Static_assert(sizeof(yow_state_t) == 0xC0, "v107 uses the whole 192-byte slot");
 _Static_assert(offsetof(yow_state_t, clip_flags) == 167, "clip_flags must replace the v106 reserved_pad");
 _Static_assert(offsetof(yow_state_t, clip_optin) == 178, "clip_optin must replace the v106 reserved_pad2");
+#ifdef YOW_IDLE_HEAP
+_Static_assert(offsetof(yow_state_t, idle_heap_last) == 180, "idle_heap_last replaces clip_buf");
+_Static_assert(offsetof(yow_state_t, idle_heap_min) == 184, "idle_heap_min replaces clip_last_ms");
+#else
+_Static_assert(offsetof(yow_state_t, clip_buf) == 180, "clip_buf offset mismatch");
+_Static_assert(offsetof(yow_state_t, clip_last_ms) == 184, "clip_last_ms offset mismatch");
+#endif
 _Static_assert(sizeof(yow_calib_nv_t) == 36, "yow_calib_nv_t size mismatch");
 
 #ifdef HOST_TEST
