@@ -19,10 +19,10 @@ Use `v105`. Newer builds are experiments in a field test on a two-mat bed: one c
 | Build | What it adds | Tested on a real mat | Use it? |
 |---|---|---|---|
 | `v103`, `v104` | Local sync; `v104` adds the live placement and calibration stream (UDP `8446`) | Yes, on both mats until 2026-12-13 | Superseded by `v105` |
-| `v105` | Instant sleep state push (`Likely asleep` / `Asleep`) | Yes, from the night of 2026-12-13: sleep onset within 1 minute of the morning report on both mats | **Recommended** |
-| `v106` | `v105` plus the mat's own asleep and woke-up probabilities, free memory and microphone peak on each push | Emulator only; its push fields run inside `107t` below and have not been captured from a mat yet | Not yet |
-| `107t` (reports 107) | `v106` plus unused console code replaced by a fault trap, to prove that space is never reached | First night (2026-12-13 to 14) clean; more nights running | Test only; its `Snoring clips` switch shows but does nothing |
-| `107` recorder | Opt-in snoring clips (will be renumbered `108` before it is flashed) | Emulator only, never flashed | Not yet |
+| `v105` | Instant sleep state push (`Likely asleep` / `Asleep`) | Yes, from the night of 2026-12-13: sleep onset within 1 minute of the morning report on both mats, two reviewed nights | **Recommended** |
+| `v106` | `v105` plus the mat's own asleep and woke-up probabilities, free memory and microphone peak on each push | Emulator only as its own image; its push fields run inside `107t` below and were captured from a mat on 2026-12-15 | Not yet |
+| `107t` (reports 107) | `v106` plus unused console code replaced by a fault trap, to prove that space is never reached | Two nights clean (to 2026-12-15), no reboot | Test only; its `Snoring clips` switch shows but does nothing |
+| `107` recorder | Opt-in snoring clips (will be renumbered before it is flashed) | Emulator only, never flashed. Blocked: the mat measured too little free memory during a sync to hold a clip of the designed size | Not yet |
 
 ### How the Firmware Is Prepared and Updated
 
