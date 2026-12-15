@@ -22,3 +22,6 @@ dist/
 htmlcov/
 .coverage
 .DS_Store
+
+# Local-only archive of the vendor stock firmware (never committed)
+firmware_archive/
