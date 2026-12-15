@@ -237,5 +237,12 @@ def test_push_evidence_scales_and_rejects_junk() -> None:
         "mic_peak": 123456,
     }
     assert parse_sleep_push_evidence('{"a":0}') == {"still_awake_pct": 0.0}
+    # Firmware 108: free heap with Wi-Fi down; 0 means "not sampled yet" and is left out.
+    assert parse_sleep_push_evidence('{"hf":22592,"fi":61000,"mi":58000}') == {
+        "heap_free": 22592,
+        "heap_idle_free": 61000,
+        "heap_idle_min": 58000,
+    }
+    assert parse_sleep_push_evidence('{"hf":22592,"fi":0,"mi":0}') == {"heap_free": 22592}
     for junk in (None, "", "not json", "[1,2]", '{"a":"x","hf":-5}'):
         assert parse_sleep_push_evidence(junk) == {}

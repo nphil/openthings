@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verification of WSM02 v107: the v106 suite on all three images, the trap image, and the clip recorder."""
+"""Verification of WSM02 v107/v108: the v106 suite on all four images, the trap image, the clip recorder and the idle-heap measurement."""
 
 import hashlib
 import math
@@ -20,13 +20,20 @@ C = B.C
 sys.path.insert(0, str(HERE.parent / "tools"))
 from shell_closure import Closure  # noqa: E402
 from unicorn.arm_const import (  # noqa: E402
-    UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP,
+    UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4,
+    UC_ARM_REG_SP,
 )
 from unicorn import UC_HOOK_CODE  # noqa: E402
 
 PINNED = {
     "v105": "c88f36ee021da4c59876e898d371cc28097b8aa7577ec5788ecb0a907129b603",
     "v106": "62492728ca12573387983623a7fd9cedb35277e93e0adc4e140662cef875a288",
+}
+PINNED_IMAGES = {
+    "v106": "62492728ca12573387983623a7fd9cedb35277e93e0adc4e140662cef875a288",
+    "107t": "c502a3572a1540537e381fc13ef30fb52761dea841d03f3495d4c8db660547e6",
+    "107": "b0674e6991657bf2050b02fb1f5b2da0fbe5b9c2f0b6105c0cf4082f2982d3c3",
+    "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
 MAGIC = 0x31303159
@@ -106,6 +113,11 @@ class RecorderImage(B.TestWsm02V101):
     VARIANT = "107"
 
 
+class IdleHeapImage(B.TestWsm02V101):
+    VARIANT = "108"
+    BODY_TAIL = ',"fi":0,"mi":0'
+
+
 class Images(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -114,7 +126,7 @@ class Images(unittest.TestCase):
         cls.stock = B.read_pinned(B.STOCK_PATH)
         cls.img = {}
         cls.meta = {}
-        for v in ("v106", "107t", "107"):
+        for v in ("v106", "107t", "107", "108"):
             cls.img[v], cls.meta[v] = B.build(cls.stock, v)
         cls.base = {v: cls.img[v] for v in cls.img}
 
@@ -129,6 +141,10 @@ class Images(unittest.TestCase):
                 )
                 self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), PINNED[key], name)
 
+    def test_all_image_hashes_are_pinned(self):
+        for v, digest in PINNED_IMAGES.items():
+            self.assertEqual(hashlib.sha256(self.img[v]).hexdigest(), digest, v)
+
     def _holes(self, image):
         return [(n, s, e, image[C.app_offset(s) : C.app_offset(e)]) for n, s, e, _ in C.HOLES]
 
@@ -137,9 +153,10 @@ class Images(unittest.TestCase):
             self.assertEqual(hashlib.sha256(self.stock[C.app_offset(s) : C.app_offset(e)]).hexdigest(), digest)
 
     def test_trap_image_holes_are_all_trap_and_only_expected_bytes_differ(self):
+        for variant in ("107t", "108"):
+            for name, s, e, data in self._holes(self.img[variant]):
+                self.assertEqual(data, TRAP * ((e - s) // 2), (variant, name))
         t, v = self.img["107t"], self.img["v106"]
-        for name, s, e, data in self._holes(t):
-            self.assertEqual(data, TRAP * ((e - s) // 2), name)
         allowed = set()
         for _, s, e, _ in C.HOLES:
             allowed |= set(range(C.app_offset(s), C.app_offset(e)))
@@ -154,7 +171,7 @@ class Images(unittest.TestCase):
         self.assertTrue(all(i < 0x100 or i in words or i >= len(t) - 16 for i in outside), outside)
 
     def test_console_table_points_nowhere_into_holes_and_keeps_core_commands(self):
-        for variant in ("107t", "107"):
+        for variant in ("107t", "107", "108"):
             img = self.img[variant]
             stub = self.meta[variant]["consoleStubVa"]
             self.assertEqual(img[C.app_offset(stub) : C.app_offset(stub) + 4], C.STUB_BYTES)
@@ -684,6 +701,201 @@ class Recorder(unittest.TestCase):
     def test_recorder_does_not_use_libc_or_ram_sections(self):
         # the builder rejects .data/.bss; also nothing in the hole code branches to a stock libc memcpy
         self.assertTrue(all(v for v in self.meta["clipSymbols"].values()))
+
+
+class IdleHeap(unittest.TestCase):
+    """v108: free heap sampled per microphone block while Wi-Fi is down, reported as fi/mi in the asleep/awake body."""
+
+    LAST, MIN = STATE + 180, STATE + 184
+    EV, OUT = 0x1FFF9000, 0x1FFF9100
+    ASLEEP, AWAKE = 0x4C, 0x4D
+
+    @classmethod
+    def setUpClass(cls):
+        if not B.STOCK_PATH.is_file():
+            raise unittest.SkipTest("set WSM02_STOCK_PATH")
+        cls.stock = B.read_pinned(B.STOCK_PATH)
+        cls.image, cls.meta = B.build(cls.stock, "108")
+        cls.o_bed, cls.o_tail, cls.state_size = state_offsets()
+
+    def setUp(self):
+        self.am = B.AppMachine(self.image)
+        self.u = self.am.uc
+        self.am.stub_return(C.MIC_BLOCK_STOCK & ~1, lambda uc: 150)
+        self.calls = []
+        self.am.stub_return(0x4AE48, self._snprintf)
+        self.set_heap(50000, 40000)
+        self.mic(wifim=2, in_bed=0)  # first block initialises the (zeroed) state slot; Wi-Fi is up so nothing is sampled
+
+    def _snprintf(self, uc):
+        b, n, fmt = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+        sp = uc.reg_read(UC_ARM_REG_SP)
+        args = [uc.reg_read(UC_ARM_REG_R3)] + list(struct.unpack("<8I", uc.mem_read(sp, 32)))
+        f = bytes(uc.mem_read(fmt, 128)).split(b"\0")[0].decode()
+        text = f % tuple(args[: f.count("%")])
+        self.calls.append((text, n))
+        uc.mem_write(b, text.encode()[: n - 1] + b"\0")
+        return len(text)
+
+    def set_heap(self, free, minimum=None):
+        self.u.mem_write(C.HEAP_FREE_ADDR, struct.pack("<I", free))
+        if minimum is not None:
+            self.u.mem_write(C.HEAP_MIN_ADDR, struct.pack("<I", minimum))
+
+    def u32(self, addr):
+        return struct.unpack("<I", self.u.mem_read(addr, 4))[0]
+
+    def idle(self):
+        return self.u32(self.LAST), self.u32(self.MIN)
+
+    def mic(self, samples=None, heap=None, wifim=None, in_bed=None):
+        """One microphone block through the real call site of the hook."""
+        if heap is not None:
+            self.set_heap(heap)
+        if wifim is not None:
+            self.u.mem_write(WIFIM, bytes([wifim]))
+        if in_bed is not None:
+            self.u.mem_write(STATE + self.o_bed, bytes([in_bed]))
+        self.u.mem_write(SAMPLES, struct.pack("<1200i", *(samples or [0] * 1200)))
+        am = self.am
+        am.track_sp = False
+        self.u.reg_write(UC_ARM_REG_SP, B.STACK)
+        self.u.reg_write(UC_ARM_REG_R0, SAMPLES)
+        self.u.reg_write(UC_ARM_REG_R1, 1200)
+        am.call_at_hook(C.MIC_BLOCK_HOOK_VA, max_steps=200000)
+        self.assertEqual(self.u.reg_read(UC_ARM_REG_SP), B.STACK)
+
+    def body(self, etype, asleep=0, awake=0):
+        self.calls.clear()
+        u = self.u
+        u.mem_write(self.EV, struct.pack("<II", 5000, 7) + bytes([etype]) + struct.pack("<II", asleep | (awake << 16), 5180))
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_R4, 0xDEADBEEF)
+        u.reg_write(UC_ARM_REG_R0, self.EV)
+        u.reg_write(UC_ARM_REG_R1, self.OUT)
+        u.reg_write(UC_ARM_REG_R2, 0x100)  # the stock caller's buffer size
+        u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        self.am.stop_addrs = {B.STOP}
+        u.emu_start(0x30D4C | 1, B.STOP, count=20000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_R4), 0xDEADBEEF)
+        self.assertEqual(len(self.calls), 1)
+        text, n = self.calls[0]
+        self.assertEqual(u.reg_read(UC_ARM_REG_R0), len(text))
+        self.assertEqual(n, 256)
+        self.assertLess(len(text), n, "body must fit with its terminator")
+        return text
+
+    def test_state_is_the_two_recorder_words_and_starts_empty(self):
+        self.assertEqual(self.state_size, 192)
+        self.mic()
+        self.assertEqual(self.u32(STATE), MAGIC)  # state initialised by the first block
+        self.assertEqual(self.idle(), (0, 0))
+        self.mic(wifim=0)
+        self.assertEqual(self.idle(), (50000, 50000))
+
+    def test_no_sample_while_wifi_is_up(self):
+        for wifim in (2, 3, 4):
+            for in_bed in (0, 1):
+                self.setUp()
+                self.mic(wifim=wifim, in_bed=in_bed)
+                self.assertEqual(self.idle(), (0, 0), (wifim, in_bed))
+
+    def test_sampled_for_every_wifi_down_state(self):
+        for wifim in (0, 1):
+            self.setUp()
+            self.mic(wifim=wifim, heap=1234)
+            self.assertEqual(self.idle(), (1234, 1234), wifim)
+
+    def test_no_sample_during_the_blanking_tail_then_sampling_resumes(self):
+        self.mic(wifim=4, in_bed=1, heap=11111)  # in bed with Wi-Fi busy arms the 20-block tail
+        self.assertEqual(self.idle(), (0, 0))
+        for k in range(20):
+            self.mic(wifim=0, heap=22222 + k)
+            self.assertEqual(self.idle(), (0, 0), f"tail block {k}")
+        self.mic(wifim=0, heap=33333)
+        self.assertEqual(self.idle(), (33333, 33333))
+
+    def test_first_sample_sets_both_then_min_only_moves_down_and_last_follows(self):
+        self.mic(wifim=0, heap=30000)
+        self.assertEqual(self.idle(), (30000, 30000))
+        self.mic(heap=40000)
+        self.assertEqual(self.idle(), (40000, 30000))
+        self.mic(heap=30000)
+        self.assertEqual(self.idle(), (30000, 30000))
+        self.mic(heap=12345)
+        self.assertEqual(self.idle(), (12345, 12345))
+        self.mic(heap=94808)
+        self.assertEqual(self.idle(), (94808, 12345))
+        # a Wi-Fi sync with a low heap does not leak into the idle values
+        self.mic(wifim=4, in_bed=0, heap=100)
+        self.assertEqual(self.idle(), (94808, 12345))
+
+    def test_other_state_is_untouched_by_sampling(self):
+        self.mic(wifim=0, heap=30000)
+        before = bytes(self.u.mem_read(STATE, 0xC0))
+        self.mic(heap=29000)
+        after = bytes(self.u.mem_read(STATE, 0xC0))
+        diff = [i for i in range(0xC0) if before[i] != after[i]]
+        self.assertTrue(set(diff) <= {176} | set(range(180, 188)), diff)  # 176 = peak window counter
+        self.assertEqual(struct.unpack_from("<II", after, 180), (29000, 29000))
+
+    def test_event_body_bytes_for_asleep_and_awake(self):
+        self.mic(wifim=0, heap=30000)
+        self.mic(heap=25000)
+        self.mic(heap=28000)
+        self.set_heap(22592, 12928)
+        self.assertEqual(self.body(self.ASLEEP, 744, 301), '{"a":744,"w":301,"hf":22592,"hm":12928,"mp":0,"fi":28000,"mi":25000}')
+        self.assertEqual(self.body(self.AWAKE, 0, 1024), '{"a":0,"w":1024,"hf":22592,"hm":12928,"mp":0,"fi":28000,"mi":25000}')
+
+    def test_event_body_with_no_sample_yet_reports_zeros(self):
+        self.set_heap(22592, 12928)
+        self.assertEqual(self.body(self.ASLEEP, 5, 6), '{"a":5,"w":6,"hf":22592,"hm":12928,"mp":0,"fi":0,"mi":0}')
+        self.assertEqual(self.body(self.AWAKE, 5, 6), '{"a":5,"w":6,"hf":22592,"hm":12928,"mp":0,"fi":0,"mi":0}')
+
+    def test_other_event_types_keep_the_stock_answer(self):
+        self.calls.clear()
+        self.u.mem_write(self.EV, struct.pack("<II", 5000, 7) + bytes([0x70]) + struct.pack("<II", 5, 5180))
+        self.u.reg_write(UC_ARM_REG_SP, B.STACK)
+        self.u.reg_write(UC_ARM_REG_R0, self.EV)
+        self.u.reg_write(UC_ARM_REG_R1, self.OUT)
+        self.u.reg_write(UC_ARM_REG_R2, 0x100)
+        self.u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        self.am.stop_addrs = {B.STOP}
+        self.u.emu_start(0x30D4C | 1, B.STOP, count=20000)
+        self.assertEqual((self.calls, self.u.reg_read(UC_ARM_REG_R0)), ([], 0))
+
+    def test_longest_body_fits_the_buffer_and_the_whole_request(self):
+        # every field at its maximum: a, w = 1024, heap values = whole heap region, mp = 24-bit full scale
+        self.mic(wifim=0, heap=94808, samples=[8388608] + [0] * 1199)
+        self.set_heap(94808, 94808)
+        text = self.body(self.ASLEEP, 1024, 1024)
+        self.assertEqual(text, '{"a":1024,"w":1024,"hf":94808,"hm":94808,"mp":8388608,"fi":94808,"mi":94808}')
+        self.assertEqual(len(text), 76)  # buffer is 256 bytes: 76 + terminator fits with 179 to spare
+        # the stock caller url-encodes the body in place (0x312BC) and appends it to a request string that must be <= 254
+        self.u.mem_write(self.OUT, text.encode() + b"\0")
+        self.u.reg_write(UC_ARM_REG_SP, B.STACK)
+        self.u.reg_write(UC_ARM_REG_R0, self.OUT)
+        self.u.reg_write(UC_ARM_REG_R1, 0xFF)
+        self.u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        self.am.stop_addrs = {B.STOP}
+        self.u.emu_start(0x312BC | 1, B.STOP, count=200000)
+        encoded = self.u.mem_read(self.OUT, self.u.reg_read(UC_ARM_REG_R0))
+        self.assertEqual(len(encoded), 134)
+
+        def lit(va):
+            off = C.app_offset(va)
+            return self.stock[off : self.stock.index(b"\0", off)].decode()
+
+        request = (
+            lit(0x75264) % ("s" * 30)  # session ids are 30 hex digits
+            + lit(0x7527D) % 77
+            + lit(0x75286) % 2_000_000_000
+            + lit(0x75291) % 4_294_967_295
+            + lit(0x7529D) % 180  # ttl_app = event time + 0xB4 - event time
+            + lit(0x7C92B)
+        )
+        self.assertEqual(len(request), 113)
+        self.assertLessEqual(len(request) + len(encoded), 254)
 
 
 if __name__ == "__main__":

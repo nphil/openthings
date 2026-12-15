@@ -623,6 +623,15 @@ V101_FN uint16_t yow_mic_block(int32_t *samples, int32_t count) {
         return v101_blank_mic_block();
     }
 
+#ifdef YOW_IDLE_HEAP
+    if (WIFIM_STATE < 2u) {
+        uint32_t heap = HEAP_FREE_VAR;
+        YOW_STATE->idle_heap_last = heap;
+        if (YOW_STATE->idle_heap_min == 0u || heap < YOW_STATE->idle_heap_min) {
+            YOW_STATE->idle_heap_min = heap;
+        }
+    }
+#endif
     YOW_STATE->last_rms_sum = RMS_SUM_VAR;
     uint16_t amp = CALL_MIC_BLOCK(samples, count);
     if (YOW_STATE->last_quiet_amp == 0u) {
@@ -697,7 +706,9 @@ V101_FN void yow_sleep_flag_hook(const char *fmt, uint32_t still_awake, uint32_t
 /* Body of the v2/event request for types 76/77 (stock yields the default body for them).
  * Called through a wrapper that replaces the formatter's "unhandled type" exit.
  * Keys: a = asleep_forest_proba, w = wokeup_forest_proba (0..1024, from the event moment),
- * hf = heap bytes free now, hm = heap minimum ever free, mp = microphone peak |sample|. */
+ * hf = heap bytes free now, hm = heap minimum ever free, mp = microphone peak |sample|.
+ * v108 (YOW_IDLE_HEAP) adds fi = last and mi = smallest heap bytes free sampled with Wi-Fi down (0 = none yet).
+ * The request string must stay <= 254 chars: 113 fixed + the url-encoded body (see test_v107.py). */
 V101_FN int yow_event_body(const uint8_t *ev, char *buf, uint32_t len) {
     uint8_t type = ev[8];
     if (type != YOW_EVENT_ASLEEP && type != YOW_EVENT_AWAKE) {
@@ -708,9 +719,18 @@ V101_FN int yow_event_body(const uint8_t *ev, char *buf, uint32_t len) {
     if (YOW_STATE->mic_peak_last > mp) {
         mp = YOW_STATE->mic_peak_last;
     }
+#ifdef YOW_IDLE_HEAP
+    return CALL_SNPRINTF(
+        buf, len, "{\"a\":%u,\"w\":%u,\"hf\":%u,\"hm\":%u,\"mp\":%u,\"fi\":%u,\"mi\":%u}",
+        (unsigned)(v & 0xFFFFu), (unsigned)(v >> 16), (unsigned)HEAP_FREE_VAR,
+        (unsigned)HEAP_MIN_VAR, (unsigned)mp, (unsigned)YOW_STATE->idle_heap_last,
+        (unsigned)YOW_STATE->idle_heap_min
+    );
+#else
     return CALL_SNPRINTF(
         buf, len, "{\"a\":%u,\"w\":%u,\"hf\":%u,\"hm\":%u,\"mp\":%u}",
         (unsigned)(v & 0xFFFFu), (unsigned)(v >> 16), (unsigned)HEAP_FREE_VAR,
         (unsigned)HEAP_MIN_VAR, (unsigned)mp
     );
+#endif
 }
