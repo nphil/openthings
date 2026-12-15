@@ -18,7 +18,8 @@ T0 = 1_800_000_000
 def _in_bed(push: bool = True, t: int = T0) -> SleepEngine:
     eng = SleepEngine()
     eng.set_sleep_push_supported(push)
-    eng.ingest_event(EVENT_IN_BED, t)
+    # In bed 10 minutes before t, so pushes at t are past the bed-entry settle time.
+    eng.ingest_event(EVENT_IN_BED, t - 600)
     return eng
 
 
@@ -44,6 +45,29 @@ def test_push_asleep_likely_at_once_confirmed_after_600s() -> None:
     snap = eng.current_snapshot()
     assert snap["asleep"] is True and snap["likely_asleep"] is True
     assert eng.tick(T0 + 120 + ASLEEP_CONFIRM_S + 60) is False
+
+
+def test_asleep_push_at_bed_entry_is_ignored() -> None:
+    # Real sequence from a mat: in bed at :40, "asleep" stamped :00 of the same
+    # minute (arrives after), "awake" 2 minutes later, real sleep onset later on.
+    eng = SleepEngine()
+    eng.set_sleep_push_supported(True)
+    eng.ingest_event(EVENT_IN_BED, T0 + 40)
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    assert eng.current_snapshot()["likely_asleep"] is False
+    eng.ingest_event(EVENT_ASLEEP, T0 + 100)
+    assert eng.current_snapshot()["likely_asleep"] is False
+    eng.ingest_event(EVENT_AWAKE, T0 + 120)
+    assert eng.current_snapshot()["likely_asleep"] is False
+    eng.ingest_event(EVENT_ASLEEP, T0 + 2100)
+    assert eng.current_snapshot()["likely_asleep"] is True
+    assert eng.current_snapshot()["asleep_since_ts"] == T0 + 2100
+
+    # Getting out and back in starts a new settle time.
+    eng.ingest_event(EVENT_OUT_OF_BED, T0 + 5000)
+    eng.ingest_event(EVENT_IN_BED, T0 + 5600)
+    eng.ingest_event(EVENT_ASLEEP, T0 + 5660)
+    assert eng.current_snapshot()["likely_asleep"] is False
 
 
 def test_short_false_start_never_confirms() -> None:

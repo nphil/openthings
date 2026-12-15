@@ -14,6 +14,7 @@ from typing import Any
 from .const import (
     ASLEEP_CONFIRM_S,
     AWAKE_CONFIRM_S,
+    BED_ENTRY_SETTLE_S,
     EVENT_ASLEEP,
     EVENT_AWAKE,
     EVENT_IN_BED,
@@ -955,6 +956,7 @@ class SleepEngine:
         self.push_ts: int = 0  # epoch of the newest push event (stale-order gate)
         self.push_since: int = 0  # epoch the current push state started
         self.asleep_latch: bool = False  # confirmed asleep (debounced)
+        self.bed_entry_ts: int = 0  # epoch of the in_bed event that started this stay
 
     def _bump_rev(self) -> None:
         self._rev += 1
@@ -1148,6 +1150,7 @@ class SleepEngine:
         if event_type == EVENT_IN_BED:
             if not prev_in_bed:
                 self._clear_push_state()
+                self.bed_entry_ts = ts
             self.in_bed = True
             gap = ts - prev_ts if prev_ts > 0 else NEW_NIGHT_GAP_S + 1
             force_new = not prev_in_bed and gap >= NEW_NIGHT_GAP_S
@@ -1188,8 +1191,12 @@ class SleepEngine:
         ts = int(epoch)
         if ts < self.push_ts or not self.in_bed:
             return
-        self.push_ts = ts
         asleep = bool(asleep)
+        if asleep and ts < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
+            # The mat pushes "asleep" for the minute someone gets into bed and takes
+            # it back 1 to 2 minutes later (seen on every bed entry).
+            return
+        self.push_ts = ts
         if self.push_asleep is not asleep:
             self.push_asleep = asleep
             self.push_since = ts
@@ -2052,6 +2059,7 @@ class SleepEngine:
             "push_ts": self.push_ts,
             "push_since": self.push_since,
             "asleep_latch": self.asleep_latch,
+            "bed_entry_ts": self.bed_entry_ts,
             "nights": [self.nights[nid].to_dict() for nid in ids],
         }
 
@@ -2280,6 +2288,7 @@ class SleepEngine:
         eng.push_ts = int(raw.get("push_ts", 0) or 0)
         eng.push_since = int(raw.get("push_since", 0) or 0)
         eng.asleep_latch = bool(raw.get("asleep_latch", False))
+        eng.bed_entry_ts = int(raw.get("bed_entry_ts", 0) or 0)
         for item in raw.get("nights", []):
             night = NightSession.from_dict(item)
             eng.nights[night.night_id] = night

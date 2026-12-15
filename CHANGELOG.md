@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.2
+
+### Fixed
+- **`Likely asleep` no longer blips on for a minute or two when someone gets into bed**: the mat sends a false "asleep" for the minute of bed entry; the hub now ignores an asleep message in the first 2 minutes after getting into bed. `Asleep` was never affected.
+
 ## 0.10.1
 
 ### New

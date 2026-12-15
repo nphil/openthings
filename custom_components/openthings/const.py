@@ -8,7 +8,7 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 TARGET_YOW_FIRMWARE_VERSION = 105
 
 DEFAULT_TLS_PORT = 8445
@@ -84,6 +84,7 @@ EVENT_AWAKE = 77
 SLEEP_PUSH_MIN_FIRMWARE = 105
 ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
 AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
+BED_ENTRY_SETTLE_S = 120  # an asleep push this soon after getting into bed is ignored
 
 MAX_STORED_NIGHTS = 365
 HA_STORAGE_MIRROR_NIGHTS = 30
