@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The `Firmware` update entity now shows "installing" (with a percentage) from the moment Install is pressed until the mat reports the new version. Before, it went back to idle at once although the update was still on its way.
+
 ## 0.10.3
 
 ### New

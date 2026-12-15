@@ -22,7 +22,7 @@ Use `v105`. Newer builds are experiments in a field test on a two-mat bed: one c
 | `v105` | Instant sleep state push (`Likely asleep` / `Asleep`) | Yes, from the night of 2026-12-13: sleep onset within 1 minute of the morning report on both mats, two reviewed nights | **Recommended** |
 | `v106` | `v105` plus the mat's own asleep and woke-up probabilities, free memory and microphone peak on each push | Emulator only as its own image; its push fields run inside `107t` below and were captured from a mat on 2026-12-15 | Not yet |
 | `107t` (reports 107) | `v106` plus unused console code replaced by a fault trap, to prove that space is never reached | Two nights clean (to 2026-12-15), no reboot | Test only; its `Snoring clips` switch shows but does nothing |
-| `108` | `107t` plus a measurement: free memory while Wi-Fi is idle, sent with each asleep/awake push | Emulator only (104 tests); not on a mat yet. Installable by name from OpenThings 0.10.3 | Test only |
+| `108` | `107t` plus a measurement: free memory while Wi-Fi is idle, sent with each asleep/awake push | On one mat since 2026-12-15 (installed through the update entity; first night pending). Installable by name from OpenThings 0.10.3 | Test only |
 | `107` recorder | Opt-in snoring clips (will be renumbered before it is flashed) | Emulator only, never flashed. Blocked: the mat measured too little free memory during a sync to hold a clip of the designed size | Not yet |
 
 ### How the Firmware Is Prepared and Updated
