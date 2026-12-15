@@ -5,6 +5,7 @@ Local Home Assistant integration for Withings devices (WSM02 sleep mat with cust
 ## Layout
 - `custom_components/openthings/`: the integration. `hub.py` (device HTTP/UDP endpoints, sessions, commands), `sleep_engine.py` (minutes to nights, scores, live sleep state), `dual_mat_fusion.py` (two mats on one bed), `debug_streams.py` (detailed night data), `live_vitals.py` (live heart/breathing), `snore_clips.py` (clip format, decode, store), `firmware_images.py` and `firmware_recipes/` (build the recommended firmware inside Home Assistant from the vendor's stock download), `update.py` (per-mat firmware update entity), `websocket_api.py`, entity platforms, `www/openthings-sleep-card.js` (dependency-free Lovelace card).
 - `firmware/wsm02_v10x/`: patch source, builder and emulator tests per firmware version; `firmware/tools/` analysis helpers. Built `.bin` images are git-ignored and never committed; they need the stock image (`WSM02_STOCK_PATH`).
+- `firmware_archive/` (git-ignored, exists only on the owner's machine): the archived vendor stock image with `SHA256SUMS` and a provenance note. Never commit or publish it; use it as `WSM02_STOCK_PATH` if the vendor download ever disappears.
 - `docs/`: `ARCHITECTURE.md` (how it works now), `ROADMAP.md` (current field test, open items, order of work), `FIRMWARE_RESEARCH.md`, `FIRMWARE_DEBUG_STREAMS.md`, `FIRMWARE_AUDIO_LIVE_STUDY.md`, `ONBOARDING.md`, `DASHBOARD.md`, `TROUBLESHOOTING.md`.
 
 ## Run and test
