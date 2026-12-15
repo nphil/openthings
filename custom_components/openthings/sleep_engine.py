@@ -1205,7 +1205,10 @@ class SleepEngine:
             return False
         if s.still_awake == 1:
             new_state = False
-        elif s.still_awake == 0 and s.stage in (1, 2, 3):
+        elif s.still_awake in (0, None) and s.stage in (1, 2, 3):
+            # The half-hourly live row has no still_awake; a sleep stage alone means
+            # asleep (5,386 of 5,386 stored CSV minutes). An awake stage alone proves
+            # nothing: it also occurs for 6-12 min runs with the flag still asleep.
             new_state = True
         else:
             return False
