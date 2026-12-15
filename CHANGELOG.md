@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1
+
+### New
+- **Install a specific firmware build from the update entity**: the action `update.install` on a mat's `Firmware` entity accepts `version`, for experimental builds that ship with the integration and for going back to the recommended one. Such builds are never offered automatically. The entity lists `recommended_version` and `installable_versions`.
+
 ## 0.10.0
 
 ### New

@@ -21,6 +21,7 @@ Bump the version in `const.py`, `manifest.json`, `pyproject.toml` and the `?v=` 
 - CI audits tracked text: no local filesystem paths, LAN addresses, personal names, device MACs, or en/em dashes.
 - Unavailable or unknown states must never drive an automation. Keep entities few; detail goes in attributes or on the card. Sensors carry real units and device classes.
 - The card's main view gets no new elements without the owner asking; new features go behind one small control or inside existing tabs and drawers. Custom cards on dashboards are optional extras, never required.
+- Every firmware change reaches a mat through its `Firmware` update entity, the owner's test mats included: new version number, recipe into `firmware_recipes/`, integration release, then `update.install` with `version` (owner's OK each time, bed empty). Two different images never share a version number. `openthings.stage_wifi_ota` with a file and `sha256` is only for an image that is in no release.
 - Only a firmware build proven for several nights on real mats becomes the recommended one (`TARGET_YOW_FIRMWARE_VERSION` plus its recipe in `firmware_recipes/`); that is what every user's update entity offers. Steps: `docs/ARCHITECTURE.md`, Firmware Preparation and Update.
 - Bedroom audio (snoring clips) is opt-in, off by default, obeys the microphone switch, and is kept 7 days.
 - Docs change in the same commit as behaviour. `ROADMAP.md` holds the current state and next steps.
