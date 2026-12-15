@@ -135,6 +135,20 @@ def test_self_heal_asleep_sample() -> None:
     assert eng.current_snapshot()["asleep"] is True
 
 
+def test_self_heal_from_live_row_without_still_awake() -> None:
+    # Home Assistant was down when the asleep push came; the next half-hourly live
+    # upload (stage only, no still_awake) must still bring Asleep on.
+    eng = _in_bed()
+    _add_sample(eng, T0 + 600, 1, None)
+    assert eng.tick(T0 + 600 + ASLEEP_CONFIRM_S) is True
+    assert eng.current_snapshot()["asleep"] is True
+
+    # An awake stage without the flag is not proof of waking: stay asleep.
+    _add_sample(eng, T0 + 1800, 0, None)
+    eng.tick(T0 + 1800 + 900)
+    assert eng.current_snapshot()["asleep"] is True
+
+
 def test_self_heal_ignores_older_samples_and_empty_minutes() -> None:
     eng = _in_bed()
     eng.ingest_event(EVENT_AWAKE, T0 + 1000)

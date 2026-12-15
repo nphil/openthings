@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.9.2
+
+### Fixed
+- **A Home Assistant restart during the night no longer leaves `Asleep` wrong for hours**: if the mat's "fell asleep" message is missed, the next half-hourly upload now corrects it (within about 30 to 45 minutes, before: up to 6 hours). A missed "woke up" message is still corrected by the 6-hourly upload or by leaving the bed.
 
 ### Docs
 - Onboarding guide: official download link and SHA-256 for the stock WSM02 v6201 image, and a Firmware Status table showing which firmware builds are proven on a real mat.
