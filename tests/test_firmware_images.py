@@ -119,7 +119,7 @@ def test_update_offers_recommended_and_never_a_downgrade(tmp_path: Path) -> None
 
     hub = _hub(tmp_path)
     mac = "aa:bb:cc:dd:ee:01"
-    ent = OpenThingsFirmwareUpdate(hub, mac)
+    ent = OpenThingsFirmwareUpdate(hub, mac, [RECOMMENDED_FIRMWARE])
     hub.devices[mac].firmware_version = 104
     assert (ent.installed_version, ent.latest_version) == ("104", str(RECOMMENDED_FIRMWARE))
     hub.devices[mac].firmware_version = 107
@@ -138,3 +138,24 @@ def test_bare_firmware_file_name_is_found_in_the_firmware_folder(tmp_path: Path)
     assert found == (folder / "wsm02_yow_107.bin").resolve()
     assert _safe_resolve_allowed_file(None, "../secrets.yaml", roots=[folder]) is None
     assert _safe_resolve_allowed_file(None, "missing.bin", roots=[folder]) is None
+
+
+def test_named_version_must_ship_a_recipe_and_obeys_the_bed_rule(tmp_path: Path) -> None:
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.openthings.firmware_images import recipe_versions
+    from custom_components.openthings.update import OpenThingsFirmwareUpdate
+
+    assert RECOMMENDED_FIRMWARE in recipe_versions()
+    hub = _hub(tmp_path)
+    left, right = "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"
+    ent = OpenThingsFirmwareUpdate(hub, left, recipe_versions())
+
+    with pytest.raises(HomeAssistantError, match="not available"):
+        asyncio.run(ent.async_install("999", False))
+    hub.devices[right].engine.ingest_event(74, 1796605500)
+    with pytest.raises(HomeAssistantError, match="in the bed"):
+        asyncio.run(ent.async_install(str(RECOMMENDED_FIRMWARE), False))
+    assert hub.get_wifi_ota_status(left) is None
