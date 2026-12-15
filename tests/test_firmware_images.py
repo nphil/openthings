@@ -163,3 +163,20 @@ def test_named_version_must_ship_a_recipe_and_obeys_the_bed_rule(tmp_path: Path)
     with pytest.raises(HomeAssistantError, match="in the bed"):
         asyncio.run(ent.async_install(str(RECOMMENDED_FIRMWARE), False))
     assert hub.get_wifi_ota_status(left) is None
+
+
+def test_update_shows_installing_until_the_staged_image_is_cleared(tmp_path: Path) -> None:
+    from custom_components.openthings.update import OpenThingsFirmwareUpdate
+
+    hub = _hub(tmp_path)
+    mac = "aa:bb:cc:dd:ee:01"
+    hub.devices[mac].firmware_version = 105
+    ent = OpenThingsFirmwareUpdate(hub, mac, [RECOMMENDED_FIRMWARE])
+    assert ent.state_attributes["in_progress"] is False
+
+    image = (0x2000).to_bytes(4, "little") + bytes(4) + (108).to_bytes(4, "little") + bytes(0x2000 - 12)
+    hub.stage_wifi_ota(mac, image)
+    assert ent.state_attributes["in_progress"] is True
+    assert ent.state_attributes["update_percentage"] == 0
+    hub.clear_wifi_ota(mac)
+    assert ent.state_attributes["in_progress"] is False
