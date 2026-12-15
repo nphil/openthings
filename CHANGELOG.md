@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0
+
+### New
+- **No more building firmware by hand**: the setup wizard prepares the custom firmware itself. Home Assistant downloads the original image from the Withings firmware server once, applies the OpenThings patch and checks the result against a pinned SHA-256. No firmware binary is shipped.
+- **One-click firmware updates**: every mat has a `Firmware` update entity. When a newer recommended firmware exists, press Install and the mat updates over Wi-Fi at its next check-in. It never installs by itself, refuses while anyone is in that bed, and never offers a downgrade to a mat on an experimental build.
+
+### Fixed
+- `openthings.stage_wifi_ota` accepts a plain file name inside `openthings_firmware/`.
+
 ## 0.9.2
 
 ### Fixed

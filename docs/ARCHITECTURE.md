@@ -59,6 +59,14 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
 
 **Push evidence (firmware 106+)**: asleep/awake pushes may carry a JSON `data` body `{a, w, hf, hm, mp}`: still-awake and woke-up forest probabilities (0..1024, exposed as percent), free heap now and minimum ever (bytes), and microphone peak (raw 24-bit magnitude). `parse_sleep_push_evidence` decodes it; the last 48 pushes per mat (oldest first, each with `event` and `epoch`) are stored with the device, so a Home Assistant restart keeps them, and returned as the `sleep_push_evidence` list by `openthings/list_devices`. The `Event ingested` info log line shows each one. It does not change the sleep state logic.
 
+## Firmware Preparation and Update (`firmware_images.py`, `update.py`)
+
+- **No binary is shipped.** `firmware_recipes/wsm02_yow_<version>.recipe.json` (format `YOW-recipe-v1`, written by the firmware builder next to each image) lists the byte ranges OpenThings changes, each with the SHA-256 of the stock bytes it replaces, plus the SHA-256 of the stock image and of the finished image. Only the recommended build (`TARGET_YOW_FIRMWARE_VERSION`) has a recipe in the integration.
+- **`async_ensure_firmware`** returns `<config>/openthings_firmware/wsm02_yow_<version>.bin` if it already has the pinned hash; otherwise it takes the stock image from the same folder or downloads it once from the vendor firmware server, applies the recipe and writes the result. Any hash mismatch raises `FirmwareBuildError`; a failed download is not retried for 5 minutes.
+- **Where it is used**: `async_find_local_firmware` (setup wizard, BLE flash, `stage_wifi_ota` without a path) prefers a local image at or above the recommended version and builds the recommended one otherwise.
+- **`Firmware` update entity** (per mat): installed version is what the mat reports, latest is the recommended build (never lower than installed). Install is refused while any mat on the same bed reports someone in bed, then stages the Wi-Fi OTA with the pinned SHA-256; the entity shows in progress while an OTA is staged.
+- **Changing the recommended build**: raise `TARGET_YOW_FIRMWARE_VERSION`, run that version's `build.py`, copy its `.recipe.json` (compact JSON) into `firmware_recipes/`, and run `tests/test_firmware_images.py` with `WSM02_STOCK_PATH` set so the real image is rebuilt and compared.
+
 ## AFib Probability
 
 The mat's per-minute `afib_proba` (0-100, `/maint` CSV only) is reduced per night to `afib_max` and `afib_high_minutes` (>= 50), counting asleep minutes only. Minutes that so far arrived only in the live `storewamhf` upload have no AFib value until the 6-hourly CSV fills them in. Exposed as the `AFib probability` sensor (attribute `high_minutes`), in overview rows, and per minute as `series.afib`. It is a screening hint, not a diagnosis.

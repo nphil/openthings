@@ -1,6 +1,6 @@
 # OpenThings Roadmap & Future Ideas
 
-## Current Field Test and Open Items (state after 0.9.2)
+## Current Field Test and Open Items (state after 0.10.0)
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
@@ -18,7 +18,7 @@ Morning review after a night, in this order:
 Must be done before the recorder is flashed:
 
 - **Renumber the recorder to 108.** The trap build already reports 107, so today the `Snoring clips` switch shows as available on the trap mat although nothing can record. Rebuild `firmware/wsm02_v107` recorder as version 108 and raise `SNORE_CLIPS_MIN_FIRMWARE` (in `snore_clips.py`) to 108, with tests.
-- **Fix `openthings.stage_wifi_ota` file selection.** A bare file name in `firmware_path` is rejected (it is resolved against the process directory; only the full path under the config directory's `openthings_firmware/` works), and the default pick only knows a fixed list of names ending at v105 (`FIRMWARE_CANDIDATE_FILENAMES`). The upload endpoint stores an image as `wsm02_yow_<version>.bin`, so `107t` is stored as `wsm02_yow_107.bin`. Always pass `sha256`; it is what stopped a wrong image being staged.
+- **Flash experimental images by file name and hash.** `openthings.stage_wifi_ota` takes a file name inside `openthings_firmware/` (fixed in 0.10.0) and must always get `sha256`; with no path it uses the recommended build, never an experimental one. The upload endpoint stores an image as `wsm02_yow_<version>.bin`, so `107t` is stored as `wsm02_yow_107.bin`.
 - Consent for bedroom audio is given for both sleepers; the switch still stays off until the recorder is on a mat, and the microphone switch remains the master off.
 
 Other open items:

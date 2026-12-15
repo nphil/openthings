@@ -9,7 +9,7 @@ OpenThings provides a frictionless Bluetooth onboarding wizard directly inside t
 - **Home Assistant Bluetooth Integration**: Built-in/USB Bluetooth adapter configured in Home Assistant, or an optional ESPHome Bluetooth Proxy (`active: true`) within room range of the mat.
 - **2.4 GHz Wi-Fi SSID**: Withings WSM02 hardware only supports 2.4 GHz 802.11b/g/n networks (do not select a 5 GHz-only SSID).
 - **Local Network Reachability**: Your Home Assistant LAN IP and ports `8445` (HTTPS) / `8085` (HTTP) must be reachable from the mat's Wi-Fi subnet (if using Home Assistant Container/Docker, use `network_mode: host` or publish both ports).
-- **Custom Firmware Image (`wsm02_yow_105.bin`)**:
+- **Custom Firmware Image**: prepared automatically. The first time it is needed, Home Assistant downloads the original v6201 image from the Withings firmware server (about 0.9 MB, needs internet once), applies the OpenThings patch and checks the result against a pinned SHA-256. Nothing to build or upload. Mats already running the custom firmware skip flashing. See [Firmware Status](#firmware-status) for what each build adds and how far it has been tested.
   Only needed when flashing a stock mat for the first time (mats already running the custom firmware skip flashing automatically). `v105` is the current image; `v104` and `v103` builds are still accepted. See [Firmware Status](#firmware-status) for what each build adds and how far it has been tested.
 
 ### Firmware Status
@@ -24,18 +24,31 @@ Use `v105`. Newer builds are experiments in a field test on a two-mat bed: one c
 | `107t` (reports 107) | `v106` plus unused console code replaced by a fault trap, to prove that space is never reached | First night (2026-12-13 to 14) clean; more nights running | Test only; its `Snoring clips` switch shows but does nothing |
 | `107` recorder | Opt-in snoring clips (will be renumbered `108` before it is flashed) | Emulator only, never flashed | Not yet |
 
-### Building `wsm02_yow_105.bin` from the Stock Image
+### How the Firmware Is Prepared and Updated
 
-For copyright hygiene, proprietary stock firmware binaries are not bundled in this repository. With Python 3.12+, `zig`, `capstone` and `pyelftools` installed, build the patched image locally from the WSM02 v6201 stock firmware (914,360 bytes; the file starts with its own length, not a text marker).
+No firmware binary ships with OpenThings. The integration carries a small recipe per recommended build (`custom_components/openthings/firmware_recipes/`): the bytes OpenThings adds or changes, and where they go. `firmware_images.py` applies it to the stock image:
 
-Download the stock image from Withings' own firmware server:
+1. Download the stock v6201 image from `https://cdnfw.withings.net/wsm02/wsm02_6201_ecJHuz.bin` (cached as `<ha_config>/openthings_firmware/wsm02_6201_stock.bin`) and require SHA-256 `d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3`.
+2. Apply the recipe; every patched range is checked against the stock bytes it expects.
+3. Require the result to match the recipe's pinned SHA-256, then store it as `<ha_config>/openthings_firmware/wsm02_yow_105.bin`.
 
-```text
-https://cdnfw.withings.net/wsm02/wsm02_6201_ecJHuz.bin
-SHA-256 d33481f3a0f6987c8e3f28182ccd5ecb87c6cea471e8ae21e6baf22716a413a3
-```
+This runs by itself when the setup wizard needs an image and when you install a firmware update. If Home Assistant has no internet access, put the stock file (same SHA-256) in that folder yourself.
 
-The build checks the size, SHA-256 and SHA-1 of the source and refuses any other file, so a changed or missing download cannot produce a bad image. If the link stops working, any copy with this SHA-256 is the same file.
+### Updating a Mat That Is Already Set Up
+
+Each mat has a **Firmware** update entity (on its device page and under Settings > Updates). When the mat runs an older custom firmware than the recommended one it shows an update; press **Install** and:
+
+1. The image is prepared as above.
+2. On its next check-in (within about 2 minutes on an empty bed) the mat downloads it over Wi-Fi in chunks from the hub's `/fw/<token>` endpoint, verifies it and reboots. Bootloader 6 only switches to an image whose checksums validate, so a broken download leaves the old firmware running.
+3. The entity shows the new version once the mat reports it.
+
+Rules built in: it never installs by itself; it refuses while anyone is in that bed (either side of a shared bed), because the mat reboots; only the recommended build is offered, and a mat on a newer experimental build is never offered a downgrade. Update one mat first and watch a night before doing the next.
+
+If a firmware ever boots but cannot reach Home Assistant, it cannot be replaced over Wi-Fi: recover with the Bluetooth setup wizard after a 5-second pinhole reset (Path A below).
+
+### Building or Modifying the Firmware Yourself (optional)
+
+To change the patch or try an experimental build you need Python 3.12+, `zig`, `capstone` and `pyelftools`, and the stock image from the URL above (914,360 bytes; the file starts with its own length, not a text marker). The build checks the size, SHA-256 and SHA-1 of the source and refuses any other file.
 
 ```bash
 python3 firmware/wsm02_v105/build.py \
@@ -43,24 +56,13 @@ python3 firmware/wsm02_v105/build.py \
   --output /path/to/wsm02_yow_105.bin
 ```
 
-Click **Upload .bin** right inside Step 1 (**Find Mat**) of the OpenThings Setup Wizard to upload `wsm02_yow_105.bin` directly from your browser (admin only; `POST /api/openthings/upload_firmware`, multipart field `file`), or copy it into your Home Assistant configuration directory at:
-
-```text
-<ha_config>/openthings_firmware/wsm02_yow_105.bin
-```
+Give Home Assistant your own image by clicking **Upload .bin** in Step 1 (**Find Mat**) of the setup wizard (admin only; `POST /api/openthings/upload_firmware`, multipart field `file`), or copy it into `<ha_config>/openthings_firmware/`. A local image at or above the recommended version is used instead of the automatic one. To send a specific image to a mat that is already set up, call `openthings.stage_wifi_ota` with the mat's `mac`, `firmware_path` (a file name inside `openthings_firmware/` is enough) and its `sha256`; do it with the bed empty.
 
 You can also verify the patch against the included ARM Unicorn emulator suite (also needs `unicorn`):
 
 ```bash
 WSM02_STOCK_PATH=/path/to/wsm02_6201_stock.bin python3 firmware/wsm02_v105/test_v105.py
 ```
-
-### Updating a Mat That Is Already Set Up (Wi-Fi, no Bluetooth, no reset)
-
-1. Put the new image on Home Assistant (upload or copy, as above). Do it with the bed empty: the mat reboots at the end.
-2. Call the service `openthings.stage_wifi_ota` with the mat's `mac` (optional `firmware_path` inside `openthings_firmware/`, optional `sha256` to pin the exact image). With no path it takes the newest local image.
-3. On its next check-in (within about 2 minutes on an empty bed) the mat is told to reopen its session, downloads the image in chunks from the hub's `/fw/<token>` endpoint, verifies it and reboots. Bootloader 6 only switches to an image whose checksums validate, so a broken download leaves the old firmware running.
-4. Confirm: the mat's device page (and `openthings/list_devices`) shows the new firmware version, and `In bed` keeps updating. Update one mat first and watch a night before doing the next.
 
 ## 2. Two Onboarding Paths
 
