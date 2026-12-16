@@ -107,7 +107,7 @@ So a clip recorder can trigger on that flag without any new detector. Because th
 
 ### 2.4 Where code space can come from
 
-1. **Free extension**: 190 B after v106 (440 B before). Not enough. (v107 now implements option 3 below; it leaves 162 B.)
+1. **Free extension**: 190 B after v106 (440 B before). Not enough. (v107 implements option 3 below; the v109 recorder leaves 130 B.)
 2. **Grow the container**: not possible, internal flash ends at `0x7FFF8`. (verified)
 3. **Overwrite dead stock code (recommended).** The UART debug shell is only started when a console cable is detected (`0x77B4 "UART IS CONNECTED"` then `bl 0x26170`; `0x26114` allocates the 16 KB stack and 6.4 KB state). Its command table (`0x41E0..0x43A0`, about 50 entries: `i2s`, `spiflash`, `wifi`, `wftl`, `iflash`, `mcuflash`, `raw_data`, `reset_ctx`, ...) is referenced from nowhere else. A closure analysis (script run offline, not kept) of everything reachable **only** from those handlers found **160 functions, about 20.9 KB** (strict: any function with an outside caller, outside literal-pool pointer or data pointer was excluded). Largest single blocks: `wifi` `0x2B4F8` (1,868 B), `spiflash` `0x27890` (1,556 B), `pressure` `0x8900` (764 B), `bt` `0x16FE0` (700 B), `wftl` `0x2A814` (688 B), `raw_data` `0x253F8` (684 B). Sizes are to the next function start (estimate).
    - Cost: UART commands stop working (developer cable only). The table entries must be removed or pointed at a stub so a console user cannot jump into new code (see the findings below for the table layout).
@@ -146,7 +146,7 @@ Recommended: option 3, starting with `0x2B4F8` and `0x27890`.
 
 | Option | RAM | Flash | Verdict |
 | :--- | ---: | ---: | :--- |
-| RAM only: one 34 KB buffer, allocated at trigger, freed after upload | 34 KB contiguous | 0 | Fine as a step-1 experiment only: the allocation can fail, and 34 KB would be held for up to 2 minutes until the next sync while TLS also needs memory. |
+| RAM only: one buffer, allocated at trigger, freed after upload | up to 34 KB contiguous | 0 | **Built as v109, sized to the free heap** (status): 8 to 56 blocks, so 14 blocks (8.5 KB, 4.1 s) at the 24,152 B idle free heap measured on the left mat; a 34 KB buffer never fits there. Held until the next sync, and dropped at sync start if memory is short. |
 | **Flash staged (recommended)**: encode into a small RAM ring, a low-priority task writes 256 B pages into the stock raw-data ring on the external flash | about 2.4 KB ring + 1 KB task stack | about 34 KB per clip | Keeps RAM small. Do **not** write flash inside the acquisition task: a sector erase (30-100 ms, inferred) would eat most of the 147 ms budget before the I2S ring overruns. |
 
 Open point: whether the stock raw-data module can store an arbitrary type, or whether clips need their own sector scheme inside its region (**unknown**; needs reading `0x24xxx..0x25xxx`).
@@ -164,14 +164,16 @@ Hub work (small): `_handle_maint` (`hub.py:1765`) only handles types 1 and 4 and
 | :--- | :--- | ---: |
 | Trigger | snoring flag `0x1FFF2730` rises, `fast_in_bed`, Wi-Fi down, opt-in on, `mic_mute` (DB `0xF4`) clear, at least 10 min since last clip | |
 | Codec | IMA ADPCM, 4 bit, block = one 1,200-sample callback (4-byte header + 600 B) | 4.08 KB/s |
-| Clip length | 56 blocks = 8.2 s | **33.8 KB** per clip (+16 B header) |
+| Clip length | 56 blocks = 8.2 s at 8,152 Hz (design); built: 8 to 56 blocks of 4,076 Hz audio, 0.294 s each, as many as the free heap allows (4.1 s at 24,152 B free) | **33.8 KB** at most per clip (+16 B header) |
 | Clips per night | cap 6 | **about 203 KB** per night |
-| Optional privacy variant | decimate 2:1 to 4 kHz (2 kHz bandwidth), 2.0 KB/s | 17 KB per clip |
+| Optional privacy variant | decimate 2:1 to 4 kHz (2 kHz bandwidth), 2.0 KB/s | 17 KB per clip. **Built in v109**: pair averaging to 4,076 Hz, forced by the heap size, not chosen for privacy |
 | Code size | ADPCM + tables about 380 B; trigger/gates about 220 B; flash staging about 350 B; upload callback and sync hook about 300 B; opt-in switch about 150 B | **about 1.4-1.8 KB** (budget 2.5 KB) |
 | RAM | staging ring 4 x 604 B = 2.4 KB (extend the YOW slot, same four pointer patches as before, `0x0E2BC`, `0x5DBB4`, `0x28130`, `0x28278`) + task stack about 1 KB | about 3.5 KB (heap shrinks 94.8 to 91.3 KB) |
 | Flash | 6 clips = 203 KB, about 14% of the 1.37 MiB stock raw-data ring | |
 | Upload | 2 clips per sync at most; 34 KB each through the stock TLS path | 1-2 s each (inferred) |
 | CPU | ADPCM per block under 1 ms of a 147 ms budget | under 1% |
+
+**Status of this table:** v109 implements the RAM-only variant with a 4,076 Hz clip sized to the free heap, not the flash-staged design above (rows for flash, ring and task stack do not apply). See [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md), v109.
 
 **Privacy controls (all must hold):**
 1. **Off by default.** No NVRAM item = off. A fresh or reset mat never records.
@@ -183,12 +185,12 @@ Hub work (small): `_handle_maint` (`hub.py:1765`) only handles types 1 and 4 and
 
 ### 2.7 Open questions (A)
 
-1. Heap high-water mark and largest free block on a real night (read `0x1FFF3890`, `0x1FFF3894`).
+1. ~~Heap high-water mark and largest free block on a real night.~~ Measured with build `108` on the left mat: total 94,808 B, idle free 24,152 B (lowest idle 24,056 B), 22,856 B free at the asleep/awake push, allocator low-water mark 13,184 B, so a sync costs up to about 10,968 B. Whether that dip recurs at every sync is open; v109 measures it (`sc`).
 2. Real sample amplitude (scale to 16 bit: `>>8` may crush quiet breathing; need a peak reading).
-3. ~~Flash chip size, erase/program times, raw-ring start offset, and whether the stock raw module accepts a custom type.~~ Resolved as "not provable offline": the raw-data module is a task fed by a typed request queue (builder `0x249EC` takes types 1 to 3, `0x24BBC` folds 3 into 2, oldest-item search `0x25000`), so a new type needs get-side support too. v107 therefore stages in RAM only.
+3. ~~Flash chip size, erase/program times, raw-ring start offset, and whether the stock raw module accepts a custom type.~~ Resolved as "not provable offline": the raw-data module is a task fed by a typed request queue (builder `0x249EC` takes types 1 to 3, `0x24BBC` folds 3 into 2, oldest-item search `0x25000`), so a new type needs get-side support too. The recorder therefore stages in RAM only.
 4. ~~Exact callback prototype of `0x31A0C`/`0x31354`.~~ Resolved: `ws_post_bin(type, resp_buf[256], body_cb, ctx)` returns 0 on HTTP success; `body_cb(uint8_t *buf, uint32_t max, void *ctx)` returns bytes written (at most 256), 0 ends the body; the reply is parsed by `0x31504(resp, &status)` (0 = parsed, status 0 = OK). The stock URL is `maint?action=store&source=1&type=%d&format=bin`.
 5. ~~Shell-table length field and whether any dead-code hole is reached through a RAM function pointer.~~ Partly resolved: the table is addressed by start and end pointers (`0x41E0..0x43A0`, 8 bytes per entry, 56 slots); the closure is reproducible with `firmware/tools/shell_closure.py` and the only outside references into the three chosen holes are their table entries. The RAM-pointer question stays open until the `107t` trap night.
-6. Does the hub's `/maint` reply keep the session alive after a 34 KB upload (`_cmd_headers`, `hub.py:1105`). Still open (needs a real upload).
+6. Does the hub's `/maint` reply keep the session alive after a clip upload of up to 34 KB (`_cmd_headers`, `hub.py:1105`). Still open (needs a real upload).
 
 ---
 
@@ -285,8 +287,8 @@ Fits in the 440 B free space.
 1. Step 0 probe build (section 4), one night on the spare mat.
 2. Hub: HR/RR compute and card view (option a); no firmware needed. In parallel, hub `/maint` binary branch with `Session-Id` header.
 3. Builder: multi-hole linking; trap-fill the two chosen shell holes; one night.
-4. Clip recorder v1: RAM-only, 34 KB, opt-in, mic-mute gate, upload through `0x31A0C`.
-5. Clip recorder v2: flash staging if step 0 shows heap is tight.
+4. Clip recorder v1 (built as v109): RAM-only, 8 to 56 blocks sized to the free heap, opt-in, mic-mute gate, upload through `0x31A0C`.
+5. Clip recorder v2: flash staging, only if the sized RAM clip proves too short (step 0 showed the heap is tight).
 
 ## 6. Evidence index
 

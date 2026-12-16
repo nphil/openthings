@@ -155,6 +155,7 @@ typedef void (*sync_push_fn_t)(uint32_t, uint32_t, uint32_t);
 extern void yow_clip_feed(const int32_t *samples, int32_t count);
 extern void yow_clip_minute(void);
 extern void yow_clip_flush(void);
+extern void yow_clip_idle(void);
 #endif
 
 #ifdef YOW_CLIP
@@ -213,7 +214,9 @@ V101_FN int yow_presence_hook(
     }
     int32_t delta_p = (base_p > 0) ? (p_dc - base_p) : 0;
     int32_t dc_span = (dc_min > 0 && dc_max >= dc_min) ? (dc_max - dc_min) : 0;
+#ifndef YOW_CLIP
     st->last_delta_p = delta_p;
+#endif
 
     if (ret != 0) {
         v104_nv_load_if_needed();
@@ -623,7 +626,11 @@ V101_FN uint16_t yow_mic_block(int32_t *samples, int32_t count) {
         return v101_blank_mic_block();
     }
 
-#ifdef YOW_IDLE_HEAP
+#if defined(YOW_CLIP)
+    if (WIFIM_STATE < 2u) {
+        yow_clip_idle();
+    }
+#elif defined(YOW_IDLE_HEAP)
     if (WIFIM_STATE < 2u) {
         uint32_t heap = HEAP_FREE_VAR;
         YOW_STATE->idle_heap_last = heap;
@@ -708,6 +715,9 @@ V101_FN void yow_sleep_flag_hook(const char *fmt, uint32_t still_awake, uint32_t
  * Keys: a = asleep_forest_proba, w = wokeup_forest_proba (0..1024, from the event moment),
  * hf = heap bytes free now, hm = heap minimum ever free, mp = microphone peak |sample|.
  * v108 (YOW_IDLE_HEAP) adds fi = last and mi = smallest heap bytes free sampled with Wi-Fi down (0 = none yet).
+ * v109 (YOW_CLIP) sends fi and sc instead of fi and mi (the request string has no room for a seventh key):
+ * sc = largest drop of the free heap below an idle sample seen since boot, in bytes (0 = none yet), and
+ * hm = lowest free heap since the last idle sample (the recorder rewrites the allocator's low-water mark).
  * The request string must stay <= 254 chars: 113 fixed + the url-encoded body (see test_v107.py). */
 V101_FN int yow_event_body(const uint8_t *ev, char *buf, uint32_t len) {
     uint8_t type = ev[8];
@@ -719,7 +729,14 @@ V101_FN int yow_event_body(const uint8_t *ev, char *buf, uint32_t len) {
     if (YOW_STATE->mic_peak_last > mp) {
         mp = YOW_STATE->mic_peak_last;
     }
-#ifdef YOW_IDLE_HEAP
+#if defined(YOW_CLIP)
+    return CALL_SNPRINTF(
+        buf, len, "{\"a\":%u,\"w\":%u,\"hf\":%u,\"hm\":%u,\"mp\":%u,\"fi\":%u,\"sc\":%u}",
+        (unsigned)(v & 0xFFFFu), (unsigned)(v >> 16), (unsigned)HEAP_FREE_VAR,
+        (unsigned)HEAP_MIN_VAR, (unsigned)mp, (unsigned)YOW_STATE->idle_last8 << 3,
+        (unsigned)YOW_STATE->sync_cost8 << 3
+    );
+#elif defined(YOW_IDLE_HEAP)
     return CALL_SNPRINTF(
         buf, len, "{\"a\":%u,\"w\":%u,\"hf\":%u,\"hm\":%u,\"mp\":%u,\"fi\":%u,\"mi\":%u}",
         (unsigned)(v & 0xFFFFu), (unsigned)(v >> 16), (unsigned)HEAP_FREE_VAR,

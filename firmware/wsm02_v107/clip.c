@@ -1,16 +1,23 @@
-/* WSM02 v107 snoring clip recorder.
+/* WSM02 v109 snoring clip recorder.
  *
  * Linked into dead UART-shell code holes (one section per function, see build.py), never into the
  * extension area. Entry points called from elsewhere: yow_clip_feed (every microphone block),
  * yow_clip_minute (once per minute record), yow_clip_cmd (response header scanner),
- * yow_clip_flush (end of a sync), yow_clip_sync_hook (replaces one stock call at sync start).
+ * yow_clip_flush (end of a sync), yow_clip_sync_hook (replaces one stock call at sync start),
+ * yow_clip_idle (every microphone block with Wi-Fi down: idle heap and sync cost measurement).
  *
- * Variant: RAM only. One clip is encoded as IMA ADPCM into a single heap block, then uploaded
- * through the stock binary uploader during the next sync. Nothing is written to flash.
+ * RAM only. One clip is encoded as IMA ADPCM into a single heap block, then uploaded through the
+ * stock binary uploader during the next sync. Nothing is written to flash.
+ *
+ * The clip length is chosen when the clip starts, from the heap that is really free: what a sync
+ * needs (the larger of 11,264 bytes and the largest cost measured on this mat) plus a margin stay
+ * free. Fewer than 8 blocks fit: no clip. The sample rate is halved (pairs of samples averaged), so
+ * one wire block of 1200 samples covers two microphone blocks.
  *
  * Wire format (little endian): 16-byte header 'YSNC', version 1, codec 1, right shift,
- * flags (bit0 aborted), u16 rate 8152, u16 samples per block 1200, u32 epoch of the clip start;
- * then blocks of (int16 predictor, u8 step index, u8 zero, 600 bytes, low nibble first).
+ * flags (bit0 aborted), u16 rate 4076, u16 samples per block 1200, u32 epoch of the clip start;
+ * then blocks of (int16 predictor, u8 step index, u8 zero, 600 bytes, low nibble first). The block
+ * count is the body length; only complete blocks are sent.
  */
 #include "yow_state.h"
 
@@ -18,19 +25,24 @@
 #define CLIP_SHIFT 8
 #endif
 #ifndef CLIP_HEAP_MARGIN
-#define CLIP_HEAP_MARGIN 24576u
+#define CLIP_HEAP_MARGIN 4096u
 #endif
 
 #define CLIP_FN __attribute__((used, noinline))
 #define CLIP_INLINE static inline __attribute__((always_inline))
 
 enum {
-    CLIP_SAMPLES = 1200,
+    CLIP_MIC_SAMPLES = 1200, /* microphone samples per call of yow_clip_feed */
+    CLIP_SAMPLES = 1200,     /* output samples per wire block (two microphone blocks, pairs averaged) */
+    CLIP_HALF_BYTES = CLIP_SAMPLES / 4,
     CLIP_BLOCK_BYTES = 4 + CLIP_SAMPLES / 2,
+    CLIP_RATE = 4076,
     CLIP_MAX_BLOCKS = 56,
+    CLIP_MIN_BLOCKS = 8,
     CLIP_HEADER_BYTES = 16,
-    CLIP_WIRE_MAX = CLIP_HEADER_BYTES + CLIP_MAX_BLOCKS * CLIP_BLOCK_BYTES,
     CLIP_RESP_BYTES = 256,
+    CLIP_SYNC_RESERVE_MIN = 11264,
+    CLIP_MALLOC_HEADER = 8, /* heap_5 block header, counted against the free heap besides the request */
     CLIP_MIN_GAP_MS = 600000,
     CLIP_NIGHT_GAP_MS = 28800000,
     CLIP_MAX_PER_NIGHT = 6,
@@ -50,12 +62,14 @@ typedef struct {
     int16_t pred;
     uint8_t idx;
     uint8_t state;
-    uint16_t nblocks;
+    uint16_t nblocks; /* complete blocks */
     uint8_t aborted;
     uint8_t attempts;
     uint32_t sent;
-    uint8_t wire[CLIP_WIRE_MAX];
+    uint8_t cap;   /* blocks this allocation holds */
+    uint8_t phase; /* 0: the next microphone block opens a wire block, 1: it completes it */
     uint8_t resp[CLIP_RESP_BYTES];
+    uint8_t wire[]; /* CLIP_HEADER_BYTES, then cap blocks */
 } clip_t;
 
 typedef struct {
@@ -78,6 +92,7 @@ typedef int (*parse_fn_t)(const void *, int32_t *);
 #define WIFIM_STATE (*(volatile uint8_t *)0x1fff4694u)
 #define SNORE_VAR (*(volatile uint32_t *)0x1fff2730u)
 #define HEAP_FREE_VAR (*(volatile uint32_t *)0x1fff3894u)
+#define HEAP_MIN_VAR (*(volatile uint32_t *)0x1fff3890u)
 #define CALL_DB_GET(id, p, l) (((db_get_fn_t)0x5308fu)((id), (p), (l)))
 #define CALL_DB_SET(id, p, l) (((db_set_fn_t)0x1e501u)((id), (p), (l)))
 #define CALL_MALLOC(n) (((malloc_fn_t)0x49d11u)((n)))
@@ -109,8 +124,12 @@ CLIP_INLINE int32_t to_pcm16(int32_t sample24) {
     return s;
 }
 
-CLIP_INLINE uint32_t ima_encode(int32_t *pred, int32_t *idx, int32_t sample24) {
-    int32_t s = to_pcm16(sample24);
+/* Average of two microphone samples, each already shifted to 16 bits. */
+CLIP_INLINE int32_t pair_avg(const int32_t *samples) {
+    return (to_pcm16(samples[0]) + to_pcm16(samples[1])) >> 1;
+}
+
+CLIP_INLINE uint32_t ima_encode(int32_t *pred, int32_t *idx, int32_t s) {
     int32_t diff = s - *pred;
     uint32_t code = 0;
     if (diff < 0) {
@@ -152,23 +171,33 @@ CLIP_INLINE uint32_t ima_encode(int32_t *pred, int32_t *idx, int32_t sample24) {
     return code;
 }
 
-CLIP_FN void yow_clip_encode_block(clip_t *c, const int32_t *samples) {
+/* One microphone block: 1200 samples become 600 averaged samples, 300 bytes of half a wire block. */
+CLIP_FN void yow_clip_encode_half(clip_t *c, const int32_t *samples) {
     uint8_t *out = c->wire + CLIP_HEADER_BYTES + (uint32_t)c->nblocks * CLIP_BLOCK_BYTES;
     int32_t pred = c->pred;
     int32_t idx = c->idx;
-    out[0] = (uint8_t)pred;
-    out[1] = (uint8_t)((uint32_t)pred >> 8);
-    out[2] = (uint8_t)idx;
-    out[3] = 0;
-    uint8_t *p = out + 4;
-    for (uint32_t i = 0; i < CLIP_SAMPLES; i += 2) {
-        uint32_t lo = ima_encode(&pred, &idx, samples[i]);
-        uint32_t hi = ima_encode(&pred, &idx, samples[i + 1]);
-        *p++ = (uint8_t)(lo | (hi << 4));
+    if (c->phase == 0u) {
+        out[0] = (uint8_t)pred;
+        out[1] = (uint8_t)((uint32_t)pred >> 8);
+        out[2] = (uint8_t)idx;
+        out[3] = 0;
+        out += 4;
+    } else {
+        out += 4 + CLIP_HALF_BYTES;
+    }
+    for (uint32_t i = 0; i < CLIP_MIC_SAMPLES; i += 4) {
+        uint32_t lo = ima_encode(&pred, &idx, pair_avg(samples + i));
+        uint32_t hi = ima_encode(&pred, &idx, pair_avg(samples + i + 2));
+        *out++ = (uint8_t)(lo | (hi << 4));
     }
     c->pred = (int16_t)pred;
     c->idx = (uint8_t)idx;
-    c->nblocks++;
+    if (c->phase == 0u) {
+        c->phase = 1u;
+    } else {
+        c->phase = 0u;
+        c->nblocks++;
+    }
 }
 
 CLIP_FN static void clip_drop(volatile yow_state_t *st, clip_t *c) {
@@ -181,10 +210,16 @@ CLIP_FN static void clip_finish(volatile yow_state_t *st, clip_t *c) {
         clip_drop(st, c);
         return;
     }
-    c->wire[7] = c->aborted;
+    c->wire[7] = c->aborted; /* an unfinished last block is not counted and not sent */
     __asm__ volatile("dmb" ::: "memory");
     c->state = ST_READY;
     CALL_SYNC_PUSH(5u, CALL_SYNC_TICK(), 0xFFFFFFFFu);
+}
+
+/* What one sync takes from the free heap: the larger of the fixed floor and the largest cost measured. */
+CLIP_FN static uint32_t clip_sync_reserve(volatile yow_state_t *st) {
+    uint32_t measured = (uint32_t)st->sync_cost8 << 3;
+    return measured > (uint32_t)CLIP_SYNC_RESERVE_MIN ? measured : (uint32_t)CLIP_SYNC_RESERVE_MIN;
 }
 
 CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples) {
@@ -209,20 +244,33 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     if (count >= CLIP_MAX_PER_NIGHT) {
         return;
     }
-    if (HEAP_FREE_VAR < (uint32_t)sizeof(clip_t) + CLIP_HEAP_MARGIN) {
+    uint32_t free_now = HEAP_FREE_VAR;
+    uint32_t fixed = (uint32_t)offsetof(clip_t, wire) + CLIP_HEADER_BYTES + CLIP_MALLOC_HEADER;
+    uint32_t keep = clip_sync_reserve(st) + CLIP_HEAP_MARGIN + fixed;
+    if (free_now < keep + (uint32_t)CLIP_MIN_BLOCKS * CLIP_BLOCK_BYTES) {
         return;
     }
-    clip_t *c = (clip_t *)CALL_MALLOC((uint32_t)sizeof(clip_t));
+    uint32_t blocks = (free_now - keep) / CLIP_BLOCK_BYTES;
+    if (blocks > CLIP_MAX_BLOCKS) {
+        blocks = CLIP_MAX_BLOCKS;
+    }
+    clip_t *c = (clip_t *)CALL_MALLOC((uint32_t)offsetof(clip_t, wire) + CLIP_HEADER_BYTES + blocks * CLIP_BLOCK_BYTES);
     if (c == 0) {
         return;
     }
+    /* The allocator's low-water mark restarts here, so the clip itself is not counted as sync cost. */
+    uint32_t after = HEAP_FREE_VAR;
+    HEAP_MIN_VAR = after;
+    st->idle_last8 = (uint16_t)(after >> 3);
     uint8_t *w = c->wire;
     c->nblocks = 0u;
     c->aborted = 0u;
     c->attempts = 0u;
     c->sent = 0u;
+    c->cap = (uint8_t)blocks;
+    c->phase = 0u;
     c->idx = 0u;
-    c->pred = (int16_t)to_pcm16(samples[0]);
+    c->pred = (int16_t)pair_avg(samples);
     uint32_t epoch = CALL_EPOCH();
     w[0] = 'Y';
     w[1] = 'S';
@@ -232,8 +280,8 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     w[5] = 1;
     w[6] = CLIP_SHIFT;
     w[7] = 0;
-    w[8] = (uint8_t)(8152u & 0xFFu);
-    w[9] = (uint8_t)(8152u >> 8);
+    w[8] = (uint8_t)(CLIP_RATE & 0xFFu);
+    w[9] = (uint8_t)(CLIP_RATE >> 8);
     w[10] = (uint8_t)(CLIP_SAMPLES & 0xFF);
     w[11] = (uint8_t)(CLIP_SAMPLES >> 8);
     w[12] = (uint8_t)epoch;
@@ -245,7 +293,7 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     st->clip_count = (uint8_t)(count + 1u);
     st->clip_last_ms = now;
     st->clip_flags |= FL_HAVE_LAST;
-    yow_clip_encode_block(c, samples);
+    yow_clip_encode_half(c, samples);
     __asm__ volatile("dmb" ::: "memory");
     st->clip_buf = (uint32_t)c;
 }
@@ -253,7 +301,7 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
 /* Called first thing in every microphone block, before the stock code and the Wi-Fi blanker. */
 CLIP_FN void yow_clip_feed(const int32_t *samples, int32_t count) {
     volatile yow_state_t *const st = YOW_STATE;
-    if (st->magic != Y101_MAGIC || count != CLIP_SAMPLES) {
+    if (st->magic != Y101_MAGIC || count != CLIP_MIC_SAMPLES) {
         return;
     }
     uint8_t snoring = (uint8_t)SNORE_VAR != 0u;
@@ -278,8 +326,8 @@ CLIP_FN void yow_clip_feed(const int32_t *samples, int32_t count) {
         clip_finish(st, c);
         return;
     }
-    yow_clip_encode_block(c, samples);
-    if (c->nblocks >= CLIP_MAX_BLOCKS) {
+    yow_clip_encode_half(c, samples);
+    if (c->phase == 0u && c->nblocks >= c->cap) {
         clip_finish(st, c);
     }
 }
@@ -389,6 +437,16 @@ CLIP_FN void yow_clip_sync(void) {
         clip_drop(st, c);
         return;
     }
+    if (HEAP_FREE_VAR < CLIP_HEAP_MARGIN) {
+        /* This runs with the session already up, so the handshake is paid for and the clip's sizing at
+         * its start is what covers it. Free heap below the margin means the sync has eaten into memory
+         * that was promised to stay free: free the clip, never retry it. */
+        clip_drop(st, c);
+        if (st->clip_dropped != 0xFFu) {
+            st->clip_dropped++;
+        }
+        return;
+    }
     c->sent = 0u;
     c->resp[0] = 0u;
     int32_t status = -1;
@@ -404,4 +462,27 @@ CLIP_FN void yow_clip_sync(void) {
 CLIP_FN void yow_clip_sync_hook(void *mask_out) {
     CALL_MASK_GET(mask_out);
     yow_clip_sync();
+}
+
+/* Every microphone block with Wi-Fi down and no blanking tail. Measures what a sync costs: the
+ * allocator's low-water mark was reset to the previous sample, so previous sample minus mark is the
+ * deepest dip since then. Then the mark restarts from the current free heap. */
+CLIP_FN void yow_clip_idle(void) {
+    volatile yow_state_t *const st = YOW_STATE;
+    uint32_t heap = HEAP_FREE_VAR;
+    uint32_t last = (uint32_t)st->idle_last8 << 3;
+    if (last != 0u) {
+        uint32_t low = HEAP_MIN_VAR;
+        if (last > low) {
+            uint32_t cost = (last - low + 7u) >> 3;
+            if (cost > 0xFFFFu) {
+                cost = 0xFFFFu;
+            }
+            if (cost > st->sync_cost8) {
+                st->sync_cost8 = (uint16_t)cost;
+            }
+        }
+    }
+    HEAP_MIN_VAR = heap;
+    st->idle_last8 = (uint16_t)(heap >> 3);
 }

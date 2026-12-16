@@ -173,17 +173,18 @@ def _tail_trampoline(target_thumb_va):
 """)
 
 
-def build(source, variant="107"):
+def build(source, variant="109"):
     """Build an image from the pinned v6201 binary.
 
     variant "v106": byte-identical v106 image; "107t": v106 behaviour plus trap-filled dead-code holes
-    and neutralised console commands; "107": the snoring clip recorder linked into those holes;
-    "108": the "107t" image plus the idle-heap measurement (YOW_IDLE_HEAP), reporting version 108.
+    and neutralised console commands; "108": the "107t" image plus the idle-heap measurement
+    (YOW_IDLE_HEAP), reporting version 108; "109": the 108 image's trap holes and idle-heap sampling
+    with the snoring clip recorder (clip.c, YOW_CLIP) linked into those holes.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
     holes_on = variant != "v106"
-    clip = variant == "107"
+    clip = variant == "109"
     validate_source(source)
     if holes_on:
         for name, start, end, digest in C.HOLES:
@@ -198,9 +199,9 @@ def build(source, variant="107"):
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in C.HOLES],
-            cflags=[f"-DCLIP_SHIFT={C.CLIP_SHIFT}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u"],
+            cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFT}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u"],
         )
-        names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook")
+        names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook", "yow_clip_idle")
         require(set(names) <= clip_syms.keys(), "recorder symbols")
         clip_defs = [(n, clip_syms[n] | 1) for n in names]
         clip_cflags = ["-DYOW_CLIP"]
@@ -636,10 +637,10 @@ def make_recipe(source, output, version=None):
 
 
 def main():
-    """CLI entrypoint to build wsm02_yow_107.bin, wsm02_yow_107t.bin or the identical v106 image."""
+    """CLI entrypoint to build wsm02_yow_109.bin, 108, 107t or the identical v106 image."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--variant", choices=sorted(C.VERSIONS), default="107")
+    parser.add_argument("--variant", choices=sorted(C.VERSIONS), default="109")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.output is None:

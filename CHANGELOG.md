@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Firmware (source in `firmware/`; nothing is flashed automatically)
+- **v109, the snoring clip recorder, redesigned around the real memory** (builder variant `109` in `firmware/wsm02_v107`, replacing the never-flashed first recorder `107`; 121 emulator tests; built, not flashed). A clip now takes the memory that is actually free: 8 to 56 blocks, 14 blocks (4.1 s) at the 24,152 B idle memory measured on the left mat, instead of a fixed 34 KB block that needed 58 KB free. Clips are recorded at 4,076 Hz (pairs of microphone samples averaged). The mat measures the largest cost of a sync itself and keeps that much memory free, and drops a held clip rather than risk a sync when memory is short at its start. The asleep/awake push carries `sc` (that measured cost) instead of `mi`; the hub shows it as `heap_sync_cost`. The `Snoring clips` switch is offered from firmware 109 (was 107). Details and the list of what only a real mat can confirm: [FIRMWARE_RESEARCH.md](docs/FIRMWARE_RESEARCH.md).
 
 ## 0.10.5
 

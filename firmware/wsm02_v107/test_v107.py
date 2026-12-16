@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verification of WSM02 v107/v108: the v106 suite on all four images, the trap image, the clip recorder and the idle-heap measurement."""
+"""Verification of WSM02 v107 to v109: the v106 suite on every image, the trap image, the idle-heap measurement and the clip recorder with its sync-cost measurement."""
 
 import hashlib
 import math
@@ -32,7 +32,7 @@ PINNED = {
 PINNED_IMAGES = {
     "v106": "62492728ca12573387983623a7fd9cedb35277e93e0adc4e140662cef875a288",
     "107t": "c502a3572a1540537e381fc13ef30fb52761dea841d03f3495d4c8db660547e6",
-    "107": "b0674e6991657bf2050b02fb1f5b2da0fbe5b9c2f0b6105c0cf4082f2982d3c3",
+    "109": "e9a5ebfd92807290b7e02d5ce6019c9cdcea93078691fac5822907abe46602e4",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -41,11 +41,25 @@ WIFIM = 0x1FFF4694
 SNORE = 0x1FFF2730
 HEAP_FREE = 0x1FFF3894
 ARENA, ARENA_END = 0x1FFF6000, 0x20000000
+HEAP_MIN = 0x1FFF3890
 SAMPLES, BODY_BUF = 0x20001000, 0x20003000
 LOOP = 0x100100
 TRAP = b"\xff\xde"
-BLOCK, WIRE_BLOCK, MAX_BLOCKS = 1200, 604, 56
-CLIP_BYTES = 12 + 16 + MAX_BLOCKS * WIRE_BLOCK + 256
+BLOCK, WIRE_BLOCK, MAX_BLOCKS, MIN_BLOCKS = 1200, 604, 56, 8
+CLIP_FIXED = 270 + 16  # clip_t before the wire bytes (12 fields, 2 more, 256 reply buffer) plus the YSNC header
+MALLOC_HEADER, RESERVE_MIN = 8, 11264
+CLIP_BYTES = CLIP_FIXED + MAX_BLOCKS * WIRE_BLOCK
+
+
+def alloc_for(blocks):
+    """Bytes the recorder asks the allocator for when it records `blocks` blocks."""
+    return CLIP_FIXED + blocks * WIRE_BLOCK
+
+
+def heap_for(blocks, reserve=RESERVE_MIN):
+    """Smallest free heap at which the recorder allocates exactly `blocks` blocks."""
+    return reserve + C.CLIP_HEAP_MARGIN + CLIP_FIXED + MALLOC_HEADER + blocks * WIRE_BLOCK
+
 
 STEP = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
@@ -110,7 +124,8 @@ class TrapImage(B.TestWsm02V101):
 
 
 class RecorderImage(B.TestWsm02V101):
-    VARIANT = "107"
+    VARIANT = "109"
+    BODY_TAIL = ',"fi":0,"sc":0'
 
 
 class IdleHeapImage(B.TestWsm02V101):
@@ -126,7 +141,7 @@ class Images(unittest.TestCase):
         cls.stock = B.read_pinned(B.STOCK_PATH)
         cls.img = {}
         cls.meta = {}
-        for v in ("v106", "107t", "107", "108"):
+        for v in ("v106", "107t", "108", "109"):
             cls.img[v], cls.meta[v] = B.build(cls.stock, v)
         cls.base = {v: cls.img[v] for v in cls.img}
 
@@ -171,7 +186,7 @@ class Images(unittest.TestCase):
         self.assertTrue(all(i < 0x100 or i in words or i >= len(t) - 16 for i in outside), outside)
 
     def test_console_table_points_nowhere_into_holes_and_keeps_core_commands(self):
-        for variant in ("107t", "107", "108"):
+        for variant in ("107t", "108", "109"):
             img = self.img[variant]
             stub = self.meta[variant]["consoleStubVa"]
             self.assertEqual(img[C.app_offset(stub) : C.app_offset(stub) + 4], C.STUB_BYTES)
@@ -188,7 +203,7 @@ class Images(unittest.TestCase):
             self.assertEqual(changed, 3)
         # help, reset, factory_reset and exit keep their stock handlers
         for h in (0x54FBB, 0x54F83, 0x54FA3, 0x54FC5):
-            words = [struct.unpack_from("<I", self.img["107"], C.app_offset(va + 4))[0] for va in range(C.CONSOLE_TABLE_START, C.CONSOLE_TABLE_END, 8)]
+            words = [struct.unpack_from("<I", self.img["109"], C.app_offset(va + 4))[0] for va in range(C.CONSOLE_TABLE_START, C.CONSOLE_TABLE_END, 8)]
             self.assertIn(h, words)
 
     def test_nothing_outside_the_holes_references_them_but_the_table(self):
@@ -200,7 +215,7 @@ class Images(unittest.TestCase):
             self.assertIn(refs[0][0], table)
 
     def test_recorder_hole_map_is_trap_filled_beyond_the_code(self):
-        img, meta = self.img["107"], self.meta["107"]
+        img, meta = self.img["109"], self.meta["109"]
         total_used = 0
         for (name, s, e, data), info in zip(self._holes(img), meta["holes"]):
             used = info["used"]
@@ -216,11 +231,11 @@ class Images(unittest.TestCase):
 
     def test_recorder_variant_only_adds_the_documented_hooks(self):
         # the sync hook retarget and the 3 extension hooks are the only code changes besides the holes
-        r, t = self.img["107"], self.img["107t"]
+        r, t = self.img["109"], self.img["107t"]
         site = C.app_offset(C.CM_SYNC_HOOK_VA)
         self.assertNotEqual(r[site : site + 4], t[site : site + 4])
         self.assertEqual(t[site : site + 4].hex(), C.CM_SYNC_HOOK_STOCK)
-        self.assertLessEqual(self.meta["107"]["extensionUsedBeforeTail"] - self.meta["v106"]["extensionUsedBeforeTail"], 64)
+        self.assertLessEqual(self.meta["109"]["extensionUsedBeforeTail"] - self.meta["108"]["extensionUsedBeforeTail"], 64)
 
 
 class Recorder(unittest.TestCase):
@@ -229,7 +244,7 @@ class Recorder(unittest.TestCase):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
         stock = B.read_pinned(B.STOCK_PATH)
-        cls.image, cls.meta = B.build(stock, "107")
+        cls.image, cls.meta = B.build(stock, "109")
         cls.sym = cls.meta["clipSymbols"]
         cls.o_bed, cls.o_tail, cls.state_size = state_offsets()
 
@@ -267,7 +282,8 @@ class Recorder(unittest.TestCase):
         self.count += 1
 
     FIELDS = {"clip_flags": 167, "clip_optin": 178, "clip_count": 179, "clip_buf": 180, "clip_last_ms": 184,
-              "clip_prev_snore": 188, "clip_cmd": 189}
+              "clip_prev_snore": 188, "clip_cmd": 189, "clip_dropped": 190, "idle_last8": 24, "sync_cost8": 26}
+    SIZES = {"clip_buf": 4, "clip_last_ms": 4, "idle_last8": 2, "sync_cost8": 2}
 
     def off(self, name):
         if name == "fast_in_bed":
@@ -281,11 +297,11 @@ class Recorder(unittest.TestCase):
 
     def set_state(self, **kw):
         for k, v in kw.items():
-            size = 4 if k in ("clip_buf", "clip_last_ms") else 1
-            self.w8(STATE + self.off(k), (int(v) & 0xFFFFFFFF).to_bytes(size, "little") if size == 4 else bytes([int(v) & 0xFF]))
+            size = self.SIZES.get(k, 1)
+            self.w8(STATE + self.off(k), (int(v) & ((1 << (8 * size)) - 1)).to_bytes(size, "little"))
 
     def get(self, k):
-        size = 4 if k in ("clip_buf", "clip_last_ms") else 1
+        size = self.SIZES.get(k, 1)
         return int.from_bytes(self.u.mem_read(STATE + self.off(k), size), "little")
 
     def _malloc(self, uc):
@@ -364,18 +380,25 @@ class Recorder(unittest.TestCase):
         return s
 
     def record(self, nblocks=56, start_k=0):
+        """Feed the rising edge and enough microphone blocks for `nblocks` wire blocks (two microphone blocks each)."""
         sig = []
         sig += self.feed(start_k, 0)
-        sig += self.feed(start_k, 1)  # rising edge, starts the clip (this block is block 0)
+        sig += self.feed(start_k, 1)  # rising edge, starts the clip (this block is the first half of block 0)
         sig = sig[BLOCK:]
-        for k in range(1, nblocks):
+        for k in range(1, 2 * nblocks):
             sig += self.feed(start_k + k, 1)
         return sig
+
+    @staticmethod
+    def pair_avg(sig):
+        """What the recorder encodes: each pair of microphone samples, shifted to 16 bits, averaged (floor)."""
+        s16 = [max(-32768, min(32767, s >> C.CLIP_SHIFT)) for s in sig]
+        return [(s16[i] + s16[i + 1]) >> 1 for i in range(0, len(s16) - 1, 2)]
 
     def wire(self):
         c = self.get("clip_buf")
         n = struct.unpack("<H", self.u.mem_read(c + 4, 2))[0]
-        return bytes(self.u.mem_read(c + 12, 16 + n * WIRE_BLOCK))
+        return bytes(self.u.mem_read(c + 270, 16 + n * WIRE_BLOCK))
 
     def started(self):
         return self.get("clip_buf") != 0
@@ -385,7 +408,7 @@ class Recorder(unittest.TestCase):
         self.feed(1, 1)
 
     # ---- tests ---------------------------------------------------------
-    def test_clip_decodes_to_tone_with_correct_header(self):
+    def test_clip_decodes_to_pair_averaged_tone_with_correct_header(self):
         self.epoch = 1_700_000_123
         sig = self.record()
         self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
@@ -397,36 +420,60 @@ class Recorder(unittest.TestCase):
         self.assertEqual(body[4:6], bytes([1, 1]))
         self.assertEqual(body[6], C.CLIP_SHIFT)
         self.assertEqual(body[7], 0)
-        self.assertEqual(struct.unpack_from("<HHI", body, 8), (8152, 1200, 1_700_000_123))
+        self.assertEqual(struct.unpack_from("<HHI", body, 8), (4076, 1200, 1_700_000_123))
         hdr, dec, consistent = decode_clip(body)
         self.assertTrue(consistent, "block header states must equal the previous block's end state")
         self.assertEqual(len(dec), 56 * BLOCK)
+        self.assertEqual(len(sig), 2 * len(dec), "two microphone samples per output sample")
+        ref = self.pair_avg(sig)
+        # the same 440 Hz tone without noise, pair-averaged in floating point at the microphone rate
         shift = C.CLIP_SHIFT
-        ref = [max(-32768, min(32767, s >> shift)) for s in sig]
-        clean = [int(2_000_000 * math.sin(2 * math.pi * 440 * i / 8152)) >> shift for i in range(len(sig))]
+        mic = [2_000_000 * math.sin(2 * math.pi * 440 * i / 8152) for i in range(len(sig))]
+        clean = [((mic[i] + mic[i + 1]) / 2) / (1 << shift) for i in range(0, len(mic), 2)]
         def snr(a, b):
             return 10 * math.log10(sum(x * x for x in a) / sum((x - y) ** 2 for x, y in zip(a, b)))
         enc_snr, tone_snr = snr(ref, dec), snr(clean, dec)
-        print(f"SNR decoded vs encoder input {enc_snr:.1f} dB, decoded vs clean 440 Hz tone {tone_snr:.1f} dB")
-        self.assertGreater(enc_snr, 25)
+        print(f"SNR decoded vs encoder input {enc_snr:.1f} dB, decoded vs clean pair-averaged 440 Hz tone {tone_snr:.1f} dB")
+        self.assertGreater(enc_snr, 22)  # 4-bit ADPCM: about 24 dB measured
         self.assertGreater(tone_snr, 20)
         self.assertEqual(hdr["flags"], 0)
+        self.assertEqual(hdr["rate"] * 2, 8152)
+
+    def test_known_input_decodes_to_the_pair_average(self):
+        # +1,000,000 and -1,000,000 alternate around an offset: the pair average is a constant, not either sample
+        offset = 300_000
+        samples = [offset + (1_000_000 if i % 2 == 0 else -1_000_000) for i in range(BLOCK)]
+        self.feed(0, 0, samples=samples)
+        self.feed(0, 1, samples=samples)
+        for _ in range(3):
+            self.feed(0, 1, samples=samples)
+        self.u.mem_write(WIFIM, b"\x02")
+        self.feed(0, 1, samples=samples)
+        body = self.wire()
+        self.assertEqual(len(body), 16 + 2 * WIRE_BLOCK)
+        _hdr, dec, ok = decode_clip(body)
+        self.assertTrue(ok)
+        want = ((offset + 1_000_000) >> C.CLIP_SHIFT) + ((offset - 1_000_000) >> C.CLIP_SHIFT) >> 1
+        self.assertEqual(want, 1171)
+        self.assertTrue(all(abs(d - want) <= 40 for d in dec[200:]), (min(dec[200:]), max(dec[200:])))
+        # an encoder that kept every sample would decode to +-3000 around the offset
+        self.assertLess(max(dec[200:]) - min(dec[200:]), 80)
 
     def test_encoder_is_bit_exact_with_reference_ima(self):
         sig = self.record(nblocks=2)
         self.u.mem_write(WIFIM, b"\x02")  # finish the clip after exactly two blocks
-        self.feed(2, 1)
+        self.feed(4, 1)
         body = self.wire()
         _hdr, dec, _ = decode_clip(body)
-        # an independent reference encoder run on the same samples must produce the same bytes
-        pred, idx = max(-32768, min(32767, sig[0] >> C.CLIP_SHIFT)), 0
+        # an independent reference encoder run on the same pair-averaged samples must produce the same bytes
+        avg = self.pair_avg(sig)
+        pred, idx = avg[0], 0
         out = bytearray()
         for b in range(2):
             out += struct.pack("<hBB", pred, idx, 0)
             for i in range(0, BLOCK, 2):
                 codes = []
-                for s24 in sig[b * BLOCK + i : b * BLOCK + i + 2]:
-                    s = max(-32768, min(32767, s24 >> C.CLIP_SHIFT))
+                for s in avg[b * BLOCK + i : b * BLOCK + i + 2]:
                     step, diff, code = STEP[idx], s - pred, 0
                     if diff < 0:
                         code, diff = 8, -diff
@@ -456,7 +503,7 @@ class Recorder(unittest.TestCase):
         blocked("wifi up", lambda: self.w8(WIFIM, b"\x02"))
         blocked("wifi standby", lambda: self.w8(WIFIM, b"\x04"))
         blocked("mic tail blanking", lambda: self.set_state(mic_tail_blocks=3))
-        blocked("heap too low", lambda: self.w8(HEAP_FREE, struct.pack("<I", CLIP_BYTES + C.CLIP_HEAP_MARGIN - 1)))
+        blocked("heap too low for the minimum clip", lambda: self.w8(HEAP_FREE, struct.pack("<I", heap_for(MIN_BLOCKS) - 1)))
         blocked("within 10 minutes", lambda: self.set_state(clip_flags=7, clip_last_ms=self.now - 599_999, clip_count=1))
         blocked("7th clip", lambda: self.set_state(clip_flags=7, clip_last_ms=self.now - 3_600_000, clip_count=6))
         # control: the same set-up with every gate satisfied records
@@ -474,6 +521,87 @@ class Recorder(unittest.TestCase):
         self.edge()
         self.assertTrue(self.started())
         self.assertEqual(self.get("clip_count"), 1)
+
+    def set_heap(self, free, low=None):
+        self.w8(HEAP_FREE, struct.pack("<I", free))
+        if low is not None:
+            self.w8(HEAP_MIN, struct.pack("<I", low))
+
+    def blocks_for_heap(self, free, **state):
+        """Start a clip at this free heap; return (blocks it allocated for, malloc sizes), or (0, []) if it did not start."""
+        self.setUp()
+        self.set_state(**state)
+        self.set_heap(free)
+        self.edge()
+        if not self.started():
+            self.assertEqual(self.malloc_calls, [], f"nothing may be allocated at {free} free")
+            return 0, []
+        size = self.malloc_calls[0]
+        self.assertEqual((size - CLIP_FIXED) % WIRE_BLOCK, 0, size)
+        return (size - CLIP_FIXED) // WIRE_BLOCK, list(self.malloc_calls)
+
+    def test_clip_length_follows_the_free_heap(self):
+        # measured idle heap of the left mat on build 108: 24,152 B (lowest sample 24,056 B).
+        # kept free: 11,264 reserve + 4,096 margin + 286 fixed bytes + 8 allocator header = 15,654 B,
+        # leaving 8,498 B = 14 blocks (8,456 B) at 24,152 and 8,402 B = 13 blocks (7,852 B) at 24,056.
+        self.assertEqual(self.blocks_for_heap(24_152)[0], 14)
+        self.assertEqual(self.blocks_for_heap(24_056)[0], 13)
+        self.assertEqual(self.blocks_for_heap(100_000)[0], MAX_BLOCKS)
+        self.assertEqual(self.blocks_for_heap(heap_for(MAX_BLOCKS))[0], MAX_BLOCKS)
+        self.assertEqual(self.blocks_for_heap(heap_for(MAX_BLOCKS) - 1)[0], MAX_BLOCKS - 1)
+        self.assertEqual(self.blocks_for_heap(heap_for(MIN_BLOCKS))[0], MIN_BLOCKS)
+        self.assertEqual(self.blocks_for_heap(heap_for(MIN_BLOCKS) - 1), (0, []))
+        self.assertEqual(self.blocks_for_heap(0), (0, []))
+        self.assertEqual(self.blocks_for_heap(1000), (0, []), "a heap below the keep-free sum must not wrap around")
+        # 14 blocks of 1,200 samples at 4,076 Hz: 4.1 s (13 blocks: 3.8 s)
+        self.assertAlmostEqual(14 * 1200 / 4076, 4.12, places=2)
+
+    def test_allocation_is_exactly_what_the_chosen_blocks_need(self):
+        for blocks in (8, 13, 14, 30, 56):
+            n, sizes = self.blocks_for_heap(heap_for(blocks))
+            self.assertEqual((n, sizes), (blocks, [alloc_for(blocks)]))
+            # reply buffer and 14 bookkeeping bytes in front, then the 16-byte header and whole blocks
+            self.assertEqual(alloc_for(blocks), 270 + 16 + blocks * 604)
+            for k in range(2, 2 * blocks + 1):  # the start block was the first half of block 0
+                self.feed(k, 1)
+            self.assertEqual(len(self.wire()), 16 + blocks * 604)
+            self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
+            self.assertEqual(self.malloc_calls, [alloc_for(blocks)], "one allocation, sized for the blocks")
+
+    def test_the_clip_stops_at_its_allocation(self):
+        n, _ = self.blocks_for_heap(heap_for(9))
+        self.assertEqual(n, 9)
+        for k in range(2, 2 * 9 + 10):
+            self.feed(k, 1)
+        self.assertEqual(len(self.wire()), 16 + 9 * 604)
+        self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)], "finished once")
+
+    def test_measured_sync_cost_raises_the_reserve_and_the_floor_never_drops(self):
+        # reserve = max(11,264, measured): a small measured cost changes nothing
+        for cost8 in (0, 100, 11_264 // 8):
+            self.assertEqual(self.blocks_for_heap(24_152, sync_cost8=cost8)[0], 14, cost8)
+        # a larger one takes whole blocks away: reserve 13,000 B leaves 6,762 B, 11 blocks instead of 14
+        self.assertEqual(self.blocks_for_heap(24_152, sync_cost8=13_000 // 8)[0], 11)
+        self.assertEqual(self.blocks_for_heap(heap_for(20, reserve=13_000), sync_cost8=13_000 // 8)[0], 20)
+        self.assertEqual(self.blocks_for_heap(heap_for(MIN_BLOCKS, reserve=13_000) - 1, sync_cost8=13_000 // 8)[0], 0)
+        # the cost of the worst moment measured so far (10,968 B) is below the floor
+        self.assertEqual(self.blocks_for_heap(24_152, sync_cost8=10_968 // 8)[0], 14)
+
+    def test_starting_a_clip_restarts_the_allocator_low_water_mark(self):
+        self.set_state(idle_last8=24_152 // 8)
+        self.set_heap(24_152, low=13_184)
+        # the stub allocator does not move the free counter: lower it as the real one would
+        def malloc(uc):
+            n = uc.reg_read(UC_ARM_REG_R0)
+            self.malloc_calls.append(n)
+            self.u.mem_write(HEAP_FREE, struct.pack("<I", 24_152 - n - 8))
+            return ARENA
+        self.am.stub_return(0x49D10, malloc)
+        self.edge()
+        self.assertTrue(self.started())
+        free = struct.unpack("<I", self.u.mem_read(HEAP_FREE, 4))[0]
+        self.assertEqual(struct.unpack("<I", self.u.mem_read(HEAP_MIN, 4))[0], free)
+        self.assertEqual(self.get("idle_last8"), free >> 3)
 
     def test_six_clips_then_blocked_through_the_real_flow(self):
         for n in range(7):
@@ -560,6 +688,25 @@ class Recorder(unittest.TestCase):
         self.assertEqual(len(self.wire()), 16 + 3 * WIRE_BLOCK)
         self.assertEqual(self.wire()[7], 1)
 
+    def test_an_unfinished_block_is_not_sent(self):
+        self.record(nblocks=3)
+        self.feed(6, 1)  # first half of block 3
+        self.u.mem_write(WIFIM, b"\x02")
+        self.feed(7, 1)
+        body = self.wire()
+        self.assertEqual(len(body), 16 + 3 * WIRE_BLOCK)
+        self.assertEqual(body[7], 1)
+        self.assertTrue(decode_clip(body)[2])
+
+    def test_abort_inside_the_first_block_leaves_nothing_to_send(self):
+        self.edge()  # first half of block 0
+        self.assertTrue(self.started())
+        self.u.mem_write(WIFIM, b"\x02")
+        self.feed(2, 1)
+        self.assertFalse(self.started())
+        self.assertEqual(self.free_calls, [ARENA])
+        self.assertEqual(self.pushes, [])
+
     def test_upload_streams_exactly_the_stored_bytes_and_frees_on_status_zero(self):
         self.record()
         stored = self.wire()
@@ -600,6 +747,51 @@ class Recorder(unittest.TestCase):
         self.call("yow_clip_sync")
         self.assertEqual(self.posts, [])
         self.assertTrue(self.started())
+
+    def held_clip(self, blocks=8):
+        """A finished clip of `blocks` blocks waiting for the upload; the mute item reads clear."""
+        n, _ = self.blocks_for_heap(heap_for(blocks))
+        self.assertEqual(n, blocks)
+        for k in range(2, 2 * blocks + 1):
+            self.feed(k, 1)
+        self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
+        self.db[0xF4] = b"\x00"
+        return self.wire()
+
+    def test_sync_start_drops_a_held_clip_when_free_heap_is_under_the_margin(self):
+        # the line is the 4,096 B margin itself, whatever reserve was measured
+        for free, cost8 in (
+            (C.CLIP_HEAP_MARGIN - 1, 0),
+            (C.CLIP_HEAP_MARGIN, 0),
+            (C.CLIP_HEAP_MARGIN - 1, 13_000 // 8),
+            (C.CLIP_HEAP_MARGIN, 13_000 // 8),
+            (2_000, 0),
+            (RESERVE_MIN, 0),
+        ):
+            stored = self.held_clip()
+            self.set_state(sync_cost8=cost8)
+            self.set_heap(free)
+            self.call("yow_clip_sync_hook", 0x1FFF3750)
+            self.assertEqual(self.mask_calls, [0x1FFF3750], "the stock mask getter still runs")
+            if free < C.CLIP_HEAP_MARGIN:
+                self.assertEqual(self.posts, [], (free, cost8))
+                self.assertEqual(self.free_calls, [ARENA], (free, cost8))
+                self.assertEqual((self.get("clip_buf"), self.get("clip_dropped")), (0, 1), (free, cost8))
+                self.call("yow_clip_sync_hook", 0x1FFF3750)  # never retried
+                self.assertEqual((self.posts, self.free_calls), ([], [ARENA]))
+            else:
+                self.assertEqual(len(self.posts), 1, (free, cost8))
+                self.assertEqual(b"".join(self.body_chunks), stored)
+                self.assertEqual(self.get("clip_dropped"), 0)
+
+    def test_a_clip_still_recording_is_not_touched_by_the_sync_drop(self):
+        self.blocks_for_heap(heap_for(8))
+        self.feed(2, 1)
+        self.db[0xF4] = b"\x00"
+        self.set_heap(100)
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertTrue(self.started())
+        self.assertEqual((self.free_calls, self.get("clip_dropped")), ([], 0))
 
     def test_sync_hook_calls_stock_mask_getter_then_runs_sync(self):
         self.call("yow_clip_sync_hook", 0x1FFF3750)
@@ -695,7 +887,7 @@ class Recorder(unittest.TestCase):
         self.setUp()
         self.feed(0, 0, track=True)
         print(f"idle block (no clip): {self.count} instructions")
-        print(f"RAM: clip block {CLIP_BYTES} B heap while recording or waiting; recorder static RAM 0 B (YOW slot already reserved)")
+        print(f"RAM: clip block {CLIP_BYTES} B at most (heap, while recording or waiting; {alloc_for(MIN_BLOCKS)} B at least); recorder static RAM 0 B (YOW slot already reserved)")
         self.assertEqual(self.state_size, 192)
 
     def test_recorder_does_not_use_libc_or_ram_sections(self):
@@ -703,8 +895,10 @@ class Recorder(unittest.TestCase):
         self.assertTrue(all(v for v in self.meta["clipSymbols"].values()))
 
 
-class IdleHeap(unittest.TestCase):
-    """v108: free heap sampled per microphone block while Wi-Fi is down, reported as fi/mi in the asleep/awake body."""
+class MicBench(unittest.TestCase):
+    """Harness: whole microphone blocks and asleep/awake event bodies through the real hooks of one image variant."""
+
+    VARIANT = "108"
 
     LAST, MIN = STATE + 180, STATE + 184
     EV, OUT = 0x1FFF9000, 0x1FFF9100
@@ -715,7 +909,7 @@ class IdleHeap(unittest.TestCase):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
         cls.stock = B.read_pinned(B.STOCK_PATH)
-        cls.image, cls.meta = B.build(cls.stock, "108")
+        cls.image, cls.meta = B.build(cls.stock, cls.VARIANT)
         cls.o_bed, cls.o_tail, cls.state_size = state_offsets()
 
     def setUp(self):
@@ -784,6 +978,10 @@ class IdleHeap(unittest.TestCase):
         self.assertEqual(n, 256)
         self.assertLess(len(text), n, "body must fit with its terminator")
         return text
+
+
+class IdleHeap(MicBench):
+    """v108: free heap sampled per microphone block while Wi-Fi is down, reported as fi/mi in the asleep/awake body."""
 
     def test_state_is_the_two_recorder_words_and_starts_empty(self):
         self.assertEqual(self.state_size, 192)
@@ -896,6 +1094,118 @@ class IdleHeap(unittest.TestCase):
         )
         self.assertEqual(len(request), 113)
         self.assertLessEqual(len(request) + len(encoded), 254)
+
+
+class SyncCost(MicBench):
+    """v109: every idle sample also measures the largest sync cost and restarts the allocator's low-water mark."""
+
+    VARIANT = "109"
+
+    def idle(self):
+        """(last idle sample, largest sync cost) in bytes, as the state holds them (units of 8 bytes)."""
+        return (
+            struct.unpack("<H", self.u.mem_read(STATE + 24, 2))[0] << 3,
+            struct.unpack("<H", self.u.mem_read(STATE + 26, 2))[0] << 3,
+        )
+
+    def low(self):
+        return self.u32(HEAP_MIN)
+
+    def test_state_starts_empty_and_the_first_sample_never_counts_the_boot_dip(self):
+        self.assertEqual(self.state_size, 192)
+        self.mic()
+        self.assertEqual((self.u32(STATE), self.idle()), (MAGIC, (0, 0)))
+        # the allocator's boot-time low-water mark (13,184 B on the left mat) is not a sync cost
+        self.set_heap(24_152, 13_184)
+        self.mic(wifim=0)
+        self.assertEqual(self.idle(), (24_152, 0))
+        self.assertEqual(self.low(), 24_152, "the low-water mark restarts from the idle sample")
+
+    def test_cost_follows_a_simulated_sync_dip_and_only_the_largest_is_kept(self):
+        self.set_heap(24_152, 24_152)
+        self.mic(wifim=0)
+        # a sync: the free heap fell to 13,184 B and recovered; the allocator remembered the low point
+        self.set_heap(24_152, 13_184)
+        self.mic()
+        self.assertEqual(self.idle(), (24_152, 10_968))
+        self.assertEqual(self.low(), 24_152)
+        # a quiet minute: no dip, the cost stays
+        self.mic(heap=24_152)
+        self.assertEqual(self.idle(), (24_152, 10_968))
+        # a smaller dip does not lower it
+        self.set_heap(24_152, 20_000)
+        self.mic()
+        self.assertEqual(self.idle(), (24_152, 10_968))
+        # a larger one raises it, measured from the previous sample (24,152), not the current one
+        self.set_heap(24_000, 9_000)
+        self.mic()
+        self.assertEqual(self.idle(), (24_000, 15_152))
+        self.assertEqual(self.low(), 24_000)
+
+    def test_cost_is_rounded_up_to_8_bytes_and_a_low_mark_above_the_sample_is_no_cost(self):
+        self.set_heap(24_152, 24_152)
+        self.mic(wifim=0)
+        self.set_heap(24_152, 24_150)
+        self.mic()
+        self.assertEqual(self.idle()[1], 8)
+        self.set_heap(24_152, 30_000)
+        self.mic()
+        self.assertEqual(self.idle()[1], 8)
+
+    def test_nothing_is_measured_or_rewritten_while_wifi_is_up_or_blanked(self):
+        self.set_heap(24_152, 24_152)
+        self.mic(wifim=0)
+        for wifim in (2, 3, 4):
+            self.set_heap(12_000, 11_000)
+            self.mic(wifim=wifim)
+            self.assertEqual((self.idle(), self.low()), ((24_152, 0), 11_000), wifim)
+        self.mic(wifim=4, in_bed=1)  # arms the blanking tail
+        for _ in range(20):
+            self.mic(wifim=0)
+            self.assertEqual((self.idle(), self.low()), ((24_152, 0), 11_000))
+        self.mic(wifim=0)
+        self.assertEqual(self.idle(), (12_000, 24_152 - 11_000))
+
+    def test_other_state_is_untouched_by_the_measurement(self):
+        self.mic(wifim=0, heap=30_000)
+        before = bytes(self.u.mem_read(STATE, 0xC0))
+        self.set_heap(29_000, 20_000)
+        self.mic()
+        after = bytes(self.u.mem_read(STATE, 0xC0))
+        diff = [i for i in range(0xC0) if before[i] != after[i]]
+        self.assertTrue(set(diff) <= {176} | set(range(24, 28)), diff)  # 176 = peak window counter
+
+    def test_event_body_carries_fi_and_sc_and_the_since_last_sample_minimum(self):
+        self.set_heap(22_592, 12_928)
+        self.assertEqual(self.body(self.ASLEEP, 5, 6), '{"a":5,"w":6,"hf":22592,"hm":12928,"mp":0,"fi":0,"sc":0}')
+        self.set_heap(24_152, 24_152)
+        self.mic(wifim=0)
+        self.set_heap(24_152, 13_184)
+        self.mic()
+        self.set_heap(22_856, 22_856)
+        self.assertEqual(
+            self.body(self.ASLEEP, 744, 301),
+            '{"a":744,"w":301,"hf":22856,"hm":22856,"mp":0,"fi":24152,"sc":10968}',
+        )
+
+    def test_longest_body_still_fits_the_buffer_and_the_whole_request(self):
+        self.mic(wifim=0, heap=94808, samples=[8388608] + [0] * 1199)
+        self.set_heap(94808, 0)
+        self.mic()
+        self.set_heap(94808, 94808)
+        text = self.body(self.ASLEEP, 1024, 1024)
+        self.assertEqual(text, '{"a":1024,"w":1024,"hf":94808,"hm":94808,"mp":8388608,"fi":94808,"sc":94808}')
+        self.assertEqual(len(text), 76)
+        self.u.mem_write(self.OUT, text.encode() + b"\0")
+        self.u.reg_write(UC_ARM_REG_SP, B.STACK)
+        self.u.reg_write(UC_ARM_REG_R0, self.OUT)
+        self.u.reg_write(UC_ARM_REG_R1, 0xFF)
+        self.u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        self.am.stop_addrs = {B.STOP}
+        self.u.emu_start(0x312BC | 1, B.STOP, count=200000)
+        encoded = self.u.mem_read(self.OUT, self.u.reg_read(UC_ARM_REG_R0))
+        self.assertEqual(len(encoded), 134)
+        self.assertLessEqual(113 + len(encoded), 254)  # sc takes the place of mi: same worst case as 108
 
 
 if __name__ == "__main__":

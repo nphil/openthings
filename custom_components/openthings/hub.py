@@ -200,9 +200,11 @@ _PUSH_EVIDENCE_FIELDS: tuple[tuple[str, str, float | None], ...] = (
     ("mp", "mic_peak", None),
     ("fi", "heap_idle_free", None),
     ("mi", "heap_idle_min", None),
+    ("sc", "heap_sync_cost", None),
 )
-# Firmware 108 sends these as 0 until it has taken a first sample with Wi-Fi down.
-_PUSH_EVIDENCE_ZERO_MEANS_UNSET = frozenset({"heap_idle_free", "heap_idle_min"})
+# Firmware 108 and 109 send these as 0 until they have taken a first sample with Wi-Fi down
+# (109 sends sc instead of mi: sc is the largest sync cost measured so far, 0 until one was seen).
+_PUSH_EVIDENCE_ZERO_MEANS_UNSET = frozenset({"heap_idle_free", "heap_idle_min", "heap_sync_cost"})
 
 # Pushes kept per mat: a few nights of asleep/awake events.
 SLEEP_PUSH_EVIDENCE_KEEP = 48
