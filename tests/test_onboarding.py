@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from custom_components.openthings import async_unload_entry
 from custom_components.openthings import ble_ota as ble_mod
 from custom_components.openthings import onboarding as onb_mod
-from custom_components.openthings.ble_ota import BleAuthRequiredError
+from custom_components.openthings.ble_ota import BleAuthRequiredError, BleChannelNotFoundError
 from custom_components.openthings.const import (
     BED_SIDE_LEFT,
     BED_SIDE_RIGHT,
@@ -90,11 +90,8 @@ class _FakeDevReg:
         self.mapping = mapping or {}
         self.updated: list[tuple[str, str | None]] = []
 
-    def async_get_device(self, identifiers: set[tuple[str, str]]) -> Any:
-        for _dom, ident in identifiers:
-            if ident in self.mapping:
-                return self.mapping[ident]
-        return None
+    def async_get_devices(self, identifiers: set[tuple[str, str]]) -> list[Any]:
+        return [self.mapping[ident] for _dom, ident in identifiers if ident in self.mapping]
 
     def async_update_device(self, dev_id: str, area_id: str | None = None) -> None:
         self.updated.append((dev_id, area_id))
@@ -180,6 +177,21 @@ def test_discover_candidates_unpacks_dict_and_error_classification(tmp_path: Pat
     assert classify_onboarding_error(RuntimeError("wrong password"))[0] == "wifi_failed"
     assert classify_onboarding_error(RuntimeError("SSID not found"))[0] == "ap_not_found"
     assert classify_onboarding_error(asyncio.CancelledError())[0] == "cancelled"
+
+    # Each cause gets its own answer; none of these is an account-key problem.
+    missing = BleChannelNotFoundError("AA:BB:CC:00:00:20", ["00000099-5749-5448-003f-000000000000"])
+    code, message, advice = classify_onboarding_error(missing, "preflight")
+    assert code == "ble_channel_missing"
+    assert "00000099" not in message and "00000099-5749-5448-003f-000000000000" in str(missing)
+    assert "Resetting the mat will not help" in advice
+    not_in_range = RuntimeError(
+        "Bluetooth connection to AA:BB:CC:00:00:20 failed: Device with address AA:BB:CC:00:00:20 was not found"
+    )
+    assert classify_onboarding_error(not_in_range, "preflight")[0] == "ble_timeout"
+    assert classify_onboarding_error(TimeoutError(), "flashing")[0] == "ble_timeout"
+    assert classify_onboarding_error(RuntimeError("Wi-Fi error (AUTH_ERR)"))[0] == "wifi_failed"
+    assert classify_onboarding_error(RuntimeError("Device SHA-1 mutual auth mismatch"))[0] == "auth_rejected"
+    assert classify_onboarding_error(onb_mod.FirmwareBuildError("Firmware recipe is damaged"))[0] == "firmware_missing"
     assert is_custom_firmware_ready(6201, 103) is False
     assert is_custom_firmware_ready(100, 103) is False
     assert is_custom_firmware_ready(103, 103) is True

@@ -30,7 +30,7 @@ from custom_components.openthings.ble_ota import (
     tlv_encode,
     wpp_encode,
 )
-from custom_components.openthings.const import WPP_CHAR_UUID
+from custom_components.openthings.const import WPP_CHAR_UUIDS
 
 
 class _FakeOtaClient:
@@ -118,7 +118,7 @@ def test_pipelined_ota_and_post_0403_self_disconnect_wait() -> None:
     async def _run() -> None:
         # 50 chunks (~9 KB) tests multiple 15-pkt batches plus partial tail packet
         image = bytes((i % 251 for i in range(9012)))
-        stream = WppStream(None, WPP_CHAR_UUID, use_response=False)
+        stream = WppStream(None, WPP_CHAR_UUIDS[0], use_response=False)
         client = _FakeOtaClient(stream, len(image))
         stream.client = client
 
@@ -278,7 +278,7 @@ def test_wifi_tlv_codecs_and_reply_states() -> None:
 
 def test_wifi_scan_and_configure_on_stream() -> None:
     async def _run() -> None:
-        stream = WppStream(None, WPP_CHAR_UUID, use_response=True)
+        stream = WppStream(None, WPP_CHAR_UUIDS[0], use_response=True)
         client = _FakeWifiClient(stream)
         stream.client = client
 

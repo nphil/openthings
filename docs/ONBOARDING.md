@@ -1,16 +1,54 @@
 # Onboarding Guide
 
-OpenThings provides a frictionless Bluetooth onboarding wizard directly inside the Sleep Card UI (`+ Add Mat`) so adding your first or second sleep mat takes a couple of minutes without CLI tools.
+Adding a sleep mat is done in the browser, from the OpenThings Sleep Card. No command line, nothing to build. Plan about 15 minutes for the first mat.
 
-## 1. Prerequisites
+## 1. What You Need
 
-> **Tested Hardware Scope:** End-to-end BLE onboarding, automated custom firmware flashing (`v103` to `v105`), and local HTTPS sync have been **tested and verified only on Withings Sleep / Sleep Analyzer (`WSM02`, model `63`, Bootloader 6)** hardware.
+- **A Withings Sleep or Sleep Analyzer** (`WSM02`). This is the only hardware the whole path has been tested on. These mats exist with two Bluetooth layouts; OpenThings finds the right one by itself (the second layout is supported on a user's report, not tested on the project's own mats).
+- **Bluetooth near the mat**: a Bluetooth adapter on the Home Assistant machine, or an ESPHome Bluetooth proxy (with `active: true`) in the same room.
+- **2.4 GHz Wi-Fi**: the mat cannot use a 5 GHz-only network.
+- **The mat must be able to reach Home Assistant** on ports `8445` (HTTPS) and `8085` (HTTP). With Home Assistant Container/Docker use `network_mode: host` or publish both ports.
+- **Internet access once**: Home Assistant downloads the mat's original firmware from Withings (about 0.9 MB) and prepares the OpenThings firmware from it. There is nothing to build or upload. See [How the Firmware Is Prepared and Updated](#how-the-firmware-is-prepared-and-updated).
 
-- **Home Assistant Bluetooth Integration**: Built-in/USB Bluetooth adapter configured in Home Assistant, or an optional ESPHome Bluetooth Proxy (`active: true`) within room range of the mat.
-- **2.4 GHz Wi-Fi SSID**: Withings WSM02 hardware only supports 2.4 GHz 802.11b/g/n networks (do not select a 5 GHz-only SSID).
-- **Local Network Reachability**: Your Home Assistant LAN IP and ports `8445` (HTTPS) / `8085` (HTTP) must be reachable from the mat's Wi-Fi subnet (if using Home Assistant Container/Docker, use `network_mode: host` or publish both ports).
-- **Custom Firmware Image**: prepared automatically. The first time it is needed, Home Assistant downloads the original v6201 image from the Withings firmware server (about 0.9 MB, needs internet once), applies the OpenThings patch and checks the result against a pinned SHA-256. Nothing to build or upload. Mats already running the custom firmware skip flashing. See [Firmware Status](#firmware-status) for what each build adds and how far it has been tested.
-  Only needed when flashing a stock mat for the first time (mats already running the custom firmware skip flashing automatically). `v105` is the current image; `v104` and `v103` builds are still accepted. See [Firmware Status](#firmware-status) for what each build adds and how far it has been tested.
+## 2. Set Up a Mat
+
+1. **Reset the mat** (recommended): with the mat plugged in, hold the small reset hole on its side for **5 seconds** with a paperclip until the light blinks. A factory-new mat needs no reset. To keep an existing Withings pairing instead, see [Keeping the Withings Pairing](#keeping-the-withings-pairing).
+2. On the OpenThings Sleep Card click **+ Add Mat** (or the empty side of a bed). The setup wizard opens with five steps.
+3. **Find mat**: choose your mat from the list. Not listed? Click **Rescan**, and check that the mat is powered and close to the Bluetooth adapter or proxy.
+4. **Check mat**: OpenThings connects over Bluetooth and reads the mat's model and firmware. This takes up to half a minute. If the mat is still linked to a Withings account, the wizard says so and offers the reset (step 1) or the key.
+5. **Bed and Wi-Fi**: name the mat, choose its bed (a bed of its own, or the left or right side of a bed that already has a mat), the person and the room, then pick your 2.4 GHz network and type its password. Click **Start setup**.
+6. **Install**: the wizard works through its checklist by itself: Bluetooth link, firmware prepared, firmware running on the mat, Wi-Fi set up, added to Home Assistant, first data received. Sending the firmware over Bluetooth is the long part. Keep the mat plugged in; there is nothing to do unless a message appears.
+7. **Done**: the mat is on the card and its entities exist. Sleep data appears after the first night.
+
+### If Setup Stops
+
+- The wizard names what went wrong and what to do next. **Retry from where it stopped** keeps the steps that are finished: a firmware that is already on the mat is not sent again, and a Wi-Fi typo can be corrected in place.
+- **Copy report for GitHub** is on every step and next to every error. It shows a text with the versions, the mat's model and firmware, the step and error, the mat's Bluetooth services and the newest OpenThings log entries, with addresses, names and keys already removed. Click **Copy**, then **Open GitHub issue**, and paste it. Details: [Troubleshooting, Reporting a Problem](TROUBLESHOOTING.md#reporting-a-problem).
+- Common causes are listed in the [Troubleshooting Guide](TROUBLESHOOTING.md).
+
+### Keeping the Withings Pairing
+
+If you do not want to reset the mat, choose **Option B** in **Check mat** and paste the mat's 32-character key (`kl_secret`, the private password the mat shares with its Withings account). OpenThings then installs the firmware over the authenticated link and stops once at **"Unplug and replug the Sleep Mat USB power"**: pull the USB cable for 3 seconds, plug it back in and click **I replugged it, continue**. Your existing credentials are kept.
+
+### What the Wizard Does to the Mat
+
+For a reset or new mat: it probes the mat in factory mode (`NOAUTH`), reads its hardware `secret` over Bluetooth (`WPP 0x0101`), sends the firmware (`0x0401` to `0x0403`), and the mat restarts into it with no replugging. It then writes the Home Assistant address (`WPP 0x0170`) and the Wi-Fi details (`WPP 0x0103`), checks that Wi-Fi was saved, creates a fresh local `kl_secret` (`WPP 0x0134`), ends factory mode (`WPP 0x0113`) and restarts the mat (`WPP 0x0151`).
+
+## 3. Shared Bed vs Separate Bed
+
+In the **Bed and Wi-Fi** step:
+- **Same bed (Shared Left/Right)**: Links the new mat to an existing bed (`bed_id` / `bed_name`), sets `bed_side` (`left` or `right`), automatically updates a `single` partner to the opposite side without touching the partner's secrets or entity IDs, copies the Home Assistant Area, and automatically unlocks the shared-bed **`Anyone in bed`**, **`Both in bed`**, **`Anyone asleep`** and **`Both asleep`** binary sensors.
+- **Separate bed (Standalone)**: Creates an independent `single` bed entry suitable for another room.
+
+You can move any mat later in **Settings** (the gear on the card) **> Bed & Display**.
+
+## 4. Importing Historical Withings Sleep Data
+
+Open **Import** on the Sleep Card header (or **Settings > Backup & Import**):
+- **From HA Withings Integration**: If you already configured the native Home Assistant `withings` cloud integration (or still have its historical Recorder statistics), choose **Cloud API + Recorder** or **Recorder history only**, click **Preview (Dry Run)** to inspect date spans and matched entities, then click **Import Statistics**.
+- **From Withings Export File**: Upload your official Withings GDPR `.zip` archive (supporting `sleep.csv` plus minute-by-minute `raw_bed_*.csv`), standalone `sleep.csv`, or JSON summary file.
+
+## 5. Firmware
 
 ### Firmware Status
 
@@ -47,7 +85,7 @@ To install a build that is not the recommended one (an experimental build that s
 
 Rules built in: it never installs by itself; it refuses while anyone is in that bed (either side of a shared bed), because the mat reboots; only the recommended build is offered, and a mat on a newer experimental build is never offered a downgrade. Update one mat first and watch a night before doing the next.
 
-If a firmware ever boots but cannot reach Home Assistant, it cannot be replaced over Wi-Fi: recover with the Bluetooth setup wizard after a 5-second pinhole reset (Path A below).
+If a firmware ever boots but cannot reach Home Assistant, it cannot be replaced over Wi-Fi: recover with the Bluetooth setup wizard after a 5-second pinhole reset ([Set Up a Mat](#2-set-up-a-mat)).
 
 ### Building or Modifying the Firmware Yourself (optional)
 
@@ -59,39 +97,10 @@ python3 firmware/wsm02_v105/build.py \
   --output /path/to/wsm02_yow_105.bin
 ```
 
-Give Home Assistant your own image by clicking **Upload .bin** in Step 1 (**Find Mat**) of the setup wizard (admin only; `POST /api/openthings/upload_firmware`, multipart field `file`), or copy it into `<ha_config>/openthings_firmware/`. A local image at or above the recommended version is used instead of the automatic one. To send a specific image to a mat that is already set up, call `openthings.stage_wifi_ota` with the mat's `mac`, `firmware_path` (a file name inside `openthings_firmware/` is enough) and its `sha256`; do it with the bed empty.
+Give Home Assistant your own image under **Advanced: use your own firmware file** in the first step (**Find mat**) of the setup wizard (admin only; `POST /api/openthings/upload_firmware`, multipart field `file`), or copy it into `<ha_config>/openthings_firmware/`. A local image at or above the recommended version is used instead of the automatic one. To send a specific image to a mat that is already set up, call `openthings.stage_wifi_ota` with the mat's `mac`, `firmware_path` (a file name inside `openthings_firmware/` is enough) and its `sha256`; do it with the bed empty.
 
 You can also verify the patch against the included ARM Unicorn emulator suite (also needs `unicorn`):
 
 ```bash
 WSM02_STOCK_PATH=/path/to/wsm02_6201_stock.bin python3 firmware/wsm02_v105/test_v105.py
 ```
-
-## 2. Two Onboarding Paths
-
-Click **+ Add Mat** on the OpenThings Sleep Card header (or click an empty `+ Pair Side` slot on a King bed card):
-
-### Path A: Factory-New or 5-Second Pinhole Reset (Recommended)
-1. Hold the mat's side reset pinhole with a paperclip for **5 seconds** until the LED blinks (or plug in a factory-new mat).
-2. Select the mat in **Find Mat**. OpenThings probes in `NOAUTH` factory mode, reads its hardware `secret` over BLE (`WPP 0x0101`), flashes the custom firmware image (`0x0401..0x0403`), and lets the mat automatically reboot right back into `NOAUTH` with **zero USB replugging**.
-3. Choose bed placement & enter Wi-Fi credentials. OpenThings writes your hub host (`WPP 0x0170`) and Wi-Fi (`WPP 0x0103`), verifies Wi-Fi saved cleanly, generates a fresh local `kl_secret` (`WPP 0x0134`), clears factory mode (`WPP 0x0113`), and reboots (`WPP 0x0151`).
-
-### Path B: Already-Paired Mat (Keep Existing Pairing)
-If you prefer not to reset the mat:
-1. Select Option B during Pre-flight and paste the mat's 32-char hex `kl_secret`.
-2. OpenThings flashes the custom firmware image over authenticated BLE and pauses at a clear **"Unplug and replug USB power"** checkpoint.
-3. Power-cycle the mat, click **Continue**, and OpenThings finishes provisioning without wiping your existing credentials.
-
-## 3. Shared King Bed vs Separate Bed
-
-During **Placement & Wi-Fi**:
-- **Same bed (Shared Left/Right)**: Links the new mat to an existing bed (`bed_id` / `bed_name`), sets `bed_side` (`left` or `right`), automatically updates a `single` partner to the opposite side without touching the partner's secrets or entity IDs, copies the Home Assistant Area, and automatically unlocks the shared-bed **`Anyone in bed`**, **`Both in bed`**, **`Anyone asleep`** and **`Both asleep`** binary sensors.
-- **Separate bed (Standalone)**: Creates an independent `single` bed entry suitable for another room.
-
-You can rearrange any mat later inside **Settings > Bed & Area**.
-
-## 4. Importing Historical Withings Sleep Data
-
-Open **Import** on the Sleep Card header (or **Settings > Import Withings**):
-- **From HA Withings Integration**: If you already configured the native Home Assistant `withings` cloud integration (or still have its historical Recorder statistics), choose **Cloud API + Recorder** or **Recorder history only**, click **Preview (Dry Run)** to inspect date spans and matched entities, then click **Import Statistics**.
-- **From Withings Export File**: Upload your official Withings GDPR `.zip` archive (supporting `sleep.csv` plus minute-by-minute `raw_bed_*.csv`), standalone `sleep.csv`, or JSON summary file.

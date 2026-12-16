@@ -8,7 +8,7 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.10.5"
+VERSION = "0.10.6"
 TARGET_YOW_FIRMWARE_VERSION = 105
 
 DEFAULT_TLS_PORT = 8445
@@ -98,7 +98,14 @@ DEFAULT_UI_SETTINGS: dict[str, str] = {
     "week_start": "monday",
 }
 
-WPP_CHAR_UUID = "00000004-0000-5749-5448-494e47530000"
+# The characteristic that carries WPP (the mat's Bluetooth setup protocol). WSM02 units
+# come in two layouts; anything else is found by its properties inside a Withings service.
+WPP_CHAR_UUIDS = (
+    "00000004-0000-5749-5448-494e47530000",
+    "00000024-5749-5448-003f-000000000000",
+)
+WITHINGS_UUID_MARK = "5749-5448"  # ASCII "WITH", in every Withings service and characteristic
+ISSUES_URL = "https://github.com/nphil/openthings/issues"
 
 SIGNAL_DEVICE_NEW = f"{DOMAIN}_device_new"
 SIGNAL_DEVICE_UPDATE = f"{DOMAIN}_device_update"
@@ -152,6 +159,11 @@ def normalize_mac(mac: str) -> str:
     if len(raw) != 12:
         return str(mac or "").strip().lower()
     return ":".join(raw[i : i + 2] for i in range(0, 12, 2))
+
+
+def find_registry_device(dev_reg: Any, mac: str) -> Any | None:
+    """The Home Assistant device registry entry of an OpenThings device, by its MAC."""
+    return next(iter(dev_reg.async_get_devices(identifiers={(DOMAIN, mac)})), None)
 
 
 def slugify_bed_id(name: str) -> str:

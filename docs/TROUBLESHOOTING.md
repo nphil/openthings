@@ -1,24 +1,38 @@
 # Troubleshooting Guide
 
+## Reporting a Problem
+
+OpenThings can write the report for you, so you do not have to dig through logs:
+
+1. In the setup wizard click **Copy report for GitHub** (it is offered on every step and next to every error). For a mat that is already set up, open **Settings** (the gear on the Sleep Card) > **Firmware** > **Report a problem**.
+2. Read the text that appears. It holds the OpenThings and Home Assistant versions, each mat's model and firmware, the setup step and error, the Bluetooth services the mat offered, and the newest OpenThings log entries.
+3. Click **Copy**, then **Open GitHub issue**, paste it and describe what you did.
+
+Private details are replaced before the text is shown: device and network addresses (the same device always gets the same placeholder, such as `[mat 1]`), names of mats, people, beds, rooms and Wi-Fi networks, and anything that looks like a key. Nothing is sent anywhere by OpenThings; you decide what to post. The log part only contains what Home Assistant's log level lets through; for more detail set `custom_components.openthings` to `info` or `debug` under `logger:` and repeat the step that failed.
+
 ## Home Assistant Bluetooth Cannot Find or Connect to Sleep Mat
 
 1. **Check Home Assistant Bluetooth**: Confirm Home Assistant's built-in **Bluetooth** integration is configured and healthy under **Settings > Devices & Services**. If you are using an optional ESPHome Bluetooth proxy, ensure its YAML sets `bluetooth_proxy: { active: true }` so GATT connections succeed.
 2. **Distance & RSSI**: Values weaker than `-85 dBm` frequently stall during large BLE OTA transfers. Move the adapter or mat within the same room during initial flashing.
 3. **Clear Busy Connection Slots**: Bluetooth stacks only allow a few simultaneous active GATT links. If a connection stalls or reports slots full after an interrupted flash, wait 30 seconds for the GATT timeout to clear (or power-cycle the mat / Bluetooth dongle / ESPHome proxy), then click **Retry**.
 
+## "This Mat Does Not Offer a Bluetooth Setup Channel That OpenThings Knows" (`ble_channel_missing`)
+
+The mat answered, but none of its Bluetooth services is one OpenThings can talk to. Two layouts of the Withings Sleep are known and both are tried, and an unknown one is still used when it looks right, so this means a hardware version nobody has reported yet. Resetting the mat does not change it. Please send the report (see above): the list of services in it is what is needed to add support.
+
 ## "Device Is Paired With an Existing Account" (`auth_required`)
 
-- If you do not have the mat's `kl_secret`: hold the side pinhole with a paperclip for **5 seconds** until the LED blinks, then click **Re-check in Reset Mode**. OpenThings reads the hardware secret automatically in `NOAUTH`.
+- If you do not have the mat's `kl_secret`: hold the side pinhole with a paperclip for **5 seconds** until the LED blinks, then click **Check again**. OpenThings reads the hardware secret automatically in `NOAUTH`.
 - If you do have the mat's `kl_secret` and entered Option B: double-check it is the 32-character hex string (`16` bytes) matching the mat's Wi-Fi MAC, not the 64-char `secret` hardware token.
 
 ## Wi-Fi Provisioning Failed (`wifi_failed` / `ap_not_found`)
 
 - Confirm the selected SSID broadcasts on **2.4 GHz** (`802.11b/g/n`) with WPA2-PSK (or open). 5 GHz-only SSIDs and WPA3-only enterprise SSIDs are not supported by WSM02 hardware.
-- If onboarding already completed the BLE firmware flash, OpenThings preserves `flash_completed` internally and writes `kl_secret`/`setup_ok` **only after** Wi-Fi saves successfully, so you can fix the SSID/password and click **Retry Wi-Fi Setup** immediately without re-flashing or resetting.
+- If onboarding already completed the BLE firmware flash, OpenThings preserves `flash_completed` internally and writes `kl_secret`/`setup_ok` **only after** Wi-Fi saves successfully, so you can fix the SSID/password and click **Try Wi-Fi again** immediately without re-flashing or resetting.
 
 ## Stuck After Firmware Flash in `kl_secret` Mode
 
-When flashing a paired mat without a 5-second pinhole reset (`auth_mode == "kl_secret"`), the bootloader waits for a cold power cycle before loading the new slot. Unplug the mat's USB-C cable for 3 full seconds, plug it back in, wait 5 seconds for the BLE beacon, and click **I Replugged It - Continue**.
+When flashing a paired mat without a 5-second pinhole reset (`auth_mode == "kl_secret"`), the bootloader waits for a cold power cycle before loading the new slot. Unplug the mat's USB-C cable for 3 full seconds, plug it back in, wait 5 seconds for the BLE beacon, and click **I replugged it, continue**.
 
 ## No Historical Data Appearing After Withings Import
 
