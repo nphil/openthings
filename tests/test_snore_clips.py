@@ -31,10 +31,10 @@ from custom_components.openthings.snore_clips import (
 )
 from custom_components.openthings.storage import DebugStreamStore
 
-MAC_A = "aa:bb:cc:dd:ee:66"  # firmware 107
+MAC_A = "aa:bb:cc:dd:ee:66"  # firmware 109
 MAC_B = "aa:bb:cc:dd:ee:67"  # firmware 105
 
-RATE = 8152
+RATE = 4076
 SPB = 1200
 
 needs_hub = pytest.mark.skipif(
@@ -139,7 +139,7 @@ def test_round_trip_tone_and_wav_header() -> None:
     assert clip.start_epoch == 1_800_000_000
     assert clip.sample_rate == RATE and clip.shift == 8 and clip.aborted is False
     assert len(clip.samples) == 56 * SPB
-    assert clip.duration_s == 8.2
+    assert clip.duration_s == 16.5
     assert snr_db(pcm, clip.samples) > 25
 
     wav = wav_bytes(clip.samples, clip.sample_rate)
@@ -189,6 +189,48 @@ def test_aborted_short_clip_and_trailing_partial_block() -> None:
     # Less than one whole block is not a clip.
     with pytest.raises(ClipError):
         parse_clip(body[: 16 + 4 + SPB // 2 - 1])
+
+
+# Two blocks recorded by the firmware 109 emulator (tone input, aborted after block 2) and the
+# sha256 of the samples an independent decoder (firmware/wsm02_v107/test_v107.py) makes from them.
+FIRMWARE_109_CLIP = bytes.fromhex(
+    "59534e4301010801ec0fb0047bf15365110500007077f7ff4f24b8bd194482c9ab313590bd895213b9ad183482db9a40"
+    "24a0bc1a5312c9ac203481bc8c4133b8bd196382b9ac302591bc8a5223b9bd184482ca9b4024a0db894313c9ac283482"
+    "bc8c3125a8bc094402c9ab383591db8b5213b8bc194402caab403490cc0a4213c8ac183482cb9c4123a0bd095303c99c"
+    "283481bc8c4123b0bd196302baac303491cc8a4214b8bc184482ca9b4024a0db094213c9ac283482bc8c3125a8bc0934"
+    "04c9ab383591db8b5222b8bc194483ca9c303490cc894213c8ac285301cb9b4124a0bc0a3404b9ad203481cc8a4123b0"
+    "bd094402ba9d2034a1db8a4214b8bc184482ca9b4024a0db894313c9ac283482bc8c3125a8bc093404c9ab383591db8b"
+    "4214b0bc194402caab312591cc0a4213c8ac183482da9b4133a0ae0a4313d9ab282681cb9a4233b8ae095302c9ab3035"
+    "90db8a4223c8ac194482ca9b402490bc8a5313c9bb284581ca9b412498bc1a5303cabb302681db8a4123b8bd185302ca"
+    "ab403490cc0a4213c8ac183402db9b311690cb0a5312c9ab283592db8b4124a8bc094402ba9d383491cc8a4223c8ac18"
+    "5382ca9b402490bc8a5313b9ae102482cb9b4124a0cc094303c9ac203481cc8a3215a8bc194402caab312591cc0a4213"
+    "c8ac183402db9b3135a0bd094313c9ac284481cb8b4114a0bc094402ba9d203491cc8a4223b9ad194482ca9b402490bc"
+    "8a5313b9bd283581cb9b4124a0cc094303c99c283481cc8a3215a8bc194402caab404390db0a4213c8ac183402db9b31"
+    "35a0bd094313c9ac284481cb8b4114a0bc094402ba9d203491cc8a4223c8ac295382ca9b402490bc8a5313b903094100"
+    "bd283581cb9b4124a0cc094303c99c283481cc8a3215a8bc194402caab404390db0a4213c8ac183402db9b3135a0ad0a"
+    "4313d9ab283592db8b4124a8bc094402ba9d383491cc8a4223c8cb185382ca9b402490bc8a5313c8ac285381ca9b4124"
+    "a0bc1a5303d99b283591db8a4123a8ae194302caab302691bc8a5313c8ac183402db9b4024a0db094213c9ac283492db"
+    "9a4124a8bc094402c9ab382691cb8a4223b8ae193402db9b402490bc8a5313b9ad294401cb9b4124a0bc1a5312c9ac20"
+    "3481cc8a4123b0bd196382c9aa302591bc0b5223b9bd184401ca9b4024a0db094213c9ac283492db9a4124a8bc094402"
+    "c9ab383591bc8b6213b8ad193483daab312690ac8a4323c9bc284481ca9b4124a0bc0a4402b9ad203481cc8a4123b0bd"
+    "196382c9aa303491cc8a5222b9bc293582da9b402490bc8a3414c9bb203581db8b4114a0bc093404c9ab383591bc8b52"
+    "14a8bc194482d99a3024a1bc0b6312b8ad183482db8b4024a0bc1a5303c9ac203481cc8a4123b0bd195303da9b303491"
+    "bd8a5223b9bd183501cbab4134a0cc094213c9ac283482bc8c3125a8bc094402c9ab383591db8b5213b8bc195401ba9c"
+    "302590db0a4213c8ac183402bc9c4133a8bd095303c99c283481bc8c4123b0bd193403da9c203491cc0a4123c8ac1853"
+    "82ca9b3125a1cc894313c9ac283482bc8c3125a8bc094402c9ab203591db8b5213b8bc194402ca9c303490cc894213c8"
+    "ac285301cb9b4124a0bc0a3404b9ad203481cc8a4123b0bd195312daaa303491cc8a4223c8bc184482ca9b402490bc0a"
+    "6212b9ac283482cc9a4114a0bc094402c9ab383591db9a42"
+)
+FIRMWARE_109_SAMPLES_SHA256 = "d44ce8681b38492d622d16cbb558e565d5133dcad695e9cadef84618459537aa"
+
+
+def test_decodes_a_clip_made_by_the_firmware_emulator() -> None:
+    clip = parse_clip(FIRMWARE_109_CLIP)
+    assert (clip.sample_rate, clip.shift, clip.aborted, clip.start_epoch) == (4076, 8, True, 1_700_000_123)
+    assert len(clip.samples) == 2 * SPB and clip.duration_s == 0.6
+    assert hashlib.sha256(struct.pack(f"<{len(clip.samples)}h", *clip.samples)).hexdigest() == FIRMWARE_109_SAMPLES_SHA256
+    with wave.open(io.BytesIO(wav_bytes(clip.samples, clip.sample_rate)), "rb") as w:
+        assert w.getframerate() == 4076
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +342,7 @@ def test_store_refuses_bad_epochs(tmp_path: Path, epoch: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _bare_hub(tmp_path: Path, *, fw_a: int | None = 107, fw_b: int | None = 105) -> Any:
+def _bare_hub(tmp_path: Path, *, fw_a: int | None = 109, fw_b: int | None = 105) -> Any:
     from custom_components.openthings.const import MODEL_WSM02
     from custom_components.openthings.hub import OpenThingsHub
 
@@ -447,7 +489,7 @@ def test_device_summary_reports_support_and_count(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
-def test_switch_is_unavailable_below_firmware_107(tmp_path: Path) -> None:
+def test_switch_is_unavailable_below_firmware_109(tmp_path: Path) -> None:
     pytest.importorskip("homeassistant")
     from custom_components.openthings.switch import SWITCH_DESCRIPTIONS, OpenThingsSwitch
 
@@ -457,7 +499,7 @@ def test_switch_is_unavailable_below_firmware_107(tmp_path: Path) -> None:
     hub.devices[MAC_A].firmware_version = None
     siblings = [OpenThingsSwitch(hub, MAC_A, d) for d in SWITCH_DESCRIPTIONS if d.key != "snore_clips"]
     assert all(s.available for s in siblings)  # firmware never matters for the others
-    for fw, expect in ((None, False), (105, False), (106, False), (107, True), (108, True)):
+    for fw, expect in ((None, False), (105, False), (107, False), (108, False), (109, True), (110, True)):
         hub.devices[MAC_A].firmware_version = fw
         sw = OpenThingsSwitch(hub, MAC_A, desc)
         assert sw.available is expect, fw
@@ -557,7 +599,7 @@ def test_clip_is_stored_only_with_both_settings_on_and_always_acked(
             start = int(time.time()) - 600
             body = make_body(start, 3)
             async with aiohttp.ClientSession() as http:
-                sid, _ = await _session(http, base, MAC_A, "secret_a", 107)
+                sid, _ = await _session(http, base, MAC_A, "secret_a", 109)
                 sid = sid["sessionid"]
                 ack = {"status": 0, "body": {}}
 
@@ -621,7 +663,7 @@ def test_debug_stream_type_4_upload_is_unchanged(tmp_path: Path) -> None:
             base = f"http://127.0.0.1:{hub.bound_http_port}"
             now = int(time.time()) // 60 * 60
             async with aiohttp.ClientSession() as http:
-                sid = (await _session(http, base, MAC_A, "secret_a", 107))[0]["sessionid"]
+                sid = (await _session(http, base, MAC_A, "secret_a", 109))[0]["sessionid"]
                 # Even with clips fully on, a type 4 body goes to the debug parser only.
                 hub.set_hardware_setting(MAC_A, "snore_clips", True)
                 resp, _ = await _post(http, base, sid, _debug_body(now - 600), mtype=4)
@@ -641,7 +683,7 @@ def test_debug_stream_type_4_upload_is_unchanged(tmp_path: Path) -> None:
 
 
 @needs_hub
-def test_clips_commands_only_for_firmware_107_and_reasserted_each_session(tmp_path: Path) -> None:
+def test_clips_commands_only_for_firmware_109_and_reasserted_each_session(tmp_path: Path) -> None:
     async def _run() -> None:
         import aiohttp
 
@@ -650,8 +692,8 @@ def test_clips_commands_only_for_firmware_107_and_reasserted_each_session(tmp_pa
             base = f"http://127.0.0.1:{hub.bound_http_port}"
             junk = b"\x00" * 8
             async with aiohttp.ClientSession() as http:
-                # v107 mat: the new session re-asserts the current value (off by default).
-                body, cmd = await _session(http, base, MAC_A, "secret_a", 107)
+                # v109 mat: the new session re-asserts the current value (off by default).
+                body, cmd = await _session(http, base, MAC_A, "secret_a", 109)
                 sid = body["sessionid"]
                 assert cmd == "clips_off"
                 assert (await _post(http, base, sid, junk))[1] is None  # delivered once
@@ -662,12 +704,12 @@ def test_clips_commands_only_for_firmware_107_and_reasserted_each_session(tmp_pa
                 assert (await _post(http, base, sid, junk))[1] is None
 
                 # A later session re-asserts it again.
-                assert (await _session(http, base, MAC_A, "secret_a", 107))[1] == "clips_on"
+                assert (await _session(http, base, MAC_A, "secret_a", 109))[1] == "clips_on"
 
                 # Microphone off is the master kill: clips_off, and a new session keeps saying so.
                 hub.set_hardware_setting(MAC_A, "microphone_snoring", False)
                 assert (await _post(http, base, sid, junk))[1] == "clips_off"
-                assert (await _session(http, base, MAC_A, "secret_a", 107))[1] == "clips_off"
+                assert (await _session(http, base, MAC_A, "secret_a", 109))[1] == "clips_off"
                 # Microphone back on with clips still on: clips_on again.
                 hub.set_hardware_setting(MAC_A, "microphone_snoring", True)
                 assert (await _post(http, base, sid, junk))[1] == "clips_on"

@@ -244,5 +244,13 @@ def test_push_evidence_scales_and_rejects_junk() -> None:
         "heap_idle_min": 58000,
     }
     assert parse_sleep_push_evidence('{"hf":22592,"fi":0,"mi":0}') == {"heap_free": 22592}
+    # Firmware 109: sc (largest sync cost so far) replaces mi; 0 means none measured yet.
+    assert parse_sleep_push_evidence('{"hf":22592,"hm":22000,"fi":24152,"sc":10968}') == {
+        "heap_free": 22592,
+        "heap_min_free": 22000,
+        "heap_idle_free": 24152,
+        "heap_sync_cost": 10968,
+    }
+    assert parse_sleep_push_evidence('{"hf":22592,"fi":0,"sc":0}') == {"heap_free": 22592}
     for junk in (None, "", "not json", "[1,2]", '{"a":"x","hf":-5}'):
         assert parse_sleep_push_evidence(junk) == {}
