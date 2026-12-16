@@ -4,7 +4,7 @@ Adding a sleep mat is done in the browser, from the OpenThings Sleep Card. No co
 
 ## 1. What You Need
 
-- **A Withings Sleep or Sleep Analyzer** (`WSM02`). This is the only hardware the whole path has been tested on. These mats exist with two Bluetooth layouts; OpenThings finds the right one by itself (the second layout is supported on a user's report, not tested on the project's own mats).
+- **A Withings Sleep or Sleep Analyzer** (`WSM02`). This is the only hardware the whole path has been tested on. These mats exist with two Bluetooth layouts; OpenThings finds the right one by itself (the second layout is confirmed on a user's mat, not on the project's own).
 - **Bluetooth near the mat**: a Bluetooth adapter on the Home Assistant machine, or an ESPHome Bluetooth proxy (with `active: true`) in the same room.
 - **2.4 GHz Wi-Fi**: the mat cannot use a 5 GHz-only network.
 - **The mat must be able to reach Home Assistant** on ports `8445` (HTTPS) and `8085` (HTTP). With Home Assistant Container/Docker use `network_mode: host` or publish both ports.
