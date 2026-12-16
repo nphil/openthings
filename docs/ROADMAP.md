@@ -1,6 +1,6 @@
 # OpenThings Roadmap & Future Ideas
 
-## Current Field Test and Open Items (state after 0.10.5)
+## Current Field Test and Open Items (state after 0.10.6)
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
@@ -12,6 +12,7 @@ Hardware under test on the reference two-mat bed (one firmware change per mat at
 - **No awake push before bed exit so far** (five mornings): on 2026-12-15 the report put the left sleeper's wake at 05:58, bed exit was 06:08, and no awake push came in between. On 2026-12-16 the right mat's own stages read awake for 41 min (02:53 to 03:33) after its asleep push, again with no awake push. Automations that should react to waking cannot rely on the push yet.
 - **Mat reading the partner (found 2026-12-16).** A sleeper sat up against the headboard: their mat fell to about a third of its lying load, showed the partner's heart rate within 1 bpm for 35 min, pushed asleep, and `Asleep` turned on for someone awake. 0.10.4 withholds asleep in that state (rule and limits in [ARCHITECTURE.md](ARCHITECTURE.md), Live Sleep State). Replayed on the stored nights: raised for all 34 min of that episode, starting 3 min before the mat's asleep push; on the 9 earlier two-mat nights it was raised in 16 of 2,714 sleep-stage minutes on one mat (all before the mats were moved on 2026-12-12) and never on the other. The night report handles it too (fusion Rule 6): on that night it marks 02:17 to 02:55 (39 min, exactly from the load drop to the load coming back) as awake, which moves sleep onset from 02:22 to 03:34 and total sleep from 272 to 241 min; the other 18 stored nights are unchanged. Still open: the fused report's ghost rule needs the CSV gain column and cannot see it live; a real-time load value on the push (firmware) would remove the 10 min row delay.
   - Field state: 0.10.4 has run on the reference bed since 2026-12-16 10:05 (both mats reporting, stored nights unchanged, no errors). No real night on it yet. On the first one check the Home Assistant log for `Partner signal started` / `ended` lines against what the sleepers did, and that normal sleep still turns `Asleep` on about 10 min after the report's onset.
+- **Second Bluetooth layout (GitHub issue 2, 2026-12-15).** A user's WSM02 offers the setup protocol on a different characteristic than the reference mats, so the wizard could not connect at all. From 0.10.6 the characteristic is found by discovery. Not testable on the reference mats: confirmed only by the reporter's own change of the constant, so wait for their result on the release.
 - **Both mats lose air when empty.** On 2026-12-15 the left mat went from 39.6 mmHg (12:33, after a pump-up whose cause was not recorded; 32.5 after the update reboot at 10:59) to 27.6 at bed entry 13 h later, and the right mat from 41.5 to 28.5 over the same day: about 0.7 to 1 mmHg per hour on both, so the left mat is no longer the odd one. Right after a night both read a few mmHg higher than before it, then fall at the same rate. Presence was correct with 27 to 29 mmHg empty against 55 to 93 occupied. Watch it; a reboot re-inflates the mat.
 
 Morning review after a night, in this order:
@@ -58,4 +59,3 @@ The goal is a firmware written from scratch for the mat's hardware, with no vend
 
 ## Calibration & Dual-Mat Follow-Ups
 - Compare under-mattress factory-default baseline vs under-top-layer calibrated placement (`dp_enter_min` + empty baseline anchor) using tonight's raw vs fused crosstalk telemetry.
-- Migrate `device_registry.async_get_device` call in `websocket_api.py` to `async_get_device_by_identifier` ahead of HA 2027.8 deprecation.

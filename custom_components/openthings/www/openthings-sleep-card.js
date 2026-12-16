@@ -1,5 +1,6 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.10.5";
-import "./openthings-onboarding-wizard.js?v=0.10.5";
+import { OT_BRAND } from "./openthings-brand.js?v=0.10.6";
+import "./openthings-onboarding-wizard.js?v=0.10.6";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.6";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -391,6 +392,12 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._data = null;
     this._deviceList = null;
     this._selectedMac = "";
+    this._reportMac = "";
+    this._supportReport = createSupportReport({
+      getHass: () => this._hass,
+      getParams: () => ({ mac: this._reportMac || this._selectedMac }),
+      wsPrefix: OT_BRAND.wsPrefix,
+    });
     this._selectedBedId = "";
     this._selectedNightId = "";
     this._scoreMode = "withings"; // "withings" | "recovery"
@@ -4027,6 +4034,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         ${previewHtml}
       `;
     } else {
+      this._reportMac = curFull.mac || "";
       body = `
         <div class="ot-panel num">
           <h4>Hardware & Firmware</h4>
@@ -4049,6 +4057,11 @@ export class OpenThingsSleepCard extends HTMLElement {
             <button class="ot-btn ot-btn-primary" data-action="open-wizard">Re-run Setup Wizard</button>
           </div>
         </div>
+        <div class="ot-report-row">
+          <span>Report a problem</span>
+          <button class="ot-btn ot-btn-soft" data-action="report-open">Copy report for GitHub</button>
+        </div>
+        <div id="ot-report-slot"></div>
       `;
     }
 
@@ -4404,6 +4417,12 @@ export class OpenThingsSleepCard extends HTMLElement {
     }
     if (!root) return;
 
+    root.querySelector('[data-action="report-open"]')?.addEventListener("click", () => {
+      this._supportReport.start();
+    });
+    const reportSlot = root.querySelector("#ot-report-slot");
+    if (reportSlot) this._supportReport.mount(reportSlot);
+    else this._supportReport.hide();
     root.querySelectorAll('[data-action="open-wizard"]').forEach((el) => {
       el.addEventListener("click", () => {
         this._closeDrawer();
@@ -5685,6 +5704,8 @@ export class OpenThingsSleepCard extends HTMLElement {
           .ot-cal-popover { animation: none !important; }
           .ot-live-conf-bar i { transition: none; }
         }
+        .ot-report-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-radius: 12px; background: var(--ot-surface); border: 1px solid var(--ot-border); font-size: 13px; font-weight: 600; }
+        ${SUPPORT_REPORT_CSS}
       </style>
       <div id="ot-card-root"></div>
       <${OT_BRAND.wizardTag}></${OT_BRAND.wizardTag}>

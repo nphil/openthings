@@ -46,7 +46,9 @@ The full verified address map for `WSM02` `v6201` lives in [wsm02_6201_map.json]
 Live hardware captures verified the complete Withings Unified WPP GATT profile and provisioning state machine:
 
 - **BLE Discovery**: Standard service data UUID `0xFD77` encodes hardware family bytes (byte 1 = `0x3F` / `63` for `WSM02`). Paired mats advertise only during boot/setup windows unless awakened; factory-reset mats (5-second pinhole hold) advertise in `NOAUTH` mode.
-- **Unified WPP GATT Service (`00000000-0000-5749-5448-494e47530000`)**:
+- **Unified WPP GATT Service**, seen in two layouts on WSM02 hardware (the integration finds the plaintext WPP characteristic by discovery, see `WPP_CHAR_UUIDS`):
+  - Layout 1, service `00000000-0000-5749-5448-494e47530000` (the reference mats): characteristics `00000004` to `00000008` below.
+  - Layout 2, service `00000020-5749-5448-003f-000000000000` with the single characteristic `00000024-5749-5448-003f-000000000000` (write, write without response, notify). Reported by a user on firmware 6201 in reset and in paired mode; onboarding through that characteristic, including the BLE flash, completed on that mat. Not available on the reference mats, so untested by the project itself.
   - `00000004-...`: Plaintext WPP (CCCD requires standard BLE SMP `client.pair()`, patch `0x167E0` `00 20 70 47` enables SMP pairing cleanly during remote `cmd=ble` windows too).
   - `00000005-...`: TLS 1.3 WPP channel (`wsm02-wpp.withings.net`, Ed25519 + X25519 + ChaCha20-Poly1305).
   - `00000006` / `00000007` / `00000008`: Device info / lock / rotating presence characteristics.

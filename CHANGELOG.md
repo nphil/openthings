@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.10.6
+
+Needs Home Assistant 2026.8 or newer.
+
+### New
+- **Copy report for GitHub**: the setup wizard (on every step and next to every error) and Settings > Firmware > Report a problem show a ready-to-paste report: OpenThings and Home Assistant versions, each mat's model and firmware, the setup step and error, the Bluetooth services the mat offered, and the newest OpenThings log entries. Device and network addresses, names of mats, people, beds, rooms and Wi-Fi networks, and anything that looks like a key are replaced before the text is shown. **Copy** also works on plain http pages; **Open GitHub issue** opens the new bug form. Nothing is sent by OpenThings itself.
+- **Clearer setup wizard**: the steps are now Find mat, Check mat, Bed and Wi-Fi, Install, Done, with plain wording throughout and no protocol terms. Since the firmware is prepared automatically, uploading your own image moved to an "Advanced" section. A cancelled setup can be started again from the wizard.
+- Firmware build `109` (the redesigned snoring clip recorder, see Firmware below) can be installed by name through the mat's `Firmware` entity. It is a test build and is never offered by itself.
+
+### Fixed
+- **Setup failed on some Withings Sleep mats with "Characteristic 00000004-... was not found"** ([#2](https://github.com/nphil/openthings/issues/2)). WSM02 units exist with two Bluetooth layouts and only one was known. The setup channel is now found on the mat itself: both known layouts, then anything in a Withings service that takes writes and notifies. The second layout is not on the project's own mats, so this fix relies on the reporter's finding.
+- **Setup errors name the real cause.** A missing Bluetooth channel, a mat out of range, or a Wi-Fi password rejected by the router were all reported as "BLE authentication failed" with the advice to reset the mat. Each now has its own message and next step, the reset options only appear when the mat really is linked to a Withings account, and every failure is written to the log.
+- **"Check with this key" did nothing** in the wizard when keeping a mat's Withings pairing: only the first of the two buttons was wired up.
+- **Withings history import failed with "Unsupported unit_of_measurement 'None' for unit_class 'duration'"** as soon as a target sensor already had long-term statistics. The importer read the wrong field of Home Assistant's statistics description. Import failures are now also logged.
+- Replaced `device_registry.async_get_device`, which stops working in Home Assistant 2027.8.
+- An unreadable reply from the mat during the first check could put the mat's hardware key into the error text; it no longer does.
 
 ### Firmware (source in `firmware/`; nothing is flashed automatically)
 - **v109, the snoring clip recorder, redesigned around the real memory** (builder variant `109` in `firmware/wsm02_v107`, replacing the never-flashed first recorder `107`; 121 emulator tests; built, not flashed). A clip now takes the memory that is actually free: 8 to 56 blocks, 14 blocks (4.1 s) at the 24,152 B idle memory measured on the left mat, instead of a fixed 34 KB block that needed 58 KB free. Clips are recorded at 4,076 Hz (pairs of microphone samples averaged). The mat measures the largest cost of a sync itself and keeps that much memory free, and drops a held clip rather than risk a sync when memory is short at its start. The asleep/awake push carries `sc` (that measured cost) instead of `mi`; the hub shows it as `heap_sync_cost`. The `Snoring clips` switch is offered from firmware 109 (was 107). Details and the list of what only a real mat can confirm: [FIRMWARE_RESEARCH.md](docs/FIRMWARE_RESEARCH.md).

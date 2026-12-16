@@ -16,7 +16,8 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from .const import (
     EVENT_OTA_PROGRESS,
-    WPP_CHAR_UUID,
+    WITHINGS_UUID_MARK,
+    WPP_CHAR_UUIDS,
     normalize_mac,
 )
 
@@ -59,6 +60,80 @@ class BleAuthRequiredError(RuntimeError):
         self.source = source
         self.rssi = rssi
         super().__init__(f"Device {address} requires BLE pairing secret (kl_secret)")
+
+
+class BleChannelNotFoundError(RuntimeError):
+    """The mat offers no characteristic that carries WPP: a hardware layout not known yet."""
+
+    def __init__(self, address: str, offered: list[str]) -> None:
+        self.address = address
+        self.offered = offered
+        super().__init__(
+            "This mat does not offer a Bluetooth setup channel that OpenThings knows. "
+            f"It offers: {', '.join(offered) or 'nothing'}"
+        )
+
+
+# What each mat last showed over Bluetooth, kept for the support report (newest few mats).
+_GATT_SEEN: dict[str, dict[str, Any]] = {}
+_GATT_SEEN_MAX = 8
+
+
+def describe_gatt(client: Any) -> list[dict[str, Any]]:
+    """The connected device's services, each with its characteristics and their properties."""
+    return [
+        {
+            "service": str(service.uuid).lower(),
+            "characteristics": [
+                {"uuid": str(char.uuid).lower(), "properties": sorted(char.properties)}
+                for char in service.characteristics
+            ],
+        }
+        for service in (getattr(client, "services", None) or ())
+    ]
+
+
+def gatt_seen(address: str) -> dict[str, Any] | None:
+    """Services and chosen setup channel last read from this Bluetooth address, if any."""
+    return _GATT_SEEN.get(address.strip().upper())
+
+
+def resolve_wpp_char(client: Any, address: str = "") -> str:
+    """UUID of the characteristic that carries WPP on this mat.
+
+    The two known layouts are tried first. A layout not seen before is still used when
+    a Withings service has a characteristic that takes writes and sends notifications.
+    """
+    table = describe_gatt(client)
+    chars = [char for service in table for char in service["characteristics"]]
+    offered = {char["uuid"] for char in chars}
+    chosen = next((uuid for uuid in WPP_CHAR_UUIDS if uuid in offered), None)
+    if chosen is None:
+        chosen = next(
+            (
+                char["uuid"]
+                for service in table
+                if WITHINGS_UUID_MARK in service["service"]
+                for char in service["characteristics"]
+                if "notify" in char["properties"]
+                and {"write", "write-without-response"} & set(char["properties"])
+            ),
+            None,
+        )
+    if address:
+        key = address.strip().upper()
+        _GATT_SEEN.pop(key, None)
+        _GATT_SEEN[key] = {
+            "services": table,
+            "wpp_char": chosen,
+            "mtu": getattr(client, "mtu_size", None),
+            "seen_at": time.time(),
+        }
+        while len(_GATT_SEEN) > _GATT_SEEN_MAX:
+            del _GATT_SEEN[next(iter(_GATT_SEEN))]
+    if chosen is None:
+        raise BleChannelNotFoundError(address, [char["uuid"] for char in chars])
+    return chosen
 
 
 def _get_ble_lock(address: str) -> asyncio.Lock:
@@ -146,9 +221,14 @@ def _collect_proxy_health(hass: HomeAssistant) -> dict[str, dict[str, Any]]:
         friendly = str(getattr(scanner, "name", "") or src)
         if dev_reg is not None:
             try:
-                dev = dev_reg.async_get_device(
-                    identifiers={("bluetooth", src)},
-                    connections={(dr.CONNECTION_BLUETOOTH, src)},
+                dev = next(
+                    iter(
+                        dev_reg.async_get_devices(
+                            identifiers={("bluetooth", src)},
+                            connections={(dr.CONNECTION_BLUETOOTH, src)},
+                        )
+                    ),
+                    None,
                 )
                 if dev is not None:
                     friendly = dev.name_by_user or dev.name or friendly
@@ -726,7 +806,6 @@ async def _connect_and_auth(
     kl_secret: str = "",
     wait_seconds: int = 45,
     preferred_source: str = "",
-    char_uuid: str = WPP_CHAR_UUID,
     *,
     allow_noauth: bool = False,
     min_seen_time: float = 0.0,
@@ -792,6 +871,8 @@ async def _connect_and_auth(
                 adv_dict.get("source"),
                 getattr(client, "mtu_size", None),
             )
+            char_uuid = resolve_wpp_char(client, addr)
+            _LOGGER.info("BLE setup channel %s on %s", char_uuid, addr)
 
             probe_payload = bytes.fromhex("010101000a012a0006010100000001")
             stream = WppStream(client, char_uuid, use_response=True)
@@ -918,7 +999,7 @@ async def _connect_and_auth(
                     probe_reply = decode_probe_reply(bytes.fromhex(tlv_0101["hex"]))
 
             if not probe_reply or "error" in probe_reply:
-                raise RuntimeError(f"Invalid probe reply: {probe_reply}")
+                raise RuntimeError(f"Invalid probe reply: {probe_reply.get('error') or 'empty'}")
 
             probe_reply["_auth_mode"] = auth_mode
             await stream.request(
@@ -935,7 +1016,7 @@ async def _connect_and_auth(
             last_err = err
             src = adv_dict.get("source")
             _LOGGER.warning(
-                "BLE connect/auth attempt %d via source=%s failed for %s: %s",
+                "BLE connect attempt %d via source=%s failed for %s: %s",
                 attempt,
                 src,
                 addr,
@@ -951,6 +1032,13 @@ async def _connect_and_auth(
                     except Exception:  # noqa: BLE001
                         pass
                 if client.is_connected:
+                    if isinstance(err, BleChannelNotFoundError):
+                        # A proxy can hand back an old service list: forget it, so the
+                        # second attempt reads the mat's services again.
+                        try:
+                            await asyncio.wait_for(client.clear_cache(), timeout=4.0)
+                        except Exception:  # noqa: BLE001
+                            pass
                     try:
                         await asyncio.wait_for(client.disconnect(), timeout=4.0)
                     except Exception:  # noqa: BLE001
@@ -959,7 +1047,9 @@ async def _connect_and_auth(
                 raise
             if attempt == 1:
                 await asyncio.sleep(1.0)
-    raise RuntimeError(f"BLE connect/auth failed for {addr}: {last_err}") from last_err
+    if isinstance(last_err, BleChannelNotFoundError):
+        raise last_err
+    raise RuntimeError(f"Bluetooth connection to {addr} failed: {last_err}") from last_err
 
 
 async def async_wait_device_disconnect(
@@ -974,12 +1064,12 @@ async def async_wait_device_disconnect(
     return not getattr(client, "is_connected", False), round(time.monotonic() - t0, 2)
 
 
-async def async_safe_teardown(client: Any, char_uuid: str = WPP_CHAR_UUID) -> None:
+async def async_safe_teardown(client: Any) -> None:
     """Close notifications/connection only if still connected."""
     if client is None or not getattr(client, "is_connected", False):
         return
     try:
-        await asyncio.wait_for(client.stop_notify(char_uuid), timeout=3.0)
+        await asyncio.wait_for(client.stop_notify(resolve_wpp_char(client)), timeout=3.0)
     except Exception:  # noqa: BLE001
         pass
     if getattr(client, "is_connected", False):
@@ -1233,7 +1323,6 @@ async def stream_ota_image(
     stream: WppStream,
     image: bytes,
     *,
-    char_uuid: str = WPP_CHAR_UUID,
     pipelined: bool = True,
     packet_delay_ms: int = 35,
     progress_cb: Callable[[int, int, int, int], None] | None = None,
@@ -1268,7 +1357,7 @@ async def stream_ota_image(
         write_with_resp = True if (not pipelined or is_batch_end) else False
 
         await asyncio.wait_for(
-            client.write_gatt_char(char_uuid, chunk, response=write_with_resp),
+            client.write_gatt_char(stream.char_uuid, chunk, response=write_with_resp),
             timeout=30.0,
         )
         sent += len(chunk)

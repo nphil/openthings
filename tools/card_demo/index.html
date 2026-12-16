@@ -31,7 +31,8 @@
       // Stands in for Home Assistant: every data request goes to serve.py.
       import "/openthings/openthings-sleep-card.js";
 
-      const dark = new URLSearchParams(location.search).get("theme") === "dark";
+      const params = new URLSearchParams(location.search);
+      const dark = params.get("theme") === "dark";
       document.documentElement.classList.toggle("dark", dark);
 
       const hass = {
@@ -40,7 +41,8 @@
         user: { is_admin: true },
         auth: { data: { access_token: "" } },
         callWS: async (msg) => {
-          const res = await fetch("/ws", {
+          // scenario= and report= steer the made-up answers (see the serve.py docstring).
+          const res = await fetch(`/ws${location.search}`, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify(msg),
@@ -61,6 +63,34 @@
       card.hass = hass;
       document.getElementById("stage").appendChild(card);
       window.card = card;
+
+      // ?scenario=<name> opens the setup wizard and clicks through it to that state; ?drawer=device opens settings.
+      const waitFor = async (find, ms = 15000) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          const el = find();
+          if (el) return el;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return null;
+      };
+      const scenario = params.get("scenario");
+      if (scenario) {
+        await waitFor(() => card.shadowRoot?.querySelector("openthings-onboarding-wizard"));
+        card._openWizard();
+        if (!params.get("manual") && !["find", "find_none", "fw_missing"].includes(scenario)) {
+          const wiz = card.shadowRoot.querySelector("openthings-onboarding-wizard");
+          const q = (sel) => () => wiz.shadowRoot.querySelector(sel);
+          (await waitFor(q("[data-select-ble]")))?.click();
+          if (!["probe_fail", "auth_needed"].includes(scenario)) {
+            (await waitFor(q('[data-action="start-setup"]')))?.click();
+          }
+        }
+      }
+      if (params.get("drawer")) {
+        await waitFor(() => card._data);
+        card._openDrawer(params.get("drawer"));
+      }
     </script>
   </head>
   <body>
