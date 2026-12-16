@@ -1,4 +1,4 @@
-"""Opt-in snoring audio clips from the WSM02 (firmware v107 and newer).
+"""Opt-in snoring audio clips from the WSM02 (firmware v109 and newer).
 
 Pure module (no Home Assistant imports). Wire format, storage and privacy rules:
 ``docs/ARCHITECTURE.md`` (section "Snoring audio clips").
@@ -25,14 +25,15 @@ from typing import Any
 _LOGGER = logging.getLogger(__name__)
 
 # The mat only offers clips from this firmware on; older mats ignore the commands.
-SNORE_CLIPS_MIN_FIRMWARE = 107
+SNORE_CLIPS_MIN_FIRMWARE = 109
 
 MAGIC = b"YSNC"
 HEADER_LEN = 16
 SUPPORTED_VERSION = 1
 CODEC_IMA_ADPCM = 1
 FLAG_ABORTED = 0x01
-# The mat sends at most 56 blocks of 1200 samples (about 34 KB). Anything larger is not a clip.
+# The mat sends 8 to 56 blocks of 1200 samples at 4,076 Hz (up to about 34 KB, 16.5 s), as many as its
+# free memory allows. Anything larger is not a clip.
 MAX_BLOCKS = 64
 MAX_BODY_BYTES = 64 * 1024
 MIN_RATE_HZ = 4000

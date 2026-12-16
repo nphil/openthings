@@ -26,7 +26,13 @@ typedef struct {
     uint16_t exit_ema;
     uint16_t last_quiet_amp;
     uint32_t last_rms_sum;
+#ifdef YOW_CLIP
+    /* v109 (recorder image): the four bytes the v101-v108 images used for a never-read debug value. */
+    uint16_t idle_last8; /* last free-heap sample taken with Wi-Fi down, in units of 8 bytes, 0 = none yet */
+    uint16_t sync_cost8; /* largest (idle sample minus allocator low-water mark) seen since boot, units of 8 bytes */
+#else
     int32_t last_delta_p;
+#endif
     uint32_t saved_sync_flags;
     uint8_t dead_ticks;
     uint8_t prev_stock_pres;
@@ -86,7 +92,7 @@ typedef struct {
     uint8_t clip_count;  /* v107: clips started in the current night */
 
     /* v107: snoring clip recorder (zero in v105/v106 images). */
-#ifdef YOW_IDLE_HEAP
+#if defined(YOW_IDLE_HEAP) && !defined(YOW_CLIP)
     /* v108 has no recorder: the same 8 bytes hold the idle-heap measurement. */
     uint32_t idle_heap_last; /* most recent HEAP_FREE_VAR sample taken with Wi-Fi down, 0 = none yet */
     uint32_t idle_heap_min;  /* smallest such sample since boot, 0 = none yet */
@@ -96,7 +102,12 @@ typedef struct {
 #endif
     uint8_t clip_prev_snore;
     uint8_t clip_cmd; /* 1 = clips_on and 2 = clips_off received, not yet written to NVRAM */
+#ifdef YOW_CLIP
+    uint8_t clip_dropped; /* v109: finished clips freed at sync start because too little heap was free (saturates at 255) */
+    uint8_t clip_pad;
+#else
     uint16_t clip_pad;
+#endif
 } yow_state_t;
 
 typedef struct {
@@ -115,9 +126,13 @@ _Static_assert(sizeof(yow_state_t) <= 0xC0, "yow_state_t exceeds 192-byte slot")
 _Static_assert(offsetof(yow_state_t, pending_cmd) == 35, "pending_cmd offset mismatch");
 _Static_assert(offsetof(yow_state_t, sleep_sent) == 166, "sleep_sent must replace the v104 reserved_pad low byte");
 _Static_assert(sizeof(yow_state_t) == 0xC0, "v107 uses the whole 192-byte slot");
+#ifdef YOW_CLIP
+_Static_assert(offsetof(yow_state_t, idle_last8) == 24, "idle_last8 replaces last_delta_p");
+_Static_assert(offsetof(yow_state_t, clip_dropped) == 190, "clip_dropped replaces clip_pad");
+#endif
 _Static_assert(offsetof(yow_state_t, clip_flags) == 167, "clip_flags must replace the v106 reserved_pad");
 _Static_assert(offsetof(yow_state_t, clip_optin) == 178, "clip_optin must replace the v106 reserved_pad2");
-#ifdef YOW_IDLE_HEAP
+#if defined(YOW_IDLE_HEAP) && !defined(YOW_CLIP)
 _Static_assert(offsetof(yow_state_t, idle_heap_last) == 180, "idle_heap_last replaces clip_buf");
 _Static_assert(offsetof(yow_state_t, idle_heap_min) == 184, "idle_heap_min replaces clip_last_ms");
 #else
