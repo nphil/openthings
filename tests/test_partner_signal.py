@@ -238,3 +238,64 @@ def test_empty_bed_baseline_survives_a_restart_and_late_rows() -> None:
     assert late.stay_empty_press is None
     _empty_bed(late, EMPTY_A)
     assert late.stay_empty_press == EMPTY_A
+
+
+def _night_with_a_sitting_spell(
+    spell_minutes: int = 40, partner_gain: int = 0
+) -> tuple[SleepEngine, SleepEngine]:
+    """A lies awake, sits up (mat shows B's vitals and light sleep), lies back awake, then sleeps.
+
+    `partner_gain` is added to B's mat during the spell: weight that moved onto B's side.
+    """
+    a, b = _two_in_bed()
+    end = 36 + spell_minutes
+    _feed(a, 1, [(0, 80, 18, LYING_A) for _ in range(35)])
+    _feed(a, 36, [(0 if n < 5 else 1, 65, 19, SITTING_A) for n in range(spell_minutes)])
+    _feed(a, end, [(0, 78, 16, 9200) for _ in range(111 - end)])
+    _feed(a, 111, [(1 if n < 40 else 2, 70, 15, 9200) for n in range(90)])
+    _feed(b, 4, [(0, 65, 19, LYING_B) for _ in range(32)])
+    _feed(b, 36, [(0 if n < 8 else 1, 65, 19, LYING_B + partner_gain) for n in range(spell_minutes)])
+    _feed(b, end, [(1, 62, 16, LYING_B) for _ in range(201 - end)])
+    for eng, empty in ((a, EMPTY_A), (b, EMPTY_B)):
+        _feed(eng, 201, [(15, 0, 0, empty) for _ in range(3)])
+    return a, b
+
+
+def test_night_report_does_not_count_the_partner_s_sleep() -> None:
+    from custom_components.openthings.dual_mat_fusion import build_fused_night_detail
+
+    a, b = _night_with_a_sitting_spell()
+    detail = build_fused_night_detail(a, b, "partner")
+    series = detail["series"]
+    spell = [i for i, t in enumerate(series["t"]) if _minute(36) <= t <= _minute(75)]
+
+    assert detail["crosstalk"]["partner_signal_epochs"] == 40
+    assert len(spell) == 40
+    assert {series["stage"][i] for i in spell} == {0}
+    assert {series["hr"][i] for i in spell} == {None}
+    # Sleep starts with this sleeper's own sleep, not with the 35 minutes the mat called light.
+    assert detail["sleep_start_ts"] == _minute(111)
+    assert detail["withings_score"]["metrics"]["total_sleep_s"] == 90 * 60
+    assert "40 min not counted as sleep: the mat was reading your partner" in detail["recovery_score"]["insights"]
+    # The stored minutes stay as the mat wrote them.
+    assert next(iter(a.nights.values())).samples[_minute(50)].stage == 1
+
+    partner = build_fused_night_detail(b, a, "partner")
+    assert partner["crosstalk"]["partner_signal_epochs"] == 0
+    assert partner["sleep_start_ts"] == _minute(44)
+
+
+def test_night_report_leaves_short_spells_and_lying_on_the_partner_s_side_alone() -> None:
+    from custom_components.openthings.dual_mat_fusion import build_fused_night_detail
+
+    # Eight minutes of equal vitals on a light mat happen on ordinary nights.
+    a, b = _night_with_a_sitting_spell(spell_minutes=8)
+    detail = build_fused_night_detail(a, b, "partner")
+    assert detail["crosstalk"]["partner_signal_epochs"] == 0
+    assert 65 in detail["series"]["hr"]
+
+    # The weight went to the partner's mat: lying on their side, possibly asleep.
+    a, b = _night_with_a_sitting_spell(partner_gain=1500)
+    detail = build_fused_night_detail(a, b, "partner")
+    assert detail["crosstalk"]["partner_signal_epochs"] == 0
+    assert detail["sleep_start_ts"] == _minute(41)

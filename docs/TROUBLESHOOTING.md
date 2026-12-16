@@ -38,7 +38,7 @@ This is by design (firmware `v105` and newer). `Likely asleep` is the mat's own 
 
 ### `Asleep` Stays Off, With `reading_partner` Set
 
-On a bed with two mats, a mat that carries little of its sleeper's weight (sitting up against the headboard, lying mostly on the other side) picks up the partner's heartbeat. OpenThings then keeps `Asleep` and `Likely asleep` off for that sleeper instead of reporting the partner's sleep, and sets the attribute `reading_partner` on both sensors. It clears by itself once the sleeper lies on their own mat again; `Asleep` then needs new evidence, which can take up to about 40 minutes. A mat cannot tell someone lying still and awake from someone asleep, so automations that switch things off should allow a manual override.
+On a bed with two mats, a mat that carries little of its sleeper's weight (sitting up against the headboard, lying mostly on the other side) picks up the partner's heartbeat. OpenThings then keeps `Asleep` and `Likely asleep` off for that sleeper instead of reporting the partner's sleep, and sets the attribute `reading_partner` on both sensors. It clears by itself once the sleeper lies on their own mat again; `Asleep` then needs new evidence, which can take up to about 40 minutes. The night report treats such a stretch of 10 minutes or more as awake and says so in the night's insights ("N min not counted as sleep: the mat was reading your partner"). A mat cannot tell someone lying still and awake from someone asleep, so automations that switch things off should allow a manual override.
 
 ### Firmware Could Not Be Prepared, or the Firmware Update Will Not Install
 
