@@ -57,7 +57,7 @@
   - **Resumable Checkpoints**: Firmware flashing completion (`flash_completed`) is latched so fixing a Wi-Fi typo never re-flashes the mat.
 - **Shared King Bed, Dual-Mat Fusion & Smart Sleep Analytics**:
   - Pair two mats under a shared bed (`left` and `right` sides) with unified Left/Right visualization, automatic HA area inheritance, and aggregated **`Anyone in bed`** / **`Both in bed`** binary sensors.
-  - Non-destructive 5-rule hub-side cross-correlation fusion (snoring attribution, partner-motion dampening, ghost-HR rejection, partner-side drift bridging, and 7-gate partner-cuddle HR-lockout recovery) plus persistent sleep-onset filtering, 0-minute sit-down pruning, and automatic overnight split merging (see [Architecture Overview](docs/ARCHITECTURE.md)).
+  - Non-destructive 6-rule hub-side cross-correlation fusion (snoring attribution, partner-motion dampening, ghost-HR rejection, partner-side drift bridging, 7-gate partner-cuddle HR-lockout recovery, and not counting the partner's sleep when a mat reads the wrong sleeper) plus persistent sleep-onset filtering, 0-minute sit-down pruning, and automatic overnight split merging (see [Architecture Overview](docs/ARCHITECTURE.md)).
   - Standalone mats keep individual separate-bed placement (`single`).
 - **Sleep State, Health and Detail Sensors**:
   - **Instant sleep detection (firmware `v105`)**: `Likely asleep` changes the minute the mat decides you fell asleep or woke; `Asleep` confirms it after 10 minutes and is the one to use in automations. Older firmware reports sleep about 40 minutes late.

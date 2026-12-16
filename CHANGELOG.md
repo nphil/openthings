@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Firmware (source in `firmware/`; nothing is flashed automatically)
+
+## 0.10.5
+
+### Fixed
+- **The night report no longer counts the partner's sleep as yours**: when a mat spent 10 minutes or more reading the partner (its sleeper sat up or lay off the mat), those minutes now show as awake with no heart rate, sleep onset and totals are recalculated, and the night's insights say how many minutes were not counted. Shorter stretches and lying on the partner's side are left alone. Stored data is not changed, so earlier nights are corrected too when they qualify.
+
 ## 0.10.4
 
 ### Fixed

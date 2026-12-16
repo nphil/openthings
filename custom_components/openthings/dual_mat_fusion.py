@@ -628,12 +628,19 @@ def _format_crosstalk_insight(
     ghost_epochs: int,
     cuddle_epochs: int = 0,
     cuddle_lockout_epochs: int = 0,
+    partner_signal_epochs: int = 0,
 ) -> str | None:
     """Build a concise human-readable insight line when crosstalk was filtered."""
-    total = snore_reassigned + motion_epochs + ghost_epochs + cuddle_epochs + cuddle_lockout_epochs
+    total = (
+        snore_reassigned + motion_epochs + ghost_epochs + cuddle_epochs + cuddle_lockout_epochs + partner_signal_epochs
+    )
     if total <= 0:
         return None
+    if partner_signal_epochs == total:
+        return f"{partner_signal_epochs} min not counted as sleep: the mat was reading your partner"
     parts: list[str] = []
+    if partner_signal_epochs > 0:
+        parts.append(f"{partner_signal_epochs}m reading partner")
     if cuddle_epochs > 0:
         parts.append(f"{cuddle_epochs}m partner-side drift")
     if cuddle_lockout_epochs > 0:
@@ -649,6 +656,154 @@ def _format_crosstalk_insight(
     return f"Dual-mat fusion filtered {', '.join(parts)}"
 
 
+# A mat must read its own sleeper. On a two-mat bed a sleeper who sits up or lies off
+# their mat leaves it lightly loaded, and it then reports the partner's heartbeat and
+# the partner's sleep as its own (live rows have no gain column, so the check uses load
+# and vitals). Numbers from 9 stored two-mat nights plus the night a sleeper sat up
+# against the headboard: load fell to 28-38 % and heart rate matched the partner's
+# within 1 bpm for 35 min; on the other nights the live rule held in under 0.6 % of
+# asleep minutes, in runs of at most 7 min.
+LIVE_MIRROR_HR_MAX = 3.0  # bpm
+LIVE_MIRROR_RR_MAX = 1.5  # breaths/min
+LIVE_MIRROR_MINUTES = 3  # newest minutes that both mats have
+LIVE_MIRROR_MAX_AGE_S = 900  # ... no older than this against the mat's newest minute
+LIVE_WEAK_LOAD_RATIO = 0.5  # of the load when lying on the mat
+# The night report rewrites only an episode this long; shorter ones stay as the mat wrote them.
+REPORT_PARTNER_MIN_EPOCHS = 10
+# ... and only when the weight did not go to the partner's mat (share of this mat's change).
+REPORT_PARTNER_TRANSFER_SHARE = 0.25
+# Firmware totals that describe the partner in part once such an episode is found.
+_PARTNER_SIGNAL_STALE_KEYS = (
+    "awake", "wakeupduration", "sleep_light", "lightsleepduration", "sleep_deep", "deepsleepduration",
+    "sleep_rem", "remsleepduration", "wakeupcount", "durationtosleep",
+    "hr_average", "hr_min", "hr_max", "rr_average", "rr_min", "rr_max",
+    "rmssd", "sdnn", "sdnn_1", "rmssd_start_avg", "rmssd_end_avg",
+)
+
+
+def _mirrors_partner(own: MinuteSample, other: MinuteSample | None) -> bool | None:
+    """Heart and breathing rate equal on both mats; None when either has no valid reading."""
+    if other is None:
+        return None
+    rates = (_raw_valid_hr(own), _raw_valid_hr(other), _raw_valid_rr(own), _raw_valid_rr(other))
+    if None in rates:
+        return None
+    hr, other_hr, rr, other_rr = rates
+    return abs(hr - other_hr) <= LIVE_MIRROR_HR_MAX and abs(rr - other_rr) <= LIVE_MIRROR_RR_MAX
+
+
+def _weakly_loaded(load: float, ref: float, partner_load: float | None, partner_ref: float | None) -> bool:
+    """Under half the lying load, and relatively less than the partner's mat carries."""
+    ratio = load / ref
+    return ratio < LIVE_WEAK_LOAD_RATIO and (
+        not partner_ref or partner_load is None or ratio < partner_load / partner_ref
+    )
+
+
+def _partner_signal_verdict(was: bool, judged: list[tuple[bool, bool]]) -> bool:
+    """Verdict from the newest LIVE_MIRROR_MINUTES minutes, each (mirrors partner, weakly loaded)."""
+    mirrors = sum(m for m, _ in judged)
+    weak = sum(w for _, w in judged)
+    if was:
+        return mirrors >= 2 and weak >= 1
+    return mirrors == LIVE_MIRROR_MINUTES and weak == LIVE_MIRROR_MINUTES
+
+
+def _median_at(values: dict[int, int], indices: range) -> float | None:
+    found = [values[i] for i in indices if i in values]
+    return statistics.median(found) if found else None
+
+
+def _partner_reading_ts(
+    ordered: list[MinuteSample],
+    matched: list[MinuteSample | None],
+    partner_samples: list[MinuteSample],
+) -> set[int]:
+    """Minutes of a night in which this mat reported the partner instead of its sleeper.
+
+    The live rule (live_partner_signal) walked over the whole night, with what only
+    hindsight allows: the lying load is the night's own, the minutes that triggered the
+    verdict are included, and an episode counts only when it lasted
+    REPORT_PARTNER_MIN_EPOCHS and the weight did not move onto the partner's mat (that is
+    lying on the partner's side, which the cuddle rules handle). `partner_samples` are
+    the partner's minutes for the same hours, oldest first.
+    """
+    own_empty = min((s.press_mean for s in ordered if s.stage == 15 and s.press_mean is not None), default=None)
+    if own_empty is None:
+        return set()
+    occupied = [i for i, s in enumerate(ordered) if s.stage != 15 and s.press_mean is not None]
+    loads = {i: ordered[i].press_mean - own_empty for i in occupied}
+    ref = SleepEngine.full_load([loads[i] for i in occupied])
+    if ref is None or ref <= 0:
+        return set()
+    partner_empty = min(
+        (p.press_mean for p in partner_samples if p.stage == 15 and p.press_mean is not None), default=None
+    )
+    partner_loads: dict[int, int] = {}
+    partner_ref: float | None = None
+    if partner_empty is not None:
+        partner_ref = SleepEngine.full_load(
+            [p.press_mean - partner_empty for p in partner_samples if p.stage != 15 and p.press_mean is not None]
+        )
+        for i in occupied:
+            p = matched[i]
+            if p is not None and p.stage != 15 and p.press_mean is not None:
+                partner_loads[i] = p.press_mean - partner_empty
+    weak = {i: _weakly_loaded(loads[i], ref, partner_loads.get(i), partner_ref) for i in occupied}
+    mirror = {i: _mirrors_partner(ordered[i], matched[i]) for i in occupied}
+
+    episodes: list[tuple[int, int]] = []
+    recent: list[int] = []  # newest minutes with a reading on both mats
+    start: int | None = None
+    prev: int | None = None
+    for i in occupied:
+        if prev is not None and (i != prev + 1 or ordered[i].t - ordered[prev].t > NEIGHBOR_MAX_GAP_S):
+            # Out of bed, or a hole in the data: whatever was going on ends there.
+            if start is not None:
+                episodes.append((start, prev))
+            start, recent = None, []
+        if mirror[i] is not None:
+            recent = [*recent[-(LIVE_MIRROR_MINUTES - 1) :], i]
+        window = [j for j in recent if ordered[i].t - ordered[j].t <= LIVE_MIRROR_MAX_AGE_S]
+        if len(window) == LIVE_MIRROR_MINUTES:
+            active = _partner_signal_verdict(start is not None, [(bool(mirror[j]), weak[j]) for j in window])
+            if active and start is None:
+                start = window[0]
+            elif not active and start is not None and prev is not None:
+                episodes.append((start, prev))
+                start = None
+        prev = i
+    if start is not None and prev is not None:
+        episodes.append((start, prev))
+
+    found: set[int] = set()
+    flank = CUDDLE_FLANK_WINDOW
+    for first, last in episodes:
+        while last > first and not (weak[last] and mirror[last] is not False):
+            last -= 1
+        # Minutes with the full load back in between (lying down for a while) are the sleeper's own.
+        off_mat = [i for i in range(first, last + 1) if weak[i]]
+        if len(off_mat) < REPORT_PARTNER_MIN_EPOCHS:
+            continue
+        went_to_partner = False
+        for outside, inside in (
+            (range(first - flank, first), range(first, first + flank)),
+            (range(last + 1, last + 1 + flank), range(last - flank + 1, last + 1)),
+        ):
+            own_out, own_in = _median_at(loads, outside), _median_at(loads, inside)
+            partner_out, partner_in = _median_at(partner_loads, outside), _median_at(partner_loads, inside)
+            if own_out is None or own_in is None or partner_out is None or partner_in is None:
+                continue
+            left_own = own_out - own_in
+            if left_own >= CUDDLE_SELF_DELTA_MIN_MMHG * 100 and partner_in - partner_out >= max(
+                CUDDLE_PARTNER_DELTA_MIN_MMHG * 100, REPORT_PARTNER_TRANSFER_SHARE * left_own
+            ):
+                went_to_partner = True
+        if not went_to_partner:
+            found.update(ordered[i].t for i in off_mat)
+    return found
+
+
 @dataclass
 class FusedNightView:
     """Non-destructive fused representation of one NightSession."""
@@ -662,12 +817,15 @@ class FusedNightView:
     vital_suppressed_ts: set[int]
     cuddle_gap_bridged_ts: set[int] = None  # type: ignore[assignment]
     cuddle_lockout_ts: set[int] = None  # type: ignore[assignment]
+    partner_signal_ts: set[int] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.cuddle_gap_bridged_ts is None:
             self.cuddle_gap_bridged_ts = set()
         if self.cuddle_lockout_ts is None:
             self.cuddle_lockout_ts = set()
+        if self.partner_signal_ts is None:
+            self.partner_signal_ts = set()
 
 
 def fuse_night_session(
@@ -694,6 +852,7 @@ def fuse_night_session(
             "cuddle_gap_runs": 0,
             "cuddle_lockout_epochs": 0,
             "cuddle_lockout_runs": 0,
+            "partner_signal_epochs": 0,
             "total_filtered_epochs": 0,
             "raw_snoring_s": raw_m["snoring_s"],
             "fused_snoring_s": raw_m["snoring_s"],
@@ -813,14 +972,25 @@ def fuse_night_session(
     cuddle_stage_target, cuddle_run_count = _detect_cuddle_gap_runs(ordered, matched)
     cuddle_bridged_ts: set[int] = set(cuddle_stage_target)
 
+    # Rule 6: the mat was reading the partner (its sleeper sat up or lay off the mat).
+    partner_signal_ts = _partner_reading_ts(
+        ordered, matched, sorted((p for bucket in buckets.values() for p in bucket), key=lambda p: p.t)
+    )
+    # Those minutes are nobody's sleep on this mat: no other rule turns them into sleep.
+    motion_stage_smoothed_ts -= partner_signal_ts
+
     # Rule 5: Partner-cuddle HR-lockout recovery (Awake -> Light when sleeping partner overlaps).
     cuddle_lockout_target, cuddle_lockout_run_count = _detect_cuddle_hr_lockout_runs(ordered, matched)
-    cuddle_lockout_ts: set[int] = set(cuddle_lockout_target) - cuddle_bridged_ts - motion_stage_smoothed_ts
+    cuddle_lockout_ts: set[int] = (
+        set(cuddle_lockout_target) - cuddle_bridged_ts - motion_stage_smoothed_ts - partner_signal_ts
+    )
 
     motion_vital_ts = motion_hr_filtered_ts | motion_rr_filtered_ts
     motion_epochs_ts = motion_stage_smoothed_ts | motion_vital_ts
-    vital_suppressed_ts = motion_vital_ts | ghost_hr_ts
-    filtered_ts = snore_reassigned_ts | motion_epochs_ts | ghost_hr_ts | cuddle_bridged_ts | cuddle_lockout_ts
+    vital_suppressed_ts = motion_vital_ts | ghost_hr_ts | partner_signal_ts
+    filtered_ts = (
+        snore_reassigned_ts | motion_epochs_ts | ghost_hr_ts | cuddle_bridged_ts | cuddle_lockout_ts | partner_signal_ts
+    )
 
     if not filtered_ts:
         crosstalk = {
@@ -835,6 +1005,7 @@ def fuse_night_session(
             "cuddle_gap_runs": 0,
             "cuddle_lockout_epochs": 0,
             "cuddle_lockout_runs": 0,
+            "partner_signal_epochs": 0,
             "total_filtered_epochs": 0,
             "raw_snoring_s": raw_m["snoring_s"],
             "fused_snoring_s": raw_m["snoring_s"],
@@ -880,6 +1051,12 @@ def fuse_night_session(
         if s.t in motion_rr_filtered_ts or s.t in ghost_hr_ts:
             cs.rr = None
             cs.rr_filtered = None
+        if s.t in partner_signal_ts:
+            # The stage and vitals of these minutes are the partner's. This sleeper was
+            # in bed and not on the mat: count the time as awake, with no readings.
+            cs.stage = 0
+            cs.hr = cs.hr_filtered = cs.rr = cs.rr_filtered = None
+            cs.hrv_rmssd = cs.hrv_sdnn = None
         cloned_samples[s.t] = cs
 
     if vital_suppressed_ts or motion_stage_smoothed_ts:
@@ -947,6 +1124,11 @@ def fuse_night_session(
         for k in ("rr_average", "rr_min", "rr_max"):
             cloned_events.pop(k, None)
             cloned_summary.pop(k, None)
+    if partner_signal_ts:
+        # The mat's own totals for the night include the partner's sleep: use the fused minutes.
+        for k in _PARTNER_SIGNAL_STALE_KEYS:
+            cloned_events.pop(k, None)
+            cloned_summary.pop(k, None)
 
     fused_night = NightSession(
         night_id=night.night_id,
@@ -970,6 +1152,7 @@ def fuse_night_session(
         len(ghost_hr_ts),
         len(cuddle_bridged_ts),
         len(cuddle_lockout_ts),
+        len(partner_signal_ts),
     )
     if insight_line:
         insights = list(fused_rs.get("insights") or [])
@@ -993,6 +1176,7 @@ def fuse_night_session(
         "cuddle_gap_runs": cuddle_run_count,
         "cuddle_lockout_epochs": len(cuddle_lockout_ts),
         "cuddle_lockout_runs": cuddle_lockout_run_count,
+        "partner_signal_epochs": len(partner_signal_ts),
         "total_filtered_epochs": len(filtered_ts),
         "raw_snoring_s": raw_m["snoring_s"],
         "fused_snoring_s": fused_m["snoring_s"],
@@ -1013,19 +1197,8 @@ def fuse_night_session(
         vital_suppressed_ts=vital_suppressed_ts,
         cuddle_gap_bridged_ts=cuddle_bridged_ts,
         cuddle_lockout_ts=cuddle_lockout_ts,
+        partner_signal_ts=partner_signal_ts,
     )
-
-
-# Live check that a mat carries its own sleeper (no gain column in live rows, so it
-# uses load and vitals). Numbers from 9 stored two-mat nights plus the night a sleeper
-# sat up against the headboard: load fell to 28-38 % and heart rate matched the
-# partner's within 1 bpm for 35 min; on the other nights the rule held in under 0.5 %
-# of asleep minutes.
-LIVE_MIRROR_HR_MAX = 3.0  # bpm
-LIVE_MIRROR_RR_MAX = 1.5  # breaths/min
-LIVE_MIRROR_MINUTES = 3  # newest minutes that both mats have
-LIVE_MIRROR_MAX_AGE_S = 900  # ... no older than this against the mat's newest minute
-LIVE_WEAK_LOAD_RATIO = 0.5  # of the load when lying on the mat
 
 
 def live_partner_signal(self_engine: SleepEngine, partner_engine: SleepEngine) -> bool:
@@ -1050,30 +1223,16 @@ def live_partner_signal(self_engine: SleepEngine, partner_engine: SleepEngine) -
     partner_ref = partner_engine.load_reference(list(partner_loads.values()))
 
     newest = loads[-1][0]
-    mirrors = weak = judged = 0
+    judged: list[tuple[bool, bool]] = []
     for t, load in reversed(loads):
-        if judged == LIVE_MIRROR_MINUTES or newest - t > LIVE_MIRROR_MAX_AGE_S:
+        if len(judged) == LIVE_MIRROR_MINUTES or newest - t > LIVE_MIRROR_MAX_AGE_S:
             break
-        own, other = night.samples[t], partner_night.samples.get(t)
-        if other is None:
-            continue
-        rates = (_raw_valid_hr(own), _raw_valid_hr(other), _raw_valid_rr(own), _raw_valid_rr(other))
-        if None in rates:
-            continue
-        judged += 1
-        hr, other_hr, rr, other_rr = rates
-        if abs(hr - other_hr) <= LIVE_MIRROR_HR_MAX and abs(rr - other_rr) <= LIVE_MIRROR_RR_MAX:
-            mirrors += 1
-        ratio = load / ref
-        if ratio < LIVE_WEAK_LOAD_RATIO and (
-            not partner_ref or t not in partner_loads or ratio < partner_loads[t] / partner_ref
-        ):
-            weak += 1
-    if judged < LIVE_MIRROR_MINUTES:
+        mirrors = _mirrors_partner(night.samples[t], partner_night.samples.get(t))
+        if mirrors is not None:
+            judged.append((mirrors, _weakly_loaded(load, ref, partner_loads.get(t), partner_ref)))
+    if len(judged) < LIVE_MIRROR_MINUTES:
         return was
-    if was:
-        return mirrors >= 2 and weak >= 1
-    return mirrors == LIVE_MIRROR_MINUTES and weak == LIVE_MIRROR_MINUTES
+    return _partner_signal_verdict(was, judged)
 
 
 def build_fused_snapshot(
