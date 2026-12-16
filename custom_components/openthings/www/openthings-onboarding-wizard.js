@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.10.6";
-import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.6";
+import { OT_BRAND } from "./openthings-brand.js?v=0.10.7";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.7";
 
 const STAGE_INDEX = Object.freeze({
   idle: 0,

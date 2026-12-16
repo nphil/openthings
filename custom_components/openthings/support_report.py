@@ -66,9 +66,13 @@ _TOKEN = re.compile(
     re.IGNORECASE,
 )
 _KEYED = re.compile(
-    r"\b(token|secret|kl_secret|password|passwd|key|url|ssid|host|user_name|name)=('[^']*'|\"[^\"]*\"|[^\s,;)]+)",
+    r"\b(token|secret|kl_secret|password|passwd|key|url|ssid|host|user_name|name|user_id|userid|in_bed)"
+    r"=('[^']*'|\"[^\"]*\"|[^\s,;)]+)",
     re.IGNORECASE,
 )
+# Routine log lines that say when someone got into or out of bed, fell asleep or woke up.
+# They are left out of the report; a warning or an error is always kept.
+_LIFE_LINES = ("Event ingested", "Activity ingested", "Partner signal")
 _HOME_DIR = re.compile(r"(/home/|/Users/)[^/\s]+")
 # Too common to be private, and replacing them would garble ordinary log text.
 _PLAIN_WORDS = frozenset(
@@ -248,14 +252,16 @@ def build_support_report(
     body = _setup_lines(setup, gatt) if (ble_address or setup or gatt) else []
     foot = [
         "",
-        "Removed before export: device and network addresses, names of mats, people, beds, rooms and "
-        "Wi-Fi networks, and anything that looks like a key.",
+        "Removed before export: device and network addresses, account numbers, names of mats, people, beds, "
+        "rooms and Wi-Fi networks, anything that looks like a key, and the log lines that say when someone "
+        "was in bed or asleep.",
     ]
 
     shown = [
         f"{time.strftime('%m-%d %H:%M:%S', time.gmtime(created))} {level} {module}: {redact(text)[:ENTRY_MAX]}"
-        for created, level, module, text in list(entries)[-LOG_SHOWN:]
-    ]
+        for created, level, module, text in list(entries)
+        if level not in ("INFO", "DEBUG") or not text.startswith(_LIFE_LINES)
+    ][-LOG_SHOWN:]
     fixed = redact("\n".join(head + body))
     room = REPORT_MAX - len(fixed) - len(foot[1]) - 200
     while shown and sum(len(line) + 1 for line in shown) > room:
