@@ -30,6 +30,9 @@
 
 **OpenThings** is a fully local Home Assistant integration and Lovelace card for custom-firmware Withings smart home and health devices. It replaces proprietary cloud polling with a local TLS/HTTP endpoint running inside Home Assistant, paired with guided Bluetooth onboarding via Home Assistant Bluetooth and a built-in historical statistics importer.
 
+> [!WARNING]
+> **Experimental.** I am still testing and tweaking the custom firmware to make sure everything works reliably, so expect rough edges and changes between releases. Bug reports are appreciated: please [open an issue](https://github.com/nphil/openthings/issues) with your device model, firmware version and the relevant Home Assistant log lines.
+
 > No proprietary firmware binaries, keys, or user telemetry are shipped in this repository. Only open-source binary patch sources, patch recipes, and verification tools are included.
 
 ## Preview
