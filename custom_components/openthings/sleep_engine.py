@@ -957,6 +957,12 @@ class SleepEngine:
         self.push_since: int = 0  # epoch the current push state started
         self.asleep_latch: bool = False  # confirmed asleep (debounced)
         self.bed_entry_ts: int = 0  # epoch of the in_bed event that started this stay
+        # Shared-bed check that the mat really carries its own sleeper (see
+        # dual_mat_fusion.live_partner_signal). Pressures are raw units (mmHg x 100).
+        self._empty_press_recent: list[int] = []  # last empty-bed pressures seen
+        self.stay_empty_press: int | None = None  # empty-bed pressure when this stay began
+        self.load_ref_hist: list[int] = []  # full load of recent long stays
+        self.partner_signal: bool = False  # newest minutes carry the partner's heartbeat
 
     def _bump_rev(self) -> None:
         self._rev += 1
@@ -1150,7 +1156,7 @@ class SleepEngine:
         if event_type == EVENT_IN_BED:
             if not prev_in_bed:
                 self._clear_push_state()
-                self.bed_entry_ts = ts
+                self._begin_stay(ts)
             self.in_bed = True
             gap = ts - prev_ts if prev_ts > 0 else NEW_NIGHT_GAP_S + 1
             force_new = not prev_in_bed and gap >= NEW_NIGHT_GAP_S
@@ -1160,6 +1166,7 @@ class SleepEngine:
             self._active_night_id = night.night_id
             self._recompute_night(night)
         elif event_type == EVENT_OUT_OF_BED:
+            self._end_stay()
             self.in_bed = False
             self._clear_push_state()
             night = self._latest_night()
@@ -1196,6 +1203,9 @@ class SleepEngine:
             # The mat pushes "asleep" for the minute someone gets into bed and takes
             # it back 1 to 2 minutes later (seen on every bed entry).
             return
+        if asleep and self.partner_signal:
+            # The mat is reading the partner, so this is the partner's sleep.
+            return
         self.push_ts = ts
         if self.push_asleep is not asleep:
             self.push_asleep = asleep
@@ -1209,6 +1219,11 @@ class SleepEngine:
             return False
         s = night.samples[max(night.samples)]
         if s.stage == 15 or s.t <= self.push_ts or s.t < self.last_presence_ts - 60:
+            return False
+        if self.partner_signal:
+            # These minutes describe the partner. Skip them for good, so only a
+            # minute newer than the episode can count as this sleeper's sleep.
+            self.push_ts = s.t
             return False
         if s.still_awake == 1:
             new_state = False
@@ -1256,6 +1271,13 @@ class SleepEngine:
 
     def _sleep_signal_fields(self, sample_asleep: bool) -> dict[str, Any]:
         """likely_asleep / asleep / asleep_since_ts / sleep_signal for snapshots."""
+        if self.partner_signal and self.in_bed:
+            return {
+                "likely_asleep": False,
+                "asleep": False,
+                "asleep_since_ts": None,
+                "sleep_signal": "partner",
+            }
         if not self.push_supported:
             return {
                 "likely_asleep": bool(sample_asleep),
@@ -1271,6 +1293,78 @@ class SleepEngine:
             "sleep_signal": "push",
         }
 
+    def _note_empty_press(self, ts: int, press: int | None) -> None:
+        """Remember empty-bed pressure rows; the last few give the stay's baseline."""
+        if press is None:
+            return
+        if self.in_bed:
+            # A late row from before this stay began may still lower the baseline;
+            # the minute of getting in is already partly loaded and is left out.
+            if (
+                self.bed_entry_ts - 600 <= ts <= self.bed_entry_ts - 60
+                and self.stay_empty_press is not None
+            ):
+                self.stay_empty_press = min(self.stay_empty_press, press)
+            return
+        self._empty_press_recent = [*self._empty_press_recent[-2:], press]
+
+    def _begin_stay(self, ts: int) -> None:
+        self.bed_entry_ts = ts
+        self.stay_empty_press = min(self._empty_press_recent) if self._empty_press_recent else None
+        self.partner_signal = False
+
+    def _end_stay(self) -> None:
+        """Keep the full load of a long stay as a reference for later nights."""
+        loads = [load for _, load in self.stay_loads()]
+        full = self.full_load(loads) if len(loads) >= 60 else None
+        if full is not None and full > 0:
+            self.load_ref_hist = [*self.load_ref_hist[-6:], full]
+        self.partner_signal = False
+
+    def stay_loads(self) -> list[tuple[int, int]]:
+        """(minute, pressure above the empty bed) for occupied minutes of this stay."""
+        night = self._latest_night()
+        if night is None or not self.in_bed or self.stay_empty_press is None:
+            return []
+        start = self.bed_entry_ts - 60
+        return [
+            (t, s.press_mean - self.stay_empty_press)
+            for t, s in sorted(night.samples.items())
+            if t >= start and s.stage != 15 and s.press_mean is not None
+        ]
+
+    @staticmethod
+    def full_load(loads: list[int]) -> int | None:
+        """Highest 5-minute median load: the sleeper lying fully on the mat."""
+        if len(loads) < 5:
+            return None
+        return max(int(statistics.median(loads[i - 4 : i + 1])) for i in range(4, len(loads)))
+
+    def load_reference(self, loads: list[int]) -> float | None:
+        """Load that counts as lying on the mat: this stay's, or recent nights' if higher."""
+        stay = self.full_load(loads)
+        typical = statistics.median(self.load_ref_hist) if len(self.load_ref_hist) >= 3 else None
+        known = [v for v in (stay, typical) if v is not None and v > 0]
+        return max(known) if known else None
+
+    def set_partner_signal(self, active: bool) -> bool:
+        """Hub verdict on a shared bed; True when it changed.
+
+        While active the mat's sleep signal is not this sleeper's: asleep is withdrawn
+        and only evidence newer than the episode can bring it back.
+        """
+        active = bool(active)
+        if active == self.partner_signal:
+            return False
+        self.partner_signal = active
+        if active:
+            self._clear_push_state()
+            night = self._latest_night()
+            if night is not None and night.samples:
+                self.push_ts = max(self.push_ts, max(night.samples))
+        self._bump_rev()
+        return True
+
     def _apply_row_presence(self, ts: int, stage: int | None, night: NightSession | None) -> None:
         """Shared presence rule for sample rows (maint CSV and high-frequency uploads).
 
@@ -1281,6 +1375,8 @@ class SleepEngine:
         if stage in (0, 1, 2, 3):
             if ts > self.last_presence_ts:
                 self.last_presence_ts = ts
+                if not self.in_bed:
+                    self._begin_stay(ts)
                 self.in_bed = True
         elif stage == 15 and ts >= self.last_presence_ts:
             had_occupied_since_event = night is None or any(
@@ -1289,6 +1385,8 @@ class SleepEngine:
             )
             if had_occupied_since_event or ts >= self.last_presence_ts + 180:
                 self.last_presence_ts = ts
+                if self.in_bed:
+                    self._end_stay()
                 self.in_bed = False
 
     def ingest_maint_csv(self, csv_text: str) -> int:
@@ -1354,6 +1452,7 @@ class SleepEngine:
                 latest_ts = ts
 
             if sample.stage == 15:
+                self._note_empty_press(ts, sample.press_mean)
                 existing_night = self._find_existing_real_night_for_ts(ts, max_gap_s=300)
                 if existing_night is not None:
                     ref_end = self._last_occupied_ts(existing_night) or existing_night.start_ts
@@ -1447,6 +1546,8 @@ class SleepEngine:
                 has_vitals = any((parsed_fields.get(k) or 0) > 0 for k in ("hr", "rr", "hrv_rmssd", "hrv_sdnn"))
                 is_idle_row = parsed_fields.get("stage") in (None, 15) and not has_vitals
                 if is_idle_row:
+                    if parsed_fields.get("stage") == 15:
+                        self._note_empty_press(ts, parsed_fields.get("press_mean"))
                     night = self._find_existing_real_night_for_ts(ts, max_gap_s=300)
                     if night is None:
                         if parsed_fields.get("stage") == 15:
@@ -2060,6 +2161,9 @@ class SleepEngine:
             "push_since": self.push_since,
             "asleep_latch": self.asleep_latch,
             "bed_entry_ts": self.bed_entry_ts,
+            "stay_empty_press": self.stay_empty_press,
+            "load_ref_hist": list(self.load_ref_hist),
+            "partner_signal": self.partner_signal,
             "nights": [self.nights[nid].to_dict() for nid in ids],
         }
 
@@ -2289,6 +2393,9 @@ class SleepEngine:
         eng.push_since = int(raw.get("push_since", 0) or 0)
         eng.asleep_latch = bool(raw.get("asleep_latch", False))
         eng.bed_entry_ts = int(raw.get("bed_entry_ts", 0) or 0)
+        eng.stay_empty_press = _opt_int(raw.get("stay_empty_press"))
+        eng.load_ref_hist = [int(v) for v in raw.get("load_ref_hist") or [] if isinstance(v, (int, float))][-7:]
+        eng.partner_signal = bool(raw.get("partner_signal", False))
         for item in raw.get("nights", []):
             night = NightSession.from_dict(item)
             eng.nights[night.night_id] = night

@@ -1016,6 +1016,66 @@ def fuse_night_session(
     )
 
 
+# Live check that a mat carries its own sleeper (no gain column in live rows, so it
+# uses load and vitals). Numbers from 9 stored two-mat nights plus the night a sleeper
+# sat up against the headboard: load fell to 28-38 % and heart rate matched the
+# partner's within 1 bpm for 35 min; on the other nights the rule held in under 0.5 %
+# of asleep minutes.
+LIVE_MIRROR_HR_MAX = 3.0  # bpm
+LIVE_MIRROR_RR_MAX = 1.5  # breaths/min
+LIVE_MIRROR_MINUTES = 3  # newest minutes that both mats have
+LIVE_MIRROR_MAX_AGE_S = 900  # ... no older than this against the mat's newest minute
+LIVE_WEAK_LOAD_RATIO = 0.5  # of the load when lying on the mat
+
+
+def live_partner_signal(self_engine: SleepEngine, partner_engine: SleepEngine) -> bool:
+    """True when this mat's newest minutes carry the partner's heartbeat, not its sleeper's.
+
+    Starts when the newest LIVE_MIRROR_MINUTES minutes present on both mats all show
+    heart and breathing rate equal to the partner's while this mat carries less than
+    half its lying load (and relatively less than the partner's mat). Ends when the
+    rates differ in at least two of those minutes or the load is back in all of them.
+    Without enough data the previous verdict stands.
+    """
+    was = self_engine.partner_signal
+    if not (self_engine.in_bed and partner_engine.in_bed):
+        return False
+    night = self_engine._latest_night()
+    partner_night = partner_engine._latest_night()
+    loads = self_engine.stay_loads()
+    ref = self_engine.load_reference([load for _, load in loads])
+    if night is None or partner_night is None or not loads or ref is None:
+        return was
+    partner_loads = dict(partner_engine.stay_loads())
+    partner_ref = partner_engine.load_reference(list(partner_loads.values()))
+
+    newest = loads[-1][0]
+    mirrors = weak = judged = 0
+    for t, load in reversed(loads):
+        if judged == LIVE_MIRROR_MINUTES or newest - t > LIVE_MIRROR_MAX_AGE_S:
+            break
+        own, other = night.samples[t], partner_night.samples.get(t)
+        if other is None:
+            continue
+        rates = (_raw_valid_hr(own), _raw_valid_hr(other), _raw_valid_rr(own), _raw_valid_rr(other))
+        if None in rates:
+            continue
+        judged += 1
+        hr, other_hr, rr, other_rr = rates
+        if abs(hr - other_hr) <= LIVE_MIRROR_HR_MAX and abs(rr - other_rr) <= LIVE_MIRROR_RR_MAX:
+            mirrors += 1
+        ratio = load / ref
+        if ratio < LIVE_WEAK_LOAD_RATIO and (
+            not partner_ref or t not in partner_loads or ratio < partner_loads[t] / partner_ref
+        ):
+            weak += 1
+    if judged < LIVE_MIRROR_MINUTES:
+        return was
+    if was:
+        return mirrors >= 2 and weak >= 1
+    return mirrors == LIVE_MIRROR_MINUTES and weak == LIVE_MIRROR_MINUTES
+
+
 def build_fused_snapshot(
     self_engine: SleepEngine,
     partner_engine: SleepEngine,

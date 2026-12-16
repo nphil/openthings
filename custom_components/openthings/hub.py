@@ -76,6 +76,7 @@ from .dual_mat_fusion import (
     build_fused_night_detail,
     build_fused_overview,
     build_fused_snapshot,
+    live_partner_signal,
 )
 from .debug_streams import derive_night_detail
 from .live_vitals import LiveVitalsEstimator
@@ -583,6 +584,9 @@ class OpenThingsHub:
         if cached is not None and cached[0] == cache_key:
             return self._with_snapshot_detail(dev, cached[1])
         snap = build_fused_snapshot(dev.engine, partner.engine, partner.mac)
+        if dev.engine.partner_signal and dev.engine.in_bed:
+            # The mat's newest minutes describe the partner: no stage or vitals for this sleeper.
+            snap = {**snap, "sleep_stage": "awake", "heart_rate": None, "respiratory_rate": None}
         self._fusion_snap_cache[norm] = (cache_key, snap)
         return self._with_snapshot_detail(dev, snap)
 
@@ -768,7 +772,24 @@ class OpenThingsHub:
         dev.engine.set_sleep_push_supported(
             (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE
         )
-        return dev.engine.tick(int(time.time()))
+        changed = self._refresh_partner_signal(dev)
+        return dev.engine.tick(int(time.time())) or changed
+
+    def _refresh_partner_signal(self, dev: OpenThingsDevice) -> bool:
+        """On a shared bed, tell both engines whether their mat is reading the partner."""
+        partner = self.get_partner_device(dev.mac)
+        if partner is None:
+            return dev.engine.set_partner_signal(False)
+        changed = False
+        for mat, other in ((dev, partner), (partner, dev)):
+            if mat.engine.set_partner_signal(live_partner_signal(mat.engine, other.engine)):
+                changed = True
+                _LOGGER.info(
+                    "Partner signal %s mac=%s (asleep is withheld while the mat reads the partner)",
+                    "started" if mat.engine.partner_signal else "ended",
+                    mat.mac,
+                )
+        return changed
 
     async def _check_mat_staleness(self, _now: datetime) -> None:
         """Rewrite entity states when a mat's stale status flips or its asleep latch
