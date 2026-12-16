@@ -31,7 +31,7 @@
 **OpenThings** is a fully local Home Assistant integration and Lovelace card for custom-firmware Withings smart home and health devices. It replaces proprietary cloud polling with a local TLS/HTTP endpoint running inside Home Assistant, paired with guided Bluetooth onboarding via Home Assistant Bluetooth and a built-in historical statistics importer.
 
 > [!WARNING]
-> **Experimental.** I am still testing and tweaking the custom firmware to make sure everything works reliably, so expect rough edges and changes between releases. Bug reports are appreciated: use **Copy report for GitHub** in the setup wizard (or Settings > Firmware > Report a problem), which collects versions and logs with private details removed, and paste it into a [new issue](https://github.com/nphil/openthings/issues/new/choose).
+> **Experimental.** I am still testing and tweaking the custom firmware to make sure everything works reliably, so expect rough edges and changes between releases. Bug reports are appreciated: use **Copy report for GitHub** in the setup wizard (or Settings > Firmware > Report a problem), which collects versions and logs with private details removed, and paste it into a [new issue](https://github.com/nphil/openthings/issues/new/choose). Focusing on the sleep mats for now, scales and other Withings stuff to come later.
 
 > No proprietary firmware binaries, keys, or user telemetry are shipped in this repository. Only open-source binary patch sources, patch recipes, and verification tools are included.
 
