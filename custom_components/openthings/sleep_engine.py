@@ -1298,13 +1298,11 @@ class SleepEngine:
         if press is None:
             return
         if self.in_bed:
-            # A late row from before this stay began may still lower the baseline;
-            # the minute of getting in is already partly loaded and is left out.
-            if (
-                self.bed_entry_ts - 600 <= ts <= self.bed_entry_ts - 60
-                and self.stay_empty_press is not None
-            ):
-                self.stay_empty_press = min(self.stay_empty_press, press)
+            # A late row from just before this stay began may still set or lower the
+            # baseline; the minute of getting in is already partly loaded and is left out.
+            if self.bed_entry_ts - 600 <= ts <= self.bed_entry_ts - 60:
+                known = self.stay_empty_press
+                self.stay_empty_press = press if known is None else min(known, press)
             return
         self._empty_press_recent = [*self._empty_press_recent[-2:], press]
 
@@ -2161,6 +2159,7 @@ class SleepEngine:
             "push_since": self.push_since,
             "asleep_latch": self.asleep_latch,
             "bed_entry_ts": self.bed_entry_ts,
+            "empty_press_recent": list(self._empty_press_recent),
             "stay_empty_press": self.stay_empty_press,
             "load_ref_hist": list(self.load_ref_hist),
             "partner_signal": self.partner_signal,
@@ -2393,6 +2392,9 @@ class SleepEngine:
         eng.push_since = int(raw.get("push_since", 0) or 0)
         eng.asleep_latch = bool(raw.get("asleep_latch", False))
         eng.bed_entry_ts = int(raw.get("bed_entry_ts", 0) or 0)
+        eng._empty_press_recent = [
+            int(v) for v in raw.get("empty_press_recent") or [] if isinstance(v, (int, float))
+        ][-3:]
         eng.stay_empty_press = _opt_int(raw.get("stay_empty_press"))
         eng.load_ref_hist = [int(v) for v in raw.get("load_ref_hist") or [] if isinstance(v, (int, float))][-7:]
         eng.partner_signal = bool(raw.get("partner_signal", False))

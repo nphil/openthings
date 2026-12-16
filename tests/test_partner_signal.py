@@ -222,3 +222,19 @@ def test_hub_withholds_stage_and_vitals_while_the_mat_reads_the_partner(tmp_path
     asleep = next(d for d in BINARY_DESCRIPTIONS if d.key == "asleep")
     assert OpenThingsBinarySensor(hub, mac_a, asleep).extra_state_attributes == {"reading_partner": True}
     assert OpenThingsBinarySensor(hub, mac_b, asleep).extra_state_attributes is None
+
+
+def test_empty_bed_baseline_survives_a_restart_and_late_rows() -> None:
+    # Home Assistant restarted between the last empty-bed upload and getting into bed.
+    before = SleepEngine()
+    _empty_bed(before, EMPTY_A)
+    after = SleepEngine.from_storage_dict(before.to_storage_dict())
+    after.ingest_event(EVENT_IN_BED, T0 + 21)
+    assert after.stay_empty_press == EMPTY_A
+
+    # Nothing seen before the stay: the rows from just before it arrive afterwards.
+    late = SleepEngine()
+    late.ingest_event(EVENT_IN_BED, T0 + 21)
+    assert late.stay_empty_press is None
+    _empty_bed(late, EMPTY_A)
+    assert late.stay_empty_press == EMPTY_A
