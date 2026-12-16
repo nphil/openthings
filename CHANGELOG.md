@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.7
+
+### Fixed
+- **The support report said more than it should**: a mat's Withings account number (`user_id`) and the log lines that show when someone got into bed or fell asleep could appear in "Copy report for GitHub". Both are now removed, together with the `in_bed` value on upload lines. Warnings and errors are still always included. Found on the first report from a real home, before anyone had posted one.
+
 ## 0.10.6
 
 Needs Home Assistant 2026.8 or newer.

@@ -72,6 +72,10 @@ FAILED_CHECK = {
 }
 ENTRIES = [
     (NOW - 60, "INFO", "hub", f"Session opened mac={MAT_MAC} fw=105 from 198.51.100.7"),
+    (NOW - 58, "INFO", "hub", f"Session opened mac={MAT_MAC} fw=105 user_id=7654321 latency_ms=0.20"),
+    (NOW - 57, "INFO", "hub", f"Event ingested mac={MAT_MAC} type=76 (asleep) epoch=1799999000 in_bed=True latency_ms=0.20"),
+    (NOW - 56, "INFO", "hub", f"Maint ingested mac={MAT_MAC} type=4 rows=322 in_bed=True"),
+    (NOW - 55, "WARNING", "hub", f"Partner signal check failed for {MAT_MAC}"),
     (NOW - 50, "INFO", "ble_ota", f"BLE connecting {NEW_BLE} via source=AA:BB:CC:00:00:99 rssi=-54 (attempt 1)"),
     (NOW - 49, "INFO", "ble_ota", f"BLE setup channel {WPP_CHAR_UUIDS[1]} on {NEW_BLE}"),
     (NOW - 40, "INFO", "hub", "Staged Wi-Fi OTA mac=AABBCC000001 target_fw=108 size=923576 token=s3cret-token url=https://castle.example:8445/fw"),
@@ -100,6 +104,11 @@ def test_report_keeps_what_helps_and_removes_what_is_private(tmp_path: Path) -> 
     assert "BLE connecting [new mat bluetooth] via source=[address 1] rssi=-54" in text
     assert "password=[removed] failed for [person] in the [room] (wifi mac [new mat])" in text
     assert "/home/[user]/ha/x.py" in text and "[32 hex characters]" in text
+    # Account numbers and when someone was in bed or asleep stay out; problems are always kept.
+    assert "fw=105 user_id=[removed] latency_ms=0.20" in text and "7654321" not in text
+    assert "Maint ingested mac=[mat 1] type=4 rows=322 in_bed=[removed]" in text
+    assert "Event ingested" not in text and "asleep)" not in text
+    assert "WARNING hub: Partner signal check failed for [mat 1]" in text
 
 
 def test_report_without_a_running_hub_or_any_data_still_says_so() -> None:
