@@ -11,7 +11,8 @@ Local Home Assistant integration for Withings devices (WSM02 sleep mat with cust
 ## Run and test
 - Integration tests: `uv run -q --no-project --python 3.14 --with pytest,pytest-asyncio,aiohttp,cryptography,voluptuous,homeassistant,pyyaml,bleak-retry-connector env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -p asyncio -q tests`
 - Firmware tests: `WSM02_STOCK_PATH=<stock dump> uv run -q --no-project --python 3.12 --with capstone,unicorn,pyelftools python firmware/wsm02_v107/test_v107.py` (same pattern for v105, v106).
-- Card: `node --check custom_components/openthings/www/openthings-sleep-card.js`, then look at it in a browser.
+- Card: `node --check custom_components/openthings/www/openthings-sleep-card.js`, then look at it in a browser. Without Home Assistant: `uv run --no-project --python 3.14 --with aiohttp,cryptography,voluptuous,homeassistant,pyyaml,bleak-retry-connector python tools/card_demo/serve.py` and open `http://127.0.0.1:8099/` (`?theme=dark` for dark). It shows two made-up sleepers on one bed; the data is generated from a fixed seed and runs through the real hub code.
+- README screenshots (`docs/images/*.png`) are taken only from that demo, with the browser in UTC, 1280 px wide at double scale, then reduced to 256 colours. Never publish a screenshot of a real home.
 
 ## Release
 Bump the version in `const.py`, `manifest.json`, `pyproject.toml` and the `?v=` strings in `www/*.js`; rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z` (the workflow uses that section as the release notes); commit and push; run the `release.yml` workflow with `version=X.Y.Z`; install from the Home Assistant Marketplace and restart Home Assistant.
