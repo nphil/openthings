@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.10.4
 
 ### Fixed
+- **No more "asleep" while sitting up next to a sleeping partner**: on a two-mat bed, a mat that carries little of its sleeper's weight picks up the partner's heartbeat and used to report the partner's sleep as its own. The hub now notices this (same heart and breathing rate as the partner's mat while the mat is under half its usual load) and keeps `Asleep` and `Likely asleep` off for that sleeper, shows `Sleep stage` awake and no live heart rate, and marks both sensors with `reading_partner`. Sleep counts again only from evidence newer than the episode. The night report is unchanged.
 - The `Firmware` update entity now shows "installing" (with a percentage) from the moment Install is pressed until the mat reports the new version. Before, it went back to idle at once although the update was still on its way.
 
 ## 0.10.3

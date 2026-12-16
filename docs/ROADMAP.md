@@ -1,6 +1,6 @@
 # OpenThings Roadmap & Future Ideas
 
-## Current Field Test and Open Items (state after 0.10.3)
+## Current Field Test and Open Items (state after 0.10.4)
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
@@ -9,6 +9,7 @@ Hardware under test on the reference two-mat bed (one firmware change per mat at
 - **Push evidence captured on the left mat (2026-12-15, three pushes):** `heap_free` 22,592 B and `heap_min_free` 12,928 B on every push (heap size 94,808 B), `mic_peak` 7,095,664 on getting into bed and 415,228 once asleep with a noise machine running (full scale 8,388,608). Consequences: `CLIP_SHIFT` 8 fits (the loudest reading is 85 % of 16-bit range after the shift; 7 would clip). The recorder does **not** fit as designed: the readings are taken during a sync, which is when a finished 34,108 B clip would still be held, and only 22,592 B is free then (12,928 B at the worst moment seen). Unverified: the three heap readings are identical to the byte, so they may not be a live counter; free heap while Wi-Fi is down has never been measured.
 - **False `Likely asleep` at bed entry is systematic.** On every bed entry the mat pushes asleep for the entry minute (its own still-awake probability reads 0 %) and withdraws it 1 to 2 min later. `Asleep` ignores it, and from 0.10.2 the hub drops an asleep push stamped within 2 min of bed entry, so `Likely asleep` no longer blips.
 - **No awake push before bed exit so far** (four mornings): on 2026-12-15 the report put the left sleeper's wake at 05:58, bed exit was 06:08, and no awake push came in between. Automations that should react to waking cannot rely on the push yet.
+- **Mat reading the partner (found 2026-12-16).** A sleeper sat up against the headboard: their mat fell to about a third of its lying load, showed the partner's heart rate within 1 bpm for 35 min, pushed asleep, and `Asleep` turned on for someone awake. 0.10.4 withholds asleep in that state (rule and limits in [ARCHITECTURE.md](ARCHITECTURE.md), Live Sleep State). Replayed on the stored nights: raised for all 34 min of that episode, starting 3 min before the mat's asleep push; on the 9 earlier two-mat nights it was raised in 16 of 2,714 sleep-stage minutes on one mat (all before the mats were moved on 2026-12-12) and never on the other. Still open: the night report counts those minutes as sleep; the fused report's ghost rule needs the CSV gain column and cannot see it live; a real-time load value on the push (firmware) would remove the 10 min row delay.
 - **Left mat loses air faster.** Empty-bed pressure fell from 51 mmHg after the update reboot to 26 mmHg in 34 h (right mat holds about 41). It was about 31 before the update, so this is not new with the trap build; presence and heart rate were fine at 76 mmHg occupied. Watch it; a reboot re-inflates the mat.
 
 Morning review after a night, in this order:
