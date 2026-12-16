@@ -1,4 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js";
+import { OT_BRAND } from "./openthings-brand.js?v=0.10.6";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.6";
 
 const STAGE_INDEX = Object.freeze({
   idle: 0,
@@ -18,13 +19,13 @@ const STAGE_INDEX = Object.freeze({
 });
 
 const CHECK_ORDER = [
-  { key: "ble_reachable", label: "Bluetooth Connection" },
-  { key: "auth_ready", label: "Device Authorization" },
-  { key: "firmware_file", label: "Local v105 Firmware Image" },
-  { key: "firmware_ready", label: "Custom Firmware Boot" },
-  { key: "wifi_provisioned", label: "2.4 GHz Wi-Fi & Local Target" },
-  { key: "hub_registered", label: "Home Assistant Registration" },
-  { key: "first_sync", label: "First Live Telemetry Sync" },
+  { key: "ble_reachable", label: "Bluetooth link to the mat" },
+  { key: "auth_ready", label: "Mat unlocked for setup" },
+  { key: "firmware_file", label: "Firmware prepared" },
+  { key: "firmware_ready", label: "Firmware running on the mat" },
+  { key: "wifi_provisioned", label: "Wi-Fi set up (2.4 GHz)" },
+  { key: "hub_registered", label: "Added to Home Assistant" },
+  { key: "first_sync", label: "First data received" },
 ];
 
 function escHtml(v) {
@@ -134,6 +135,11 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._lastScrolledStep = -1;
     this._lastRenderedStep = -1;
     this._boundKeyDown = this._onKeyDown.bind(this);
+    this._report = createSupportReport({
+      getHass: () => this._hass,
+      getParams: () => ({ ble_address: this._selectedAddr }),
+      wsPrefix: OT_BRAND.wsPrefix,
+    });
   }
 
   set hass(val) {
@@ -155,6 +161,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._probe = null;
     this._job = null;
     this._klSecret = "";
+    this._hideReport();
     this._importSources = null;
     this._importBusy = false;
     this._importResult = null;
@@ -190,6 +197,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   close() {
     this._open = false;
+    this._hideReport();
     this._lastScrolledStep = -1;
     this._lastRenderedStep = -1;
     window.removeEventListener("keydown", this._boundKeyDown);
@@ -223,6 +231,25 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     if (ev.key === "Escape" && this._open) {
       this.close();
     }
+  }
+
+  _syncReportLink() {
+    const link = this.shadowRoot?.querySelector('[data-action="report-toggle"]');
+    if (link) link.textContent = this._report.isOpen ? "Hide report" : "Problem? Copy a report for GitHub";
+  }
+
+  _openReport() {
+    this._report.start();
+    this._syncReportLink();
+  }
+
+  _hideReport() {
+    this._report.hide();
+    this._syncReportLink();
+  }
+
+  _reportButton() {
+    return `<button class="ot-btn ot-btn-ghost" data-action="report-open">Copy report for GitHub</button>`;
   }
 
   async _subscribeEvents() {
@@ -343,7 +370,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         }
       }
     } catch (err) {
-      this._error = err?.message || "Failed to scan Bluetooth adapters and proxies.";
+      this._error = err?.message || "Could not scan for sleep mats. Check that Bluetooth works in Home Assistant.";
     } finally {
       this._loading = false;
       this._render();
@@ -388,7 +415,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         this._step = 2;
       }
     } catch (err) {
-      this._error = err?.message || "Bluetooth probe failed.";
+      this._error = err?.message || "The mat check failed.";
     } finally {
       this._loading = false;
       this._render();
@@ -398,7 +425,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
   async _startOnboarding(forceReflash = false) {
     if (!this._hass || !this._selectedAddr) return;
     if (!this._form.ssid.trim()) {
-      this._error = "Select or enter your 2.4 GHz Wi-Fi SSID.";
+      this._error = "Choose or type your Wi-Fi name (2.4 GHz).";
       this._render();
       return;
     }
@@ -435,7 +462,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       this._job = job;
       this._startPolling();
     } catch (err) {
-      this._error = err?.message || "Could not start onboarding job.";
+      this._error = err?.message || "Could not start setup.";
     } finally {
       this._loading = false;
       this._render();
@@ -478,6 +505,10 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
   _bindShellHandlers(root) {
     if (!root) return;
     root.querySelector('[data-action="close"]')?.addEventListener("click", () => this.close());
+    root.querySelector('[data-action="report-toggle"]')?.addEventListener("click", () => {
+      if (this._report.isOpen) this._hideReport();
+      else this._openReport();
+    });
     root.querySelector(".ot-backdrop")?.addEventListener("click", (ev) => {
       if (ev.target === ev.currentTarget) this.close();
     });
@@ -486,6 +517,9 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
   _bindBodyHandlers(root) {
     if (!root) return;
 
+    root.querySelectorAll('[data-action="report-open"]').forEach((el) => {
+      el.addEventListener("click", () => this._openReport());
+    });
     root.querySelector('[data-action="rescan"]')?.addEventListener("click", () => this._discover());
     root.querySelector("#ot-fw-upload")?.addEventListener("change", (ev) => {
       const file = ev.target.files?.[0];
@@ -503,8 +537,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     root.querySelector("#ot-kl-input")?.addEventListener("input", (ev) => {
       this._klSecret = ev.target.value;
     });
-    root.querySelector('[data-action="retry-probe"]')?.addEventListener("click", () => {
-      this._probeCandidate();
+    root.querySelectorAll('[data-action="retry-probe"]').forEach((el) => {
+      el.addEventListener("click", () => this._probeCandidate());
     });
     root.querySelector('[data-action="back-discover"]')?.addEventListener("click", () => {
       this._step = 0;
@@ -732,32 +766,32 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   _renderStepDiscover() {
     const fwBadge = this._firmwareReady
-      ? `<span class="ot-pill ot-ok">${svgIcon("check", 14)} ${escHtml(this._firmwareInfo?.filename || "v105")} ready</span>`
-      : `<span class="ot-pill ot-warn">${svgIcon("warn", 14)} Missing wsm02_yow_105.bin</span>`;
-    const fwUploadLabel = this._fwUploading ? "Uploading..." : this._firmwareReady ? "Replace .bin" : "Upload .bin";
+      ? `<span class="ot-pill ot-ok">${svgIcon("check", 14)} Firmware ready</span>`
+      : `<span class="ot-pill ot-warn">${svgIcon("warn", 14)} Firmware not prepared yet</span>`;
+    const fwUploadLabel = this._fwUploading ? "Uploading..." : this._firmwareReady ? "Replace firmware file" : "Choose firmware file";
 
     const listHtml = this._loading
-      ? `<div class="ot-empty">${svgIcon("spin", 22)}<span>Scanning Home Assistant Bluetooth adapters and proxies for nearby Sleep Mats...</span></div>`
+      ? `<div class="ot-empty">${svgIcon("spin", 22)}<span>Looking for nearby sleep mats over Bluetooth...</span></div>`
       : this._candidates.length === 0
       ? `<div class="ot-empty">
            ${svgIcon("bt", 22)}
            <div>
-             <strong>No Sleep Mats seen over Bluetooth</strong>
-             <p>Make sure the mat is plugged into USB power within Home Assistant Bluetooth range, then click Rescan.</p>
+             <strong>No sleep mat found</strong>
+             <p>Plug the mat into USB power and keep it close to a Home Assistant Bluetooth adapter or proxy. Then press Rescan.</p>
            </div>
          </div>`
       : `<div class="ot-list">
           ${this._candidates
             .map((c) => {
-              const rssi = c.rssi !== null && c.rssi !== undefined ? `${c.rssi} dBm` : "RSSI --";
+              const rssi = c.rssi !== null && c.rssi !== undefined ? `signal ${c.rssi} dBm` : "signal unknown";
               const tag = c.already_configured
-                ? `<span class="ot-pill ot-muted">Configured: ${escHtml(c.configured_name)}</span>`
-                : `<span class="ot-pill ot-accent">New Mat</span>`;
+                ? `<span class="ot-pill ot-muted">Already set up: ${escHtml(c.configured_name)}</span>`
+                : `<span class="ot-pill ot-accent">New</span>`;
               return `
                 <button class="ot-list-row" data-select-ble="${escHtml(c.ble_address)}">
                   <div class="ot-row-main">
                     <div class="ot-row-title">${escHtml(c.name || "Withings Sleep")}</div>
-                    <div class="ot-row-sub num">${escHtml(c.ble_address)} · Scanner: ${escHtml(c.proxy_name || c.source || "local")} · ${escHtml(rssi)}</div>
+                    <div class="ot-row-sub num">${escHtml(c.ble_address)} · seen by ${escHtml(c.proxy_name || c.source || "this Home Assistant")} · ${escHtml(rssi)}</div>
                   </div>
                   <div class="ot-row-right">
                     ${tag}
@@ -771,25 +805,31 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     return `
       <div class="ot-sec-head">
         <div>
-          <h3>Select a Sleep Mat nearby</h3>
-          <p class="ot-muted-text">Supports both factory-new (or 5-second pinhole reset) mats and already-paired Withings mats.</p>
+          <h3>Choose your sleep mat</h3>
+          <p class="ot-muted-text">Works with new mats and with mats that are already linked to a Withings account.</p>
         </div>
         <div class="ot-head-actions">
           ${fwBadge}
-          <label class="ot-btn ot-btn-secondary ot-upload-btn" title="Upload wsm02_yow_105.bin directly into Home Assistant">
-            ${svgIcon("upload", 15)} ${fwUploadLabel}
-            <input id="ot-fw-upload" type="file" accept=".bin" ${this._fwUploading ? "disabled" : ""} />
-          </label>
           <button class="ot-btn ot-btn-ghost" data-action="rescan">${svgIcon("refresh", 16)} Rescan</button>
         </div>
       </div>
       ${this._fwNotice ? `<div class="ot-alert ot-alert-info"><div class="ot-alert-head">${svgIcon("check", 16)} <strong>${escHtml(this._fwNotice)}</strong></div></div>` : ""}
-      ${!this._firmwareReady ? `<p class="ot-muted-text">The firmware is prepared automatically: Home Assistant downloads the original image from the Withings server once and patches it. That needs internet access; if it stays unavailable, check the Home Assistant log, or build <code>wsm02_yow_105.bin</code> yourself and click <strong>Upload .bin</strong>.</p>` : ""}
+      ${!this._firmwareReady ? `<p class="ot-muted-text">The firmware is prepared for you when setup starts. Home Assistant downloads the original file from Withings once, applies the OpenThings changes and checks the result. This needs internet access. If it fails, copy a report with the link below.</p>` : ""}
       ${listHtml}
       <label class="ot-toggle-line">
         <input id="ot-all-ble" type="checkbox" ${this._includeAllBle ? "checked" : ""} />
-        <span>Show all Withings BLE devices (unfiltered fallback)</span>
+        <span>Show every Withings Bluetooth device (only if your mat is missing)</span>
       </label>
+      <details class="ot-details" ${this._fwUploading || this._fwNotice ? "open" : ""}>
+        <summary>Advanced: use your own firmware file</summary>
+        <div class="ot-details-body">
+          <p class="ot-muted-text">Not needed normally. A file chosen here is used instead of the automatic one, so only pick a file you built yourself.</p>
+          <label class="ot-btn ot-btn-secondary ot-upload-btn">
+            ${svgIcon("upload", 15)} ${fwUploadLabel}
+            <input id="ot-fw-upload" type="file" accept=".bin" ${this._fwUploading ? "disabled" : ""} />
+          </label>
+        </div>
+      </details>
     `;
   }
 
@@ -799,36 +839,47 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         <div class="ot-empty">
           ${svgIcon("spin", 24)}
           <div>
-            <strong>Probing ${escHtml(this._selectedAddr)} over Bluetooth</strong>
-            <p>Checking bootloader, firmware version, and authentication state...</p>
+            <strong>Checking the mat</strong>
+            <p>Connecting over Bluetooth to ${escHtml(this._selectedAddr)}. This shows which firmware it runs and whether it is locked.</p>
           </div>
         </div>
       `;
     }
     const p = this._probe;
     if (p && !p.ok) {
+      const needsAuth = Boolean(p.needs_auth);
       return `
-        <div class="ot-alert ${p.needs_auth ? "ot-alert-info" : "ot-alert-err"}">
-          <div class="ot-alert-head">${svgIcon(p.needs_auth ? "bt" : "err", 20)} <strong>${escHtml(p.needs_auth ? "This mat is paired to an existing Withings account" : "Pre-flight check failed")}</strong></div>
-          <p>${escHtml(p.error)}</p>
+        <div class="ot-alert ${needsAuth ? "ot-alert-info" : "ot-alert-err"}">
+          <div class="ot-alert-head">${svgIcon(needsAuth ? "bt" : "err", 20)} <strong>${escHtml(needsAuth ? "This mat is already linked to a Withings account" : "The mat check did not work")}</strong></div>
+          ${p.error_code === "auth_required" ? "" : `<p>${escHtml(p.error || "The mat did not answer.")}</p>`}
+          ${p.action_hint && !needsAuth ? `<p class="ot-muted-text">${escHtml(p.action_hint)}</p>` : ""}
+          ${
+            needsAuth
+              ? `<p class="ot-muted-text">Choose one way to continue:</p>
           <div class="ot-two-paths">
             <div class="ot-path-card ot-path-rec">
-              <div class="ot-path-title">Option A: Factory reset (Recommended)</div>
-              <p>Hold the side reset pinhole on the mat for <strong>5 seconds</strong> until the LED blinks, then click Re-check. OpenThings will extract its secret automatically and flash with zero USB replug.</p>
-              <button class="ot-btn ot-btn-primary" data-action="retry-probe">Re-check in Reset Mode</button>
+              <div class="ot-path-title">Option A: Reset the mat (recommended)</div>
+              <p>Hold the small reset hole on the side of the mat for <strong>5 seconds</strong> with a paperclip, until the light blinks. Then press Check again. The mat unlocks by itself and you do not need to unplug it.</p>
+              <button class="ot-btn ot-btn-primary" data-action="retry-probe">Check again</button>
             </div>
             <div class="ot-path-card">
-              <div class="ot-path-title">Option B: Keep existing pairing</div>
-              <p>Paste the mat's 32-character hex <code>kl_secret</code> to authenticate directly without resetting it.</p>
-              <input id="ot-kl-input" class="ot-input num" type="password" placeholder="32-char hex kl_secret" value="${escHtml(this._klSecret)}" />
-              <button class="ot-btn ot-btn-secondary" data-action="retry-probe">Authenticate with Key</button>
+              <div class="ot-path-title">Option B: Keep the current link</div>
+              <p>Paste the mat's 32-character key (called <code>kl_secret</code>, the mat's private password). You will be asked to unplug and replug its USB power once.</p>
+              <input id="ot-kl-input" class="ot-input num" type="password" placeholder="32 characters: 0-9 and a-f" value="${escHtml(this._klSecret)}" />
+              <button class="ot-btn ot-btn-secondary" data-action="retry-probe">Check with this key</button>
             </div>
+          </div>`
+              : ""
+          }
+          <div class="ot-foot-left">
+            <button class="ot-btn ot-btn-ghost" data-action="back-discover">Back</button>
+            ${needsAuth ? "" : `<button class="ot-btn ot-btn-primary" data-action="retry-probe">Check again</button>`}
+            ${this._reportButton()}
           </div>
-          <div class="ot-foot-left"><button class="ot-btn ot-btn-ghost" data-action="back-discover">Back</button></div>
         </div>
       `;
     }
-    return `<div class="ot-empty"><span>Ready for placement...</span></div>`;
+    return `<div class="ot-empty"><span>Mat checked. Next: bed and Wi-Fi.</span></div>`;
   }
 
   _listPersons() {
@@ -871,59 +922,62 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     const p = this._probe || {};
     const aps = p.aps || [];
     const needsFlashText = p.needs_flash
-      ? `Will flash v${p.target_firmware_version} (currently fw ${p.firmware_version ?? "unknown"})`
-      : `Already on custom fw ${p.firmware_version} (flash skipped)`;
-    const authText = p.auth_mode === "noauth" ? "Factory/Reset mode (NOAUTH, automatic)" : "Authenticated via kl_secret (USB replug after flash)";
+      ? `OpenThings firmware v${p.target_firmware_version} will be installed (the mat runs ${p.firmware_version ?? "an unknown version"} now)`
+      : `OpenThings firmware ${p.firmware_version} is already on the mat, so it will not be installed again`;
+    const authText =
+      p.auth_mode === "noauth"
+        ? "Mat is in reset mode and unlocks by itself"
+        : "Unlocked with your key (you will unplug and replug USB once)";
 
     const bedOptions = this._beds
       .map((b) => `<option value="${escHtml(b.bed_id)}" ${this._form.bedId === b.bed_id ? "selected" : ""}>${escHtml(b.bed_name)} (${b.members?.length || 1} mat)</option>`)
       .join("");
 
     const areaOptions = [
-      `<option value="">Default / Inherit from partner</option>`,
+      `<option value="">Not set</option>`,
       ...this._areas.map((a) => `<option value="${escHtml(a.id)}" ${this._form.areaId === a.id ? "selected" : ""}>${escHtml(a.name)}</option>`),
     ].join("");
 
     const persons = this._listPersons();
     const selPerson = persons.find((item) => item.entity_id === this._form.personEntityId) || null;
     const personOptions = [
-      `<option value="">Not linked</option>`,
+      `<option value="">No one</option>`,
       ...persons.map((item) => `<option value="${escHtml(item.entity_id)}" ${this._form.personEntityId === item.entity_id ? "selected" : ""}>${escHtml(item.name)}</option>`),
     ].join("");
 
     const apOptions = aps.length
       ? [
-          `<option value="">Pick a scanned 2.4 GHz network...</option>`,
+          `<option value="">Pick a network...</option>`,
           ...aps.map((ap) => `<option value="${escHtml(ap.ssid)}" ${this._form.ssid === ap.ssid ? "selected" : ""}>${escHtml(ap.ssid)} (${ap.rssi} dBm)</option>`),
         ].join("")
       : "";
 
     return `
       <div class="ot-summary-bar">
-        <span>${svgIcon("check", 15)} MAC <strong class="num">${escHtml(p.wifi_mac || "")}</strong></span>
-        <span>Model <strong class="num">${escHtml(p.model_code || "WSM02")}${p.bootloader_version ? ` (BL${escHtml(p.bootloader_version)})` : ""}</strong></span>
+        <span>${svgIcon("check", 15)} Wi-Fi address (MAC) <strong class="num">${escHtml(p.wifi_mac || "")}</strong></span>
+        <span>Model <strong class="num">${escHtml(p.model_code || "WSM02")}${p.bootloader_version ? ` (bootloader ${escHtml(p.bootloader_version)})` : ""}</strong></span>
         <span>${escHtml(authText)}</span>
         <span>${escHtml(needsFlashText)}</span>
       </div>
 
       <div class="ot-grid-2">
         <div class="ot-panel">
-          <h4>Bed Placement & Name</h4>
+          <h4>Bed and name</h4>
           <div class="ot-radio-cards">
             <label class="ot-radio-card ${this._form.bedMode === "shared" ? "active" : ""} ${this._beds.length === 0 ? "disabled" : ""}">
               <input type="radio" name="ot-bed-mode" value="shared" ${this._form.bedMode === "shared" ? "checked" : ""} ${this._beds.length === 0 ? "disabled" : ""} />
               ${svgIcon("bed-shared", 20)}
               <div>
-                <strong>Same bed (Shared Left/Right)</strong>
-                <small>Pairs beside an existing mat and unlocks Anyone / Both in bed sensors</small>
+                <strong>Same bed as another mat</strong>
+                <small>Goes next to a mat you already set up. Adds the "Anyone in bed" and "Both in bed" sensors.</small>
               </div>
             </label>
             <label class="ot-radio-card ${this._form.bedMode === "separate" ? "active" : ""}">
               <input type="radio" name="ot-bed-mode" value="separate" ${this._form.bedMode === "separate" ? "checked" : ""} />
               ${svgIcon("bed-single", 20)}
               <div>
-                <strong>Separate bed (Standalone)</strong>
-                <small>Guest room, second bed, or standalone sleep zone</small>
+                <strong>Separate bed</strong>
+                <small>A guest room, a second bed, or any bed on its own</small>
               </div>
             </label>
           </div>
@@ -932,25 +986,25 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
             this._form.bedMode === "shared" && this._beds.length > 0
               ? `
             <div class="ot-field">
-              <label>Partner Bed</label>
+              <label>Bed to join</label>
               <select id="ot-partner-bed" class="ot-input">${bedOptions}</select>
             </div>
             <div class="ot-field">
-              <label>Which side of the bed is this mat under?</label>
+              <label>Which side of the bed is this mat on?</label>
               <div class="ot-seg">
-                <button type="button" class="${this._form.bedSide === "left" ? "active" : ""}" data-bed-side="left">Left Side</button>
-                <button type="button" class="${this._form.bedSide === "right" ? "active" : ""}" data-bed-side="right">Right Side</button>
+                <button type="button" class="${this._form.bedSide === "left" ? "active" : ""}" data-bed-side="left">Left side</button>
+                <button type="button" class="${this._form.bedSide === "right" ? "active" : ""}" data-bed-side="right">Right side</button>
               </div>
             </div>`
               : `
             <div class="ot-field">
-              <label>Bed Name</label>
-              <input id="ot-bed-name" class="ot-input" placeholder="Guest Bed" value="${escHtml(this._form.bedName)}" />
+              <label>Bed name</label>
+              <input id="ot-bed-name" class="ot-input" placeholder="Guest bed" value="${escHtml(this._form.bedName)}" />
             </div>`
           }
 
           <div class="ot-field">
-            <label>Linked Home Assistant Person (optional)</label>
+            <label>Person who sleeps here (optional)</label>
             <div class="ot-person-row">
               <span id="ot-wizard-person-preview">${this._renderPersonAvatarHtml(selPerson, this._form.userName || this._form.name)}</span>
               <select id="ot-person" class="ot-input">${personOptions}</select>
@@ -959,47 +1013,49 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
           <div class="ot-field-row">
             <div class="ot-field">
-              <label>Device Name</label>
-              <input id="ot-mat-name" class="ot-input" placeholder="Master Bedroom Sleep Mat" value="${escHtml(this._form.name)}" />
+              <label>Mat name</label>
+              <input id="ot-mat-name" class="ot-input" placeholder="Master bedroom sleep mat" value="${escHtml(this._form.name)}" />
             </div>
             <div class="ot-field">
-              <label>Home Assistant Area</label>
+              <label>Room (area)</label>
               <select id="ot-area" class="ot-input">${areaOptions}</select>
             </div>
           </div>
         </div>
 
         <div class="ot-panel">
-          <h4>2.4 GHz Wi-Fi & Local Sync</h4>
+          <h4>Wi-Fi for the mat</h4>
+          <p class="ot-muted-text">The mat only works on 2.4 GHz Wi-Fi. It sends its data to Home Assistant on your home network, not to the Withings cloud.</p>
           ${
             aps.length
               ? `<div class="ot-field">
-                   <label>Scanned 2.4 GHz Networks</label>
+                   <label>Networks the mat can see</label>
                    <select id="ot-wifi-pick" class="ot-input">${apOptions}</select>
                  </div>`
               : ""
           }
           <div class="ot-field">
-            <label>Wi-Fi SSID (2.4 GHz only)</label>
+            <label>Wi-Fi name (2.4 GHz only)</label>
             <input id="ot-wifi-ssid" class="ot-input" placeholder="Network name" value="${escHtml(this._form.ssid)}" />
           </div>
           <div class="ot-field">
-            <label>Wi-Fi Password</label>
-            <input id="ot-wifi-pass" class="ot-input" type="password" placeholder="Leave blank if open network" value="${escHtml(this._form.password)}" />
+            <label>Wi-Fi password</label>
+            <input id="ot-wifi-pass" class="ot-input" type="password" placeholder="Leave empty if there is no password" value="${escHtml(this._form.password)}" />
           </div>
           <div class="ot-field">
-            <label>Local Hub Transport</label>
+            <label>How the mat talks to Home Assistant</label>
             <select id="ot-transport" class="ot-input">
-              <option value="https" ${this._form.transport === "https" ? "selected" : ""}>Local HTTPS (port 8445, recommended)</option>
-              <option value="http" ${this._form.transport === "http" ? "selected" : ""}>Local HTTP (fallback)</option>
+              <option value="https" ${this._form.transport === "https" ? "selected" : ""}>Secure HTTPS, port 8445 (recommended)</option>
+              <option value="http" ${this._form.transport === "http" ? "selected" : ""}>Plain HTTP (only if the secure way fails)</option>
             </select>
           </div>
         </div>
       </div>
 
+      <p class="ot-muted-text">Keep the mat plugged in and near your Bluetooth adapter or proxy until setup is finished.</p>
       <div class="ot-foot">
         <button class="ot-btn ot-btn-ghost" data-action="back-discover">Back</button>
-        <button class="ot-btn ot-btn-primary" data-action="start-setup">Start Flash & Provisioning</button>
+        <button class="ot-btn ot-btn-primary" data-action="start-setup">Start setup</button>
       </div>
     `;
   }
@@ -1013,11 +1069,14 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
   }
 
   _formatCkptText(job) {
+    if (job.stage === "cancelled") {
+      return "Setup was cancelled. Nothing more was changed on the mat.";
+    }
     if (job.stage === "waiting_reboot") {
-      return `Checkpoint: v${job.target_fw || 105} streamed; verifying reboot...`;
+      return `Firmware v${job.target_fw || 105} sent. Waiting for the mat to restart and run it...`;
     }
     if (job.flash_completed && job.stage !== "flashing") {
-      return `Checkpoint: custom v${job.target_fw || 105} firmware verified`;
+      return `Firmware v${job.target_fw || 105} is running on the mat`;
     }
     return "";
   }
@@ -1037,7 +1096,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         : uiMode === "action_needed"
         ? `${job.action_needed?.kind || ""}:${job.action_needed?.title || ""}`
         : "";
-    const runKey = job.running ? "1" : "0";
+    // A cancelled setup gets its own key, so the view is drawn again with the Start again button.
+    const runKey = job.running ? "1" : job.stage === "cancelled" ? "c" : "0";
     const gerrKey = this._error || "";
     return { uiMode, flashVis, errKey, runKey, gerrKey };
   }
@@ -1101,7 +1161,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       meta.flashVis === "1"
         ? `<div id="ot-flash-box" class="ot-flash-box">
              <div class="ot-bar-head">
-               <span>Bluetooth Firmware Stream</span>
+               <span>Sending firmware over Bluetooth</span>
                <span id="ot-flash-bytes" class="num">${fmtBytes(job.bytes_sent)} / ${fmtBytes(job.bytes_total)} (${Number(job.flash_pct || 0).toFixed(1)}%)</span>
              </div>
              <div class="ot-progress-track"><div id="ot-flash-fill" class="ot-progress-fill" style="width:${Number(job.flash_pct || 0)}%"></div></div>
@@ -1113,7 +1173,10 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         ? `<div class="ot-alert ot-alert-warn">
              <div class="ot-alert-head">${svgIcon("warn", 20)} <strong>${escHtml(job.action_needed.title)}</strong></div>
              <p>${escHtml(job.action_needed.detail)}</p>
-             <button class="ot-btn ot-btn-primary" data-action="resume-setup">I Replugged It - Continue</button>
+             <div class="ot-foot-left">
+               <button class="ot-btn ot-btn-primary" data-action="resume-setup">I replugged it, continue</button>
+               ${this._reportButton()}
+             </div>
            </div>`
         : "";
 
@@ -1125,13 +1188,15 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
              ${
                job.error_code === "wifi_failed" || job.error_code === "ap_not_found"
                  ? `<div class="ot-retry-wifi">
-                      <input id="ot-retry-ssid" class="ot-input" placeholder="SSID" value="${escHtml(this._form.ssid)}" />
-                      <input id="ot-retry-pass" class="ot-input" type="password" placeholder="Wi-Fi Password" value="${escHtml(this._form.password)}" />
-                      <button class="ot-btn ot-btn-primary" data-action="retry-wifi">Retry Wi-Fi Setup</button>
-                    </div>`
+                      <input id="ot-retry-ssid" class="ot-input" placeholder="Wi-Fi name" value="${escHtml(this._form.ssid)}" />
+                      <input id="ot-retry-pass" class="ot-input" type="password" placeholder="Wi-Fi password" value="${escHtml(this._form.password)}" />
+                      <button class="ot-btn ot-btn-primary" data-action="retry-wifi">Try Wi-Fi again</button>
+                    </div>
+                    <div class="ot-foot-left">${this._reportButton()}</div>`
                  : `<div class="ot-foot-left">
-                      <button class="ot-btn ot-btn-primary" data-action="resume-setup">Retry From Checkpoint</button>
-                      <button class="ot-btn ot-btn-ghost" data-action="edit-placement">Edit Settings</button>
+                      <button class="ot-btn ot-btn-primary" data-action="resume-setup">Retry from where it stopped</button>
+                      <button class="ot-btn ot-btn-ghost" data-action="edit-placement">Change settings</button>
+                      ${this._reportButton()}
                     </div>`
              }
            </div>`
@@ -1146,22 +1211,24 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         data-gerr-key="${escHtml(meta.gerrKey)}">
         <div class="ot-prog-header">
           <div>
-            <h3 id="ot-prog-title">${escHtml(job.status_label || "Setting up Sleep Mat")}</h3>
-            <p id="ot-prog-sub" class="ot-muted-text">${escHtml(this._form.name || this._selectedAddr)} · ${escHtml(this._form.bedMode === "shared" ? `${this._form.bedName} (${this._form.bedSide})` : this._form.bedName)}</p>
+            <h3 id="ot-prog-title">${escHtml(job.status_label || "Setting up your sleep mat")}</h3>
+            <p id="ot-prog-sub" class="ot-muted-text">${escHtml([this._form.name || this._selectedAddr, this._form.bedMode === "shared" ? `${this._form.bedName} (${this._form.bedSide})` : this._form.bedName].filter(Boolean).join(" · "))}</p>
           </div>
           <div class="ot-pct-stack">
             <span id="ot-prog-pct" class="ot-pct-big num">${overall}%</span>
-            <span class="ot-pct-lbl">Overall setup</span>
+            <span class="ot-pct-lbl">Done so far</span>
           </div>
         </div>
         <div class="ot-progress-track ot-progress-main"><div id="ot-prog-main-fill" class="ot-progress-fill" style="width:${overall}%"></div></div>
         ${flashBar}
+        ${job.running && meta.uiMode === "running" ? `<p class="ot-muted-text">Keep the mat plugged in. There is nothing to do here unless a message appears.</p>` : ""}
         ${actionCard}
         ${errorCard}
         <div class="ot-checks-list">${checksHtml}</div>
         <div class="ot-foot">
           <span id="ot-prog-ckpt" class="ot-muted-text num">${escHtml(this._formatCkptText(job))}</span>
-          ${job.running ? `<button class="ot-btn ot-btn-ghost" data-action="cancel-setup">Cancel</button>` : ""}
+          ${job.running ? `<button class="ot-btn ot-btn-ghost" data-action="cancel-setup">Cancel setup</button>` : ""}
+          ${job.stage === "cancelled" ? `<button class="ot-btn ot-btn-primary" data-action="edit-placement">Start again</button>` : ""}
         </div>
       </div>
     `;
@@ -1181,30 +1248,30 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
     const migratePanel = hasHaWithings
       ? `<div class="ot-panel ot-wizard-migrate">
-           <h4>Migrate Existing Withings Sleep History</h4>
-           <p class="ot-muted-text">Detected ${entries.length} native Withings account and ${src?.recorder_stat_count || 0} Recorder sleep entities. Pull past nights into OpenThings before disconnecting Withings Cloud.</p>
+           <h4>Bring over your old Withings sleep history (optional)</h4>
+           <p class="ot-muted-text">Found ${entries.length} Withings account${entries.length === 1 ? "" : "s"} in Home Assistant and ${src?.recorder_stat_count || 0} stored sleep entries. Copy the past nights into OpenThings before you disconnect Withings.</p>
            ${
              entries.length
                ? `<div class="ot-field-row">
                     <div class="ot-field">
-                      <label>Withings Account</label>
+                      <label>Withings account</label>
                       <select id="ot-wiz-ha-entry" class="ot-input" ${this._importBusy ? "disabled" : ""}>
-                        ${entries.map((e) => `<option value="${escHtml(e.entry_id)}" ${selEntry?.entry_id === e.entry_id ? "selected" : ""}>${escHtml(e.title)} (${e.cloud_api_available ? "Cloud + Recorder" : "Recorder"})</option>`).join("")}
+                        ${entries.map((e) => `<option value="${escHtml(e.entry_id)}" ${selEntry?.entry_id === e.entry_id ? "selected" : ""}>${escHtml(e.title)} (${e.cloud_api_available ? "online and stored data" : "stored data"})</option>`).join("")}
                       </select>
                     </div>
                     <div class="ot-field">
-                      <label>Lookback</label>
+                      <label>How far back</label>
                       <select id="ot-wiz-ha-days" class="ot-input" ${this._importBusy ? "disabled" : ""}>
-                        <option value="365" ${Number(this._importLookback) === 365 ? "selected" : ""}>Last 1 year</option>
+                        <option value="365" ${Number(this._importLookback) === 365 ? "selected" : ""}>Last year</option>
                         <option value="1825" ${Number(this._importLookback) === 1825 ? "selected" : ""}>Last 5 years</option>
                         <option value="3650" ${Number(this._importLookback) === 3650 ? "selected" : ""}>Up to 10 years</option>
                       </select>
                     </div>
                   </div>`
                : `<div class="ot-field">
-                    <label>Lookback</label>
+                    <label>How far back</label>
                     <select id="ot-wiz-ha-days" class="ot-input" ${this._importBusy ? "disabled" : ""}>
-                      <option value="365" ${Number(this._importLookback) === 365 ? "selected" : ""}>Last 1 year</option>
+                      <option value="365" ${Number(this._importLookback) === 365 ? "selected" : ""}>Last year</option>
                       <option value="1825" ${Number(this._importLookback) === 1825 ? "selected" : ""}>Last 5 years</option>
                       <option value="3650" ${Number(this._importLookback) === 3650 ? "selected" : ""}>Up to 10 years</option>
                     </select>
@@ -1214,33 +1281,33 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
            ${
              imp
                ? `<div class="ot-wiz-preview num">
-                    <strong>${imp.dry_run ? "Preview Result" : "Import Complete"}</strong>
-                    <span>Nights: <b>${imp.nights_found}</b> · Merged: <b>${imp.nights_merged}</b> · Recorder points: <b>${imp.dry_run ? imp.statistics_planned : imp.statistics_written}</b> ${escHtml(impYearSpan)}</span>
+                    <strong>${imp.dry_run ? "Preview (nothing saved yet)" : "Import finished"}</strong>
+                    <span>Nights found: <b>${imp.nights_found}</b> · Merged: <b>${imp.nights_merged}</b> · Data points: <b>${imp.dry_run ? imp.statistics_planned : imp.statistics_written}</b> ${escHtml(impYearSpan)}</span>
                   </div>`
                : ""
            }
            <div class="ot-foot">
              <button class="ot-btn ot-btn-secondary" data-action="wiz-import-preview" ${this._importBusy ? "disabled" : ""}>Preview</button>
-             <button class="ot-btn ot-btn-primary" data-action="wiz-import-run" ${this._importBusy ? "disabled" : ""}>${this._importBusy ? "Importing..." : "Import History"}</button>
+             <button class="ot-btn ot-btn-primary" data-action="wiz-import-run" ${this._importBusy ? "disabled" : ""}>${this._importBusy ? "Importing..." : "Import history"}</button>
            </div>
            ${
              selEntry
                ? `<div class="ot-danger-box">
                     <div class="ot-row-main">
-                      <strong>Remove Native Withings Integration</strong>
-                      <p class="ot-muted-text">${escHtml(selEntry.title)} owns ${selEntry.total_entities} entities (${selEntry.sleep_entities} sleep).</p>
-                      ${nonSleepCount > 0 ? `<p class="ot-warn-txt">Warning: This account also provides ${nonSleepCount} non-sleep entities (such as a scale or BPM).</p>` : ""}
+                      <strong>Remove the old Withings integration</strong>
+                      <p class="ot-muted-text">${escHtml(selEntry.title)} has ${selEntry.total_entities} entities (${selEntry.sleep_entities} for sleep).</p>
+                      ${nonSleepCount > 0 ? `<p class="ot-warn-txt">Careful: this account also has ${nonSleepCount} entities that are not sleep (for example a scale or a blood pressure monitor). Removing it removes those too.</p>` : ""}
                     </div>
                     <label class="ot-toggle-line">
                       <input id="ot-wiz-clear-orphans" type="checkbox" ${this._clearOrphanStats ? "checked" : ""} />
-                      <span>Also clear old Withings recorder statistics (prevents orphaned stats)</span>
+                      <span>Also delete the old Withings statistics Home Assistant stored (leaves nothing behind)</span>
                     </label>
                     <div class="ot-foot-left">
                       ${
                         this._removeConfirm
-                          ? `<button class="ot-btn ot-btn-danger" data-action="wiz-remove-confirm" ${this._importBusy ? "disabled" : ""}>Confirm Removal</button>
+                          ? `<button class="ot-btn ot-btn-danger" data-action="wiz-remove-confirm" ${this._importBusy ? "disabled" : ""}>Yes, remove it</button>
                              <button class="ot-btn ot-btn-ghost" data-action="wiz-remove-cancel" ${this._importBusy ? "disabled" : ""}>Cancel</button>`
-                          : `<button class="ot-btn ot-btn-secondary" data-action="wiz-remove-ask" ${this._importBusy ? "disabled" : ""}>Remove Withings Integration</button>`
+                          : `<button class="ot-btn ot-btn-secondary" data-action="wiz-remove-ask" ${this._importBusy ? "disabled" : ""}>Remove Withings integration</button>`
                       }
                     </div>
                   </div>`
@@ -1254,15 +1321,15 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         <div class="ot-complete-ico">${svgIcon("check", 34)}</div>
         <h3>${escHtml(job.name || this._form.name)} is ready</h3>
         <p class="ot-muted-text">
-          Registered on OpenThings local hub (MAC <span class="num">${escHtml(job.wifi_mac || "")}</span>, firmware <span class="num">v${escHtml(job.current_fw || 104)}</span>).
-          ${job.bed_mode === "shared" ? `Paired as the <strong>${escHtml(job.bed_side)}</strong> side of <strong>${escHtml(job.bed_name)}</strong>.` : ""}
+          Added to Home Assistant. Wi-Fi address <span class="num">${escHtml(job.wifi_mac || "")}</span>, firmware <span class="num">v${escHtml(job.current_fw || job.target_fw || "")}</span>.
+          ${job.bed_mode === "shared" ? `Set as the <strong>${escHtml(job.bed_side)}</strong> side of <strong>${escHtml(job.bed_name)}</strong>.` : ""}
         </p>
         ${(job.warnings || []).map((w) => `<div class="ot-alert ot-alert-warn">${escHtml(w)}</div>`).join("")}
         ${this._removeResult ? `<div class="ot-alert ot-alert-info"><p>${escHtml(this._removeResult)}</p></div>` : ""}
         ${migratePanel}
         <div class="ot-complete-actions">
-          <button class="ot-btn ot-btn-secondary" data-action="open-importer">Upload Withings .zip / .csv Export</button>
-          <button class="ot-btn ot-btn-primary" data-action="done">View Sleep Card</button>
+          <button class="ot-btn ot-btn-secondary" data-action="open-importer">Import a Withings export file (.zip / .csv)</button>
+          <button class="ot-btn ot-btn-primary" data-action="done">Done</button>
         </div>
       </div>
     `;
@@ -1277,7 +1344,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       return;
     }
 
-    const steps = ["Find Mat", "Pre-flight", "Placement & Wi-Fi", "Install", "Done"];
+    const steps = ["Find mat", "Check mat", "Bed and Wi-Fi", "Install", "Done"];
     if (!this.shadowRoot.querySelector(".ot-dialog")) {
       const stepperHtml = steps
         .map(
@@ -1501,7 +1568,24 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         .ot-btn-danger { background: var(--ot-err); color: #fff; }
         .ot-spin { animation: ot-rot 0.9s linear infinite; }
         @keyframes ot-rot { to { transform: rotate(360deg); } }
+        .ot-dlg-foot {
+          flex-shrink: 0; display: flex; flex-direction: column; gap: 8px;
+          padding: 6px 20px 8px; border-top: 1px solid var(--ot-border);
+          max-height: 55vh; overflow-y: auto; overscroll-behavior: contain;
+        }
+        .ot-link {
+          align-self: flex-start; min-height: 32px; padding: 4px 0; background: none; border: 0;
+          color: var(--ot-muted); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+          text-decoration: underline; text-underline-offset: 3px;
+        }
+        .ot-link:hover { color: var(--ot-fg); }
+        .ot-details { font-size: 12px; color: var(--ot-muted); }
+        .ot-details summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+        .ot-details-body { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; padding: 6px 0; }
+        ${SUPPORT_REPORT_CSS}
         @media (max-width: 560px) {
+          .ot-dlg-foot { padding: 4px 12px 8px; }
+          .ot-link { min-height: 36px; }
           .ot-stepper { padding: 8px 12px; gap: 4px; }
           .ot-step { padding: 4px 8px; font-size: 11px; }
           .ot-field-row, .ot-retry-wifi { grid-template-columns: 1fr; }
@@ -1517,10 +1601,15 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
           </div>
           <div class="ot-stepper">${stepperHtml}</div>
           <div class="ot-dlg-body"></div>
+          <div class="ot-dlg-foot">
+            <div id="ot-report-slot"></div>
+            <button type="button" class="ot-link" data-action="report-toggle">Problem? Copy a report for GitHub</button>
+          </div>
         </div>
       </div>
       `;
       this._bindShellHandlers(this.shadowRoot);
+      this._report.mount(this.shadowRoot.querySelector("#ot-report-slot"));
     }
 
     // Update stepper active/done states in-place without destroying scroll position.
@@ -1571,7 +1660,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     const prevScrollTop = bodyEl.scrollTop;
     const sameStep = this._step === this._lastRenderedStep;
     bodyEl.innerHTML = `
-      ${this._error ? `<div class="ot-alert ot-alert-err"><div class="ot-alert-head">${svgIcon("err", 18)} <strong>Error</strong></div><p>${escHtml(this._error)}</p></div>` : ""}
+      ${this._error ? `<div class="ot-alert ot-alert-err"><div class="ot-alert-head">${svgIcon("err", 18)} <strong>Something went wrong</strong></div><p>${escHtml(this._error)}</p><div class="ot-foot-left">${this._reportButton()}</div></div>` : ""}
       ${bodyHtml}
     `;
     this._bindBodyHandlers(bodyEl);

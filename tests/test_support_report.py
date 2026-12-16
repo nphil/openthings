@@ -1,0 +1,175 @@
+"""The report people paste into a GitHub issue: useful, and free of private details."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from custom_components.openthings import websocket_api as ws_mod
+from custom_components.openthings.const import MODEL_WSM02, VERSION, WPP_CHAR_UUIDS
+from custom_components.openthings.hub import OpenThingsHub
+from custom_components.openthings.support_report import (
+    LOG_KEEP,
+    REPORT_LOG,
+    REPORT_MAX,
+    build_support_report,
+    install_report_log,
+)
+
+MAT_MAC, MAT_BLE = "aa:bb:cc:00:00:01", "AA:BB:CC:00:00:02"
+NEW_BLE = "AA:BB:CC:00:00:20"
+NOW = 1_800_000_000.0
+PRIVATE = [
+    MAT_MAC, MAT_BLE, NEW_BLE, "aa:bb:cc:00:00:1f", "AABBCC000001", "198.51.100.7",
+    "Robin", "Loft Bed", "Robin's Sleep Mat", "Attic", "CastleNet", "castle.example",
+    "5f4dcc3b5aa765d61d8327deb882cf99", "s3cret-token", "hunter2", "/home/robin",
+]
+
+
+def _hub(tmp_path: Path) -> OpenThingsHub:
+    hub = OpenThingsHub(
+        None,
+        lan_host="castle.example",
+        tls_port=0,
+        http_port=0,
+        certs_dir=tmp_path / "certs",
+        device_configs=[
+            {"mac": MAT_MAC, "name": "Robin's Sleep Mat", "model": MODEL_WSM02, "secret": "s" * 32,
+             "user_name": "Robin", "bed_name": "Loft Bed", "bed_side": "left", "ble_mac": MAT_BLE},
+        ],
+    )
+    dev = hub.devices[MAT_MAC]
+    dev.firmware_version = 105
+    dev.ble_mac = MAT_BLE
+    dev.last_seen = NOW - 300
+    return hub
+
+
+GATT = {
+    "services": [
+        {"service": "00000020-5749-5448-003f-000000000000",
+         "characteristics": [{"uuid": WPP_CHAR_UUIDS[1], "properties": ["notify", "write", "write-without-response"]}]},
+    ],
+    "wpp_char": WPP_CHAR_UUIDS[1],
+    "mtu": 185,
+}
+FAILED_CHECK = {
+    "ok": False,
+    "ble_address": NEW_BLE,
+    "error_code": "ble_timeout",
+    "error": f"The Bluetooth connection did not hold during preflight: no answer from {NEW_BLE}",
+    "action_hint": "Keep the mat powered and close, then click Retry.",
+    "saved_ssid": "CastleNet",
+    "aps": [{"ssid": "CastleNet", "rssi": -40}],
+}
+ENTRIES = [
+    (NOW - 60, "INFO", "hub", f"Session opened mac={MAT_MAC} fw=105 from 198.51.100.7"),
+    (NOW - 50, "INFO", "ble_ota", f"BLE connecting {NEW_BLE} via source=AA:BB:CC:00:00:99 rssi=-54 (attempt 1)"),
+    (NOW - 49, "INFO", "ble_ota", f"BLE setup channel {WPP_CHAR_UUIDS[1]} on {NEW_BLE}"),
+    (NOW - 40, "INFO", "hub", "Staged Wi-Fi OTA mac=AABBCC000001 target_fw=108 size=923576 token=s3cret-token url=https://castle.example:8445/fw"),
+    (NOW - 30, "WARNING", "onboarding", "Joining Wi-Fi CastleNet with password=hunter2 failed for Robin in the Attic (wifi mac aa:bb:cc:00:00:1f)"),
+    (NOW - 20, "ERROR", "websocket_api", 'Withings history import failed\n  File "/home/robin/ha/x.py", line 3\nkey 5f4dcc3b5aa765d61d8327deb882cf99'),
+]
+
+
+def test_report_keeps_what_helps_and_removes_what_is_private(tmp_path: Path) -> None:
+    text = build_support_report(
+        _hub(tmp_path), ha_version="2026.12.2", entries=ENTRIES, ble_address=NEW_BLE,
+        setup=FAILED_CHECK, gatt=GATT, names={"Robin Hood": "[person]", "Attic": "[room]"}, now=NOW,
+    )
+    low = text.lower()
+    for secret in PRIVATE:
+        assert secret.lower() not in low, secret
+
+    assert f"OpenThings {VERSION}, Home Assistant 2026.12.2" in text
+    assert "mat 1: WSM02, firmware 105, last seen 5 min ago, bed side left, 0 nights stored" in text
+    assert "Error: `ble_timeout`" in text and "no answer from [new mat bluetooth]" in text
+    assert f"Bluetooth setup channel: {WPP_CHAR_UUIDS[1]} (layout 2 of 2 known)" in text
+    assert "00000020-5749-5448-003f-000000000000" in text, "the service table is what a new hardware layout is diagnosed from"
+    # The same device keeps the same placeholder, so the log can still be followed.
+    assert "Session opened mac=[mat 1] fw=105 from [ip]" in text
+    assert "Staged Wi-Fi OTA mac=[mat 1] target_fw=108 size=923576 token=[removed] url=[removed]" in text
+    assert "BLE connecting [new mat bluetooth] via source=[address 1] rssi=-54" in text
+    assert "password=[removed] failed for [person] in the [room] (wifi mac [new mat])" in text
+    assert "/home/[user]/ha/x.py" in text and "[32 hex characters]" in text
+
+
+def test_report_without_a_running_hub_or_any_data_still_says_so() -> None:
+    text = build_support_report(None, ha_version="2026.12.2", ble_address=NEW_BLE, now=NOW)
+    assert "OpenThings is not running" in text
+    assert "no check of this mat has run" in text
+    assert "no OpenThings entries" in text
+
+
+def test_a_long_log_loses_its_oldest_entries_first(tmp_path: Path) -> None:
+    entries = [(NOW + n, "INFO", "hub", f"entry {n} " + "x" * 900) for n in range(150)]
+    text = build_support_report(_hub(tmp_path), ha_version="2026.12.2", entries=entries, now=NOW)
+    assert len(text) <= REPORT_MAX
+    assert "entry 149 " in text and "entry 0 " not in text
+
+
+def test_log_memory_takes_openthings_lines_only_and_stays_small() -> None:
+    logger = logging.getLogger("custom_components.openthings.hub")
+    package = logging.getLogger("custom_components.openthings")
+    before = package.level
+    package.setLevel(logging.INFO)
+    REPORT_LOG.entries.clear()
+    try:
+        install_report_log()
+        install_report_log()  # installing twice must not double the entries
+        logging.getLogger("homeassistant.core").warning("not ours")
+        logger.info("mat checked in")
+        try:
+            raise ValueError("bad unit")
+        except ValueError:
+            logger.exception("import failed")
+        assert [(level, module, text.splitlines()[0]) for _t, level, module, text in REPORT_LOG.entries] == [
+            ("INFO", "hub", "mat checked in"),
+            ("ERROR", "hub", "import failed"),
+        ]
+        assert "ValueError: bad unit" in REPORT_LOG.entries[-1][3]
+        for n in range(LOG_KEEP + 50):
+            logger.info("line %d", n)
+        assert len(REPORT_LOG.entries) == LOG_KEEP
+        assert REPORT_LOG.entries[-1][3] == f"line {LOG_KEEP + 49}"
+    finally:
+        package.setLevel(before)
+        REPORT_LOG.entries.clear()
+
+
+def test_websocket_command_reports_on_the_mat_being_set_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = _hub(tmp_path)
+    manager = SimpleNamespace(get_session=lambda _addr: None, last_probe={NEW_BLE: FAILED_CHECK})
+    hass = SimpleNamespace(
+        config=SimpleNamespace(location_name="Castle"),
+        states=SimpleNamespace(async_all=lambda _domain: [SimpleNamespace(entity_id="person.robin", attributes={"friendly_name": "Robin Hood"}, state="home")]),
+    )
+    monkeypatch.setattr(ws_mod, "_get_hub_and_entry", lambda _hass: (hub, None))
+    monkeypatch.setattr(ws_mod, "_get_onboarding_manager", lambda _hass: manager)
+    monkeypatch.setattr(ws_mod.ar, "async_get", lambda _hass: SimpleNamespace(async_list_areas=lambda: [SimpleNamespace(name="Attic")]))
+    monkeypatch.setattr(ws_mod, "gatt_seen", lambda _addr: GATT)
+    REPORT_LOG.entries.clear()
+    REPORT_LOG.entries.append((NOW, "WARNING", "onboarding", "Robin Hood of Castle could not be reached"))
+
+    handler: Any = ws_mod.ws_support_report
+    while hasattr(handler, "__wrapped__"):
+        handler = handler.__wrapped__
+    sent: list[Any] = []
+    connection = SimpleNamespace(send_result=lambda _id, result: sent.append(result))
+    try:
+        asyncio.run(handler(hass, connection, {"id": 1, "ble_address": NEW_BLE.lower(), "mac": ""}))
+    finally:
+        REPORT_LOG.entries.clear()
+
+    assert sent[0]["issue_url"] == "https://github.com/nphil/openthings/issues/new?template=bug_report.yml"
+    text = sent[0]["markdown"]
+    assert "Error: `ble_timeout`" in text and "layout 2 of 2 known" in text
+    assert "[person] of [home] could not be reached" in text

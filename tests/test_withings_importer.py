@@ -55,8 +55,8 @@ class _FakeDevReg:
     def __init__(self, dev: Any) -> None:
         self._dev = dev
 
-    def async_get_device(self, identifiers: set[tuple[str, str]]) -> Any:
-        return self._dev
+    def async_get_devices(self, identifiers: set[tuple[str, str]]) -> list[Any]:
+        return [self._dev] if self._dev is not None else []
 
 
 def _build_hass_for_importer(tmp_path: Path, withings_entries: list[Any] | None = None):
@@ -244,6 +244,50 @@ def test_import_zip_dry_run_and_recorder_zero_orphans(tmp_path: Path, monkeypatc
     assert "sensor.main_sleep_mat_total_sleep_time" in written_ids
 
 
+def test_import_into_sensors_that_already_have_statistics(tmp_path: Path, monkeypatch: Any) -> None:
+    # Once a sensor has history, Home Assistant describes it as below. The import has to
+    # hand the same unit back, or Home Assistant refuses the whole import.
+    hass, _hub, mac, ent_reg, dev_reg = _build_hass_for_importer(tmp_path)
+    monkeypatch.setattr(imp_mod.er, "async_get", lambda _h: ent_reg)
+    monkeypatch.setattr(imp_mod.dr, "async_get", lambda _h: dev_reg)
+    monkeypatch.setattr(imp_mod.er, "async_entries_for_device", lambda reg, _did, include_disabled_entities=True: list(reg.entities.values()))
+
+    class _FakeRec:
+        async def async_add_executor_job(self, fn: Any, *args: Any) -> Any:
+            return fn(*args)
+
+    import homeassistant.components.recorder as rec_mod
+    import homeassistant.components.recorder.statistics as rec_stats
+    from homeassistant.components.recorder.models import StatisticMeanType
+
+    existing = [
+        {
+            "statistic_id": "sensor.main_sleep_mat_total_sleep_time",
+            "display_unit_of_measurement": "h",
+            "has_mean": True,
+            "mean_type": StatisticMeanType.ARITHMETIC,
+            "has_sum": False,
+            "name": None,
+            "source": "recorder",
+            "statistics_unit_of_measurement": "min",
+            "unit_class": "duration",
+        }
+    ]
+    written: list[Any] = []
+    monkeypatch.setattr(rec_mod, "get_instance", lambda _h: _FakeRec())
+    monkeypatch.setattr(rec_stats, "list_statistic_ids", lambda _h, _s=None, _t=None: existing)
+    monkeypatch.setattr(rec_stats, "async_import_statistics", lambda _h, meta, rows: written.append(meta))
+
+    asyncio.run(imp_mod.async_import_from_export_bytes(hass, mac=mac, data=_make_sample_zip(), dry_run=False))
+
+    by_id = {meta["statistic_id"]: meta for meta in written}
+    assert by_id["sensor.main_sleep_mat_total_sleep_time"]["unit_of_measurement"] == "min"
+    for meta in written:
+        if meta["unit_class"] is not None:
+            valid = rec_stats.UNIT_CLASS_TO_UNIT_CONVERTER[meta["unit_class"]].VALID_UNITS
+            assert meta["unit_of_measurement"] in valid, meta
+
+
 def test_import_from_ha_withings_cloud_and_recorder_typo_and_admin_guard(tmp_path: Path, monkeypatch: Any) -> None:
     class _FakeCloudClient:
         async def get_sleep_summary_since(self, sleep_summary_since: datetime, sleep_summary_data_fields: Any = None):
@@ -312,9 +356,9 @@ def test_import_from_ha_withings_cloud_and_recorder_typo_and_admin_guard(tmp_pat
         list_stat_calls.append((sids, stype))
         assert stype in (None, "mean")  # Never "sensor"!
         return [
-            {"statistic_id": "sensor.withings_alex_sleep_score", "unit_of_measurement": "points"},
-            {"statistic_id": "sensor.withings_alex_sleep_snoring_eposode_count", "unit_of_measurement": None},
-            {"statistic_id": "sensor.withings_alex_sleep_total_sleep_time_seconds", "unit_of_measurement": "s"},
+            {"statistic_id": "sensor.withings_alex_sleep_score", "statistics_unit_of_measurement": "points"},
+            {"statistic_id": "sensor.withings_alex_sleep_snoring_eposode_count", "statistics_unit_of_measurement": None},
+            {"statistic_id": "sensor.withings_alex_sleep_total_sleep_time_seconds", "statistics_unit_of_measurement": "s"},
         ]
 
     def _fake_during_period(_hass: Any, _start: Any, _end: Any, _ids: Any, _per: Any, _u: Any, _t: Any) -> dict[str, list[dict[str, Any]]]:

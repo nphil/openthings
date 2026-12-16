@@ -11,11 +11,37 @@ what it would show for such nights.
         python tools/card_demo/serve.py [--port 8099] [--nights 21]
 
 Then open http://127.0.0.1:8099/ (add ?theme=dark for the dark theme).
+
+URL parameters, all optional and combinable:
+
+    theme=dark            dark theme
+    drawer=device         open the settings drawer on its Firmware tab (has "Report a problem")
+    scenario=<name>       open the setup wizard and drive it to that state with made-up data:
+        find              mat list (a new mat and an already set up one); stops there
+        find_none         no mat seen over Bluetooth
+        fw_missing        mat list, firmware not prepared yet
+        probe_fail        mat check fails (error code ble_channel_missing, with a hint)
+        auth_needed       mat is linked to a Withings account; type any 32 characters as key to go on
+        ok                full run: checking, sending firmware, restart, Wi-Fi, adding, first data, done
+        job_running       setup stuck mid-way at 42 percent (waiting state)
+        job_paused        setup pauses and asks to unplug and replug the mat; Continue finishes
+        job_fail          setup fails while preparing the firmware (Retry keeps failing)
+        wifi_fail         setup fails on Wi-Fi (Wi-Fi retry fields); retrying finishes
+        job_cancelled     setup was cancelled
+        complete          setup done, with the old-Withings-history panel
+    manual=1              with scenario: only open the wizard, do not click through it
+    report=fail|slow      "Copy report for GitHub" answers with an error, or after 3 seconds
+
+The wizard's WebSocket commands (discover, probe, start, status, resume, cancel) and
+openthings/support_report are answered here from fixed data; nothing touches a real mat.
+Error texts come from the real classifier and the report from the real builder (fed
+with made-up log lines), so both read exactly as they would in Home Assistant.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import datetime as dt
 import math
 import os
@@ -32,8 +58,14 @@ from aiohttp import web
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from homeassistant.const import __version__ as HA_VERSION  # noqa: E402
+
+from custom_components.openthings.ble_ota import BleAuthRequiredError, BleChannelNotFoundError  # noqa: E402
 from custom_components.openthings.const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MODEL_WSM02  # noqa: E402
+from custom_components.openthings.firmware_images import FirmwareBuildError  # noqa: E402
 from custom_components.openthings.hub import OpenThingsHub  # noqa: E402
+from custom_components.openthings.onboarding import classify_onboarding_error  # noqa: E402
+from custom_components.openthings.support_report import NEW_ISSUE_URL, build_support_report  # noqa: E402
 from custom_components.openthings.websocket_api import (  # noqa: E402
     _enrich_beds_with_persons,
     _serialize_device_summary,
@@ -170,31 +202,263 @@ def _devices(hub: OpenThingsHub) -> list[dict[str, Any]]:
     ]
 
 
-def _discover(hub: OpenThingsHub) -> dict[str, Any]:
+def _discover(hub: OpenThingsHub, scenario: str = "") -> dict[str, Any]:
     first = next(iter(hub.devices.values()))
+    candidates = [
+        {
+            "name": "Sleep-20", "address": "AA:BB:CC:00:00:20", "ble_address": "AA:BB:CC:00:00:20",
+            "rssi": -54, "source": "demo", "proxy_name": "Bedroom Proxy", "already_configured": False,
+        },
+        {
+            "name": "Sleep-10", "address": first.ble_mac, "ble_address": first.ble_mac, "rssi": -62,
+            "source": "demo", "proxy_name": "Bedroom Proxy", "already_configured": True,
+            "configured_name": first.name, "configured_mac": first.mac, "configured_fw": first.firmware_version,
+            "configured_bed_id": first.bed_id, "configured_bed_name": first.bed_name,
+            "configured_bed_side": first.bed_side, "configured_person_entity_id": "",
+        },
+    ]
     return {
-        "candidates": [
-            {
-                "name": "Sleep-20", "address": "AA:BB:CC:00:00:20", "ble_address": "AA:BB:CC:00:00:20",
-                "rssi": -54, "source": "demo", "proxy_name": "Bedroom Proxy", "already_configured": False,
-            },
-            {
-                "name": "Sleep-10", "address": first.ble_mac, "ble_address": first.ble_mac, "rssi": -62,
-                "source": "demo", "proxy_name": "Bedroom Proxy", "already_configured": True,
-                "configured_name": first.name, "configured_mac": first.mac, "configured_fw": first.firmware_version,
-                "configured_bed_id": first.bed_id, "configured_bed_name": first.bed_name,
-                "configured_bed_side": first.bed_side, "configured_person_entity_id": "",
-            },
-        ],
+        "candidates": [] if scenario == "find_none" else candidates,
         "scanners": [{"source": "demo", "name": "Bedroom Proxy"}],
         "recommended_source": "demo",
         "beds": _enrich_beds_with_persons(None, hub.list_beds()),
         "persons": [],
         "areas": AREAS,
-        "firmware_ready": True,
+        "firmware_ready": scenario != "fw_missing",
         "firmware": {"filename": "wsm02_yow_105.bin", "version": 105, "size": 923576, "sha256": ""},
         "hub_ready": True,
         "lan_host": "192.0.2.10",
+    }
+
+
+# --- Setup wizard scenarios -------------------------------------------------------------------
+
+DEMO_BLE = "AA:BB:CC:00:00:20"
+DEMO_WIFI_MAC = "AA:BB:CC:00:00:30"
+_WIZARD_COMMANDS = {
+    "onboarding_probe", "onboarding_start", "onboarding_status", "onboarding_resume", "onboarding_cancel",
+    "import_sources", "import_from_ha_withings",
+}
+# One setup run at a time: which story is playing, when it began, and how far in it already is.
+_RUN: dict[str, Any] = {"profile": "", "t0": 0.0, "offset": 0.0, "params": {}}
+
+_CHECKS = ("ble_reachable", "auth_ready", "firmware_file", "firmware_ready", "wifi_provisioned", "hub_registered", "first_sync")
+_DETAILS = {
+    "ble_reachable": "Connected via Bedroom Proxy (signal -54 dBm)",
+    "auth_ready": "Unlocked: the mat is new or was reset",
+    "firmware_file": "Ready: version 105",
+    "firmware_ready": "Runs firmware 105",
+    "wifi_provisioned": "Joined 'Demo Wi-Fi'; the mat will report to 192.0.2.10:8445",
+    "hub_registered": "Added 'Demo Sleep Mat' (Demo Bed)",
+    "first_sync": "The mat reported over Wi-Fi",
+}
+# (starts at second, stage, label, overall percent, first check not yet passed)
+_TIMELINE = (
+    (0, "preflight", "Checking the firmware and the Bluetooth link", 8, 0),
+    (2, "flashing", "Installing firmware 105 on the mat", 30, 3),
+    (10, "waiting_reboot", "Waiting for the mat to restart", 55, 3),
+    (13, "provisioning", "Setting up Wi-Fi on the mat", 70, 4),
+    (16, "registering", "Adding the mat to Home Assistant", 85, 5),
+    (18, "verifying_sync", "Waiting for the mat's first check-in", 93, 6),
+    (21, "complete", "Setup complete", 100, 7),
+)
+_SCENARIO_PROFILE = {
+    "job_running": "running", "job_paused": "paused", "job_fail": "fail", "wifi_fail": "wifi_fail",
+    "job_cancelled": "cancelled", "complete": "complete",
+}
+
+
+def _job(stage: str, label: str, overall: int, level: int, *, fail: tuple[str, str, str] | None = None) -> dict[str, Any]:
+    """A setup job as the wizard receives it. `level`: checks before it passed, it runs, the rest wait."""
+    p = _RUN["params"]
+    checks = {}
+    for i, key in enumerate(_CHECKS):
+        status = "pass" if i < level else "running" if i == level else "pending"
+        if fail and i == level:
+            status = "fail"
+        if status == "pass":
+            detail = _DETAILS[key]
+        elif status == "fail":
+            detail = fail[1]
+        else:
+            detail = "Waiting"
+        checks[key] = {"status": status, "detail": detail}
+    streaming = stage in ("flashing", "waiting_reboot", "action_needed", "provisioning", "registering", "verifying_sync", "complete")
+    flash_pct = 100.0 if level > 3 or stage in ("waiting_reboot", "action_needed") else 42.0 if stage == "flashing" else 0.0
+    total = 923576
+    return {
+        "ble_address": p.get("ble_address") or DEMO_BLE, "wifi_mac": DEMO_WIFI_MAC,
+        "name": p.get("name") or "Demo Sleep Mat", "user_name": p.get("user_name") or "",
+        "bed_mode": p.get("bed_mode") or "separate", "bed_id": p.get("bed_id") or "", "bed_name": p.get("bed_name") or "Demo Bed",
+        "bed_side": p.get("bed_side") or "single", "ssid": p.get("ssid") or "Demo Wi-Fi",
+        "current_fw": 105 if stage == "complete" else 6201, "target_fw": 105, "needs_flash": True,
+        "flash_completed": level > 3, "stage": stage, "status_label": label, "overall_pct": overall,
+        "flash_pct": flash_pct, "bytes_sent": int(total * flash_pct / 100) if streaming else 0,
+        "bytes_total": total if streaming else 0,
+        "checks": checks, "action_needed": None,
+        "error_code": fail[0] if fail else "", "error": fail[2] if fail else "", "action_hint": "",
+        "warnings": [], "running": stage not in ("complete", "failed", "cancelled"),
+    }
+
+
+def _job_now() -> dict[str, Any] | None:
+    profile = _RUN["profile"]
+    if not profile:
+        return None
+    secs = time.time() - _RUN["t0"] + _RUN["offset"]
+    if profile == "running":
+        return _job("flashing", "Installing firmware 105 on the mat", 38, 3)
+    if profile == "complete":
+        return _job("complete", "Setup complete", 100, 7)
+    if profile == "cancelled":
+        return _job("cancelled", "Cancelled", 30, 3)
+    if profile == "fail":
+        code, error, hint = classify_onboarding_error(
+            FirmwareBuildError("Firmware download failed a moment ago; retry in a few minutes"), "preflight"
+        )
+        job = _job("failed", "Setup paused on error", 30, 2, fail=(code, error, error))
+        job["action_hint"] = hint
+        return job
+    if profile == "wifi_fail":
+        code, error, hint = classify_onboarding_error(RuntimeError("Wi-Fi error (AUTH_ERR)"), "provisioning")
+        job = _job("failed", "Setup paused on error", 70, 4, fail=(code, error, error))
+        job["action_hint"] = hint
+        return job
+    if profile == "paused":
+        job = _job("action_needed", "Unplug and replug the mat to start the new firmware", 55, 3)
+        job["action_needed"] = {
+            "kind": "replug_usb", "title": "Unplug and replug the Sleep Mat USB power",
+            "detail": (
+                "This mat kept its Withings pairing, so it only starts the new firmware after a power cut: "
+                "unplug its USB cable for 3 seconds, plug it back in, then click Continue."
+            ),
+        }
+        return job
+    current = _TIMELINE[0]
+    for row in _TIMELINE:
+        if secs >= row[0]:
+            current = row
+    return _job(current[1], current[2], current[3], current[4])
+
+
+# A mat whose Bluetooth services hold nothing OpenThings can use (what probe_fail pretends to meet).
+UNKNOWN_GATT = [
+    {"service": "00001800-0000-1000-8000-00805f9b34fb",
+     "characteristics": [{"uuid": "00002a00-0000-1000-8000-00805f9b34fb", "properties": ["read"]}]},
+    {"service": "00000060-5749-5448-0041-000000000000",
+     "characteristics": [{"uuid": "00000061-5749-5448-0041-000000000000", "properties": ["read", "write"]}]},
+]
+_LAST_PROBE: dict[str, dict[str, Any]] = {}
+
+
+def _probe(msg: dict[str, Any], scenario: str, hub: OpenThingsHub) -> dict[str, Any]:
+    result = _probe_result(msg, scenario, hub)
+    _LAST_PROBE[result["ble_address"]] = result
+    return result
+
+
+def _probe_failure(addr: str, exc: Exception) -> dict[str, Any]:
+    code, error, hint = classify_onboarding_error(exc, "preflight")
+    return {
+        "ok": False, "needs_auth": code in {"auth_required", "auth_rejected"}, "ble_address": addr,
+        "error_code": code, "error": error, "action_hint": hint, "firmware_ready": True,
+    }
+
+
+def _probe_result(msg: dict[str, Any], scenario: str, hub: OpenThingsHub) -> dict[str, Any]:
+    addr = str(msg.get("ble_address") or DEMO_BLE).upper()
+    if scenario == "probe_fail":
+        offered = [char["uuid"] for service in UNKNOWN_GATT for char in service["characteristics"]]
+        return _probe_failure(addr, BleChannelNotFoundError(addr, offered))
+    if scenario == "auth_needed" and len(str(msg.get("kl_secret", "")).strip()) != 32:
+        return _probe_failure(addr, BleAuthRequiredError(addr))
+    keyed = scenario == "auth_needed"
+    return {
+        "ok": True, "needs_auth": False, "ble_address": addr, "wifi_mac": DEMO_WIFI_MAC, "model": MODEL_WSM02, "model_code": "WSM02",
+        "model_label": "Withings Sleep", "mfg_id": "", "source": "demo", "rssi": -54,
+        "auth_mode": "kl_secret" if keyed else "noauth", "has_factory_secret": not keyed,
+        "firmware_version": 6201, "bootloader_version": 6, "needs_flash": True, "firmware_ready": True,
+        "target_firmware_version": 105, "saved_ssid": "",
+        "aps": [{"ssid": "Demo Wi-Fi", "rssi": -48}, {"ssid": "Demo Guest", "rssi": -71}],
+        "beds": _enrich_beds_with_persons(None, hub.list_beds()), "lan_host": "192.0.2.10",
+    }
+
+
+def _wizard_answer(command: str, msg: dict[str, Any], scenario: str, hub: OpenThingsHub) -> Any:
+    if command == "onboarding_probe":
+        return _probe(msg, scenario, hub)
+    if command == "onboarding_start":
+        _RUN.update(profile=_SCENARIO_PROFILE.get(scenario, "ok"), t0=time.time(), offset=0.0, params=msg)
+        return _job_now()
+    if command == "onboarding_status":
+        return {"session": _job_now()}
+    if command == "onboarding_resume":
+        profile = _RUN["profile"]
+        if profile in ("paused", "wifi_fail"):
+            _RUN.update(profile="ok", t0=time.time(), offset=10.0 if profile == "paused" else 13.0)
+        return _job_now()
+    if command == "onboarding_cancel":
+        _RUN["profile"] = "cancelled"
+        return _job_now()
+    if command == "import_sources":
+        return {
+            "has_withings_integration": True, "recorder_stat_count": 14,
+            "withings_entries": [
+                {"entry_id": "demo_entry", "title": "Withings (demo account)", "cloud_api_available": True,
+                 "total_entities": 18, "sleep_entities": 9},
+            ],
+        }
+    if command == "import_from_ha_withings":
+        planned = 5200
+        return {
+            "dry_run": bool(msg.get("dry_run")), "nights_found": 84, "nights_merged": 80,
+            "statistics_planned": planned, "statistics_written": 0 if msg.get("dry_run") else planned,
+            "earliest_epoch": 1_700_000_000, "latest_epoch": 1_760_000_000,
+        }
+    return {}
+
+
+def _demo_log(addr: str, scenario: str) -> list[tuple[float, str, str, str]]:
+    """Made-up log entries in the form the integration really writes them."""
+    now = time.time()
+    first = SLEEPERS[0]["mac"]
+    lines = [
+        (300, "INFO", "hub", "OpenThings hub listening on TLS 1.3 :8445 and HTTP :8085, UDP :8446 (host=192.0.2.10)"),
+        (240, "INFO", "hub", f"Session opened mac={first} fw=105 user_id=1 latency_ms=0.30"),
+    ]
+    if addr:
+        lines += [
+            (20, "INFO", "ble_ota", f"BLE connecting {addr} via source=AA:BB:CC:00:00:40 rssi=-54 (attempt 1)"),
+            (18, "INFO", "ble_ota", f"BLE connected {addr} via source=AA:BB:CC:00:00:40 mtu=185"),
+        ]
+        probe = _LAST_PROBE.get(addr)
+        if scenario == "probe_fail" and probe:
+            lines += [
+                (17, "WARNING", "ble_ota", f"BLE connect attempt 1 via source=AA:BB:CC:00:00:40 failed for {addr}: {probe['error']}"),
+                (9, "WARNING", "onboarding", f"First check of {addr} failed: {probe['error']} ({probe['error_code']})"),
+            ]
+        else:
+            lines.append((17, "INFO", "ble_ota", f"BLE setup channel 00000004-0000-5749-5448-494e47530000 on {addr}"))
+    return [(now - ago, level, module, text) for ago, level, module, text in lines]
+
+
+def _support_report(hub: OpenThingsHub, msg: dict[str, Any], scenario: str) -> dict[str, str]:
+    """Answer openthings/support_report with the real builder, fed with the demo's made-up state."""
+    addr = str(msg.get("ble_address") or "").upper()
+    gatt = None
+    if addr and scenario == "probe_fail":
+        gatt = {"services": UNKNOWN_GATT, "wpp_char": None, "mtu": 185}
+    return {
+        "markdown": build_support_report(
+            hub,
+            ha_version=HA_VERSION,
+            entries=_demo_log(addr, scenario),
+            ble_address=addr,
+            setup=(_job_now() or _LAST_PROBE.get(addr)) if addr else None,
+            gatt=gatt,
+            about_mac=str(msg.get("mac") or ""),
+        ),
+        "issue_url": NEW_ISSUE_URL,
     }
 
 
@@ -209,7 +473,7 @@ class _Reply:
         self.error = (code, message)
 
 
-async def _answer(hub: OpenThingsHub, msg: dict[str, Any]) -> Any:
+async def _answer(hub: OpenThingsHub, msg: dict[str, Any], scenario: str = "", report: str = "") -> Any:
     """The card's WebSocket commands, answered from the demo hub."""
     command = str(msg.get("type", "")).split("/", 1)[-1]
     if command == "get_sleep_data":
@@ -232,7 +496,15 @@ async def _answer(hub: OpenThingsHub, msg: dict[str, Any]) -> Any:
             "hub": {"lan_host": "192.0.2.10", "tls_port": 8445, "http_port": 8085, "enable_http": True},
         }
     if command == "onboarding_discover":
-        return _discover(hub)
+        return _discover(hub, scenario)
+    if command == "support_report":
+        if report == "slow":
+            await asyncio.sleep(3)
+        if report == "fail":
+            raise web.HTTPBadRequest(text="The OpenThings hub is not loaded.")
+        return _support_report(hub, msg, scenario)
+    if command in _WIZARD_COMMANDS:
+        return _wizard_answer(command, msg, scenario, hub)
     if command == "set_ui_setting":
         return hub.set_ui_setting(str(msg.get("setting", "")), msg.get("value"))
     return {}
@@ -240,7 +512,8 @@ async def _answer(hub: OpenThingsHub, msg: dict[str, Any]) -> Any:
 
 def make_app(hub: OpenThingsHub) -> web.Application:
     async def ws(request: web.Request) -> web.Response:
-        return web.json_response(await _answer(hub, await request.json()))
+        q = request.query
+        return web.json_response(await _answer(hub, await request.json(), q.get("scenario", ""), q.get("report", "")))
 
     async def index(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(HERE / "index.html")

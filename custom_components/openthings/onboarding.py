@@ -20,6 +20,7 @@ from homeassistant.helpers import device_registry as dr
 
 from .ble_ota import (
     BleAuthRequiredError,
+    BleChannelNotFoundError,
     async_flash_firmware,
     async_probe_for_onboarding,
     async_provision_v103_on_ble,
@@ -50,6 +51,7 @@ from .const import (
     MODEL_LABELS,
     MODEL_WSM02,
     TARGET_YOW_FIRMWARE_VERSION,
+    find_registry_device,
     normalize_mac,
     normalize_person_entity_id,
     slugify_bed_id,
@@ -185,74 +187,90 @@ def _format_owner_host(hub: Any, transport: str) -> str:
 
 
 def classify_onboarding_error(exc: Exception, stage: str = "") -> tuple[str, str, str]:
-    """Classify an onboarding failure into (code, message, actionable_hint)."""
+    """Classify a setup failure into (code, message, what to do next).
+
+    The cause decides, checked from the most specific to the most general: an error
+    type where there is one, otherwise words that only that cause produces.
+    """
     if isinstance(exc, asyncio.CancelledError):
         return (
             "cancelled",
-            "Onboarding was cancelled.",
-            "Click Start Setup whenever you are ready to try again.",
+            "Setup was cancelled.",
+            "Click Start Setup when you are ready to try again.",
         )
     if isinstance(exc, BleAuthRequiredError):
         return (
             "auth_required",
-            "This mat is already paired with an account key.",
-            "Either hold the side reset pinhole for 5 seconds until it blinks (recommended for instant factory setup), or paste its existing kl_secret.",
+            "This mat is still paired with a Withings account.",
+            "Easiest: hold the reset pinhole on the side of the mat for 5 seconds until its light blinks, then try again. "
+            "To keep the Withings pairing instead, paste the mat's account key (kl_secret).",
+        )
+    if isinstance(exc, BleChannelNotFoundError):
+        return (
+            "ble_channel_missing",
+            "This mat does not offer a Bluetooth setup channel that OpenThings knows.",
+            "This looks like a hardware version OpenThings does not know yet. Resetting the mat will not help. "
+            "Use Copy report for GitHub and open an issue, so support for it can be added.",
         )
 
     msg = str(exc)
     low = msg.lower()
-    if "noauth" in low or "auth" in low or "unauthorized" in low or "challenge" in low:
-        return (
-            "auth_rejected",
-            f"BLE authentication failed: {msg}",
-            "Verify the kl_secret matches this mat, or hold the reset pinhole for 5 seconds for factory setup.",
-        )
-    if "password" in low or "auth_err" in low or "assoc_fail" in low or "wifi" in low:
+    if "password" in low or "auth_err" in low or "assoc_fail" in low or "wifi" in low or "wi-fi error" in low:
         return (
             "wifi_failed",
-            f"Wi-Fi connection failed: {msg}",
-            "Confirm your 2.4 GHz SSID and password. Note: your custom firmware flash checkpoint is preserved, so just fix Wi-Fi and click Retry.",
+            f"The mat could not join the Wi-Fi network: {msg}",
+            "Check the network name and password; the mat only uses 2.4 GHz Wi-Fi. "
+            "What is already installed on the mat is kept, so correct the Wi-Fi details and click Retry.",
         )
-    if "not found" in low or "ssid" in low or "no_ap" in low:
+    if "ssid" in low or "no_ap" in low:
         return (
             "ap_not_found",
-            f"2.4 GHz Wi-Fi network not found: {msg}",
-            "Sleep mats only support 2.4 GHz Wi-Fi (not 5 GHz-only SSIDs). Pick a scanned 2.4 GHz network or move the mat closer to an AP.",
+            f"The mat cannot see that Wi-Fi network: {msg}",
+            "Sleep mats only use 2.4 GHz Wi-Fi. Pick a network from the scanned list, or move the mat closer to the access point.",
         )
-    if "firmware" in low or "wsm02_yow" in low or "sha-256" in low:
+    if any(word in low for word in ("mutual auth", "challenge", "unauthorized", "authentication", "noauth")):
+        return (
+            "auth_rejected",
+            f"The mat did not accept the account key: {msg}",
+            "Check that the key (kl_secret) belongs to this mat, or hold the reset pinhole for 5 seconds and set the mat up as new.",
+        )
+    if isinstance(exc, FirmwareBuildError) or "firmware" in low or "wsm02_yow" in low or "sha-256" in low:
         return (
             "firmware_missing",
             msg,
-            "Build wsm02_yow_103.bin from your WSM02 image (see docs/ONBOARDING.md) and place it in <config>/openthings_firmware/.",
+            "Home Assistant prepares the firmware itself and needs internet access once to download the original image. "
+            "Check the connection and click Retry. The Troubleshooting guide explains how to do it without internet.",
         )
     if "bootloader" in low:
         return (
             "bootloader_unsupported",
             msg,
-            "Only WSM02 BL6 mats support automated BLE OTA flashing here.",
+            "Only Withings Sleep mats (WSM02 with bootloader 6) can be flashed over Bluetooth here.",
         )
-    if "timeout" in low or "disconnect" in low or "not seen" in low or "ble" in low:
+    if isinstance(exc, TimeoutError) or any(
+        word in low for word in ("timeout", "timed out", "disconnect", "not seen", "not found", "ble", "bluetooth")
+    ):
         return (
             "ble_timeout",
-            f"BLE connection stalled during {stage or 'setup'}: {msg}",
-            "Make sure the mat is powered on within range of a Home Assistant Bluetooth adapter or proxy, then click Retry.",
+            f"The Bluetooth connection did not hold during {stage or 'setup'}: {msg or 'no answer from the mat'}",
+            "Keep the mat powered and within a few metres of a Home Assistant Bluetooth adapter or proxy, then click Retry.",
         )
     return (
         "unexpected_error",
-        msg or "Unexpected error during onboarding.",
-        "Check Home Assistant logs for details and click Retry.",
+        msg or "Setup stopped on an unexpected error.",
+        "Click Retry. If it happens again, use Copy report for GitHub and open an issue.",
     )
 
 
 def _initial_checks() -> dict[str, dict[str, str]]:
     return {
-        "firmware_file": {"status": "pending", "detail": "Waiting for check"},
-        "ble_reachable": {"status": "pending", "detail": "Waiting for check"},
-        "auth_ready": {"status": "pending", "detail": "Waiting for check"},
-        "firmware_ready": {"status": "pending", "detail": "Waiting for check"},
-        "wifi_provisioned": {"status": "pending", "detail": "Waiting for check"},
-        "hub_registered": {"status": "pending", "detail": "Waiting for check"},
-        "first_sync": {"status": "pending", "detail": "Waiting for check"},
+        "firmware_file": {"status": "pending", "detail": "Waiting"},
+        "ble_reachable": {"status": "pending", "detail": "Waiting"},
+        "auth_ready": {"status": "pending", "detail": "Waiting"},
+        "firmware_ready": {"status": "pending", "detail": "Waiting"},
+        "wifi_provisioned": {"status": "pending", "detail": "Waiting"},
+        "hub_registered": {"status": "pending", "detail": "Waiting"},
+        "first_sync": {"status": "pending", "detail": "Waiting"},
     }
 
 
@@ -372,6 +390,8 @@ class OpenThingsOnboardingManager:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self.sessions: dict[str, OnboardingSession] = {}
+        # Result of the newest pre-flight check per Bluetooth address, for the support report.
+        self.last_probe: dict[str, dict[str, Any]] = {}
 
     def _emit_update(self, session: OnboardingSession) -> None:
         session.updated_at = time.time()
@@ -465,6 +485,15 @@ class OpenThingsOnboardingManager:
     ) -> dict[str, Any]:
         """Connect over BLE for pre-flight verification (supports NOAUTH & kl_secret)."""
         addr = ble_address.strip().upper()
+        result = await self._probe_candidate(
+            addr, kl_secret=kl_secret, preferred_source=preferred_source, scan_wifi=scan_wifi
+        )
+        self.last_probe[addr] = result
+        return result
+
+    async def _probe_candidate(
+        self, addr: str, *, kl_secret: str, preferred_source: str, scan_wifi: bool
+    ) -> dict[str, Any]:
         hub, _entry = _get_current_hub(self.hass)
         firmware, _ = await async_find_local_firmware(self.hass, load_bytes=False)
 
@@ -478,21 +507,9 @@ class OpenThingsOnboardingManager:
                 wait_seconds=35,
                 scan_wifi=scan_wifi,
             )
-        except BleAuthRequiredError as exc:
-            return {
-                "ok": False,
-                "needs_auth": True,
-                "ble_address": addr,
-                "error_code": "auth_required",
-                "error": str(exc),
-                "action_hint": (
-                    "Hold the side reset pinhole for 5 seconds until it blinks for instant automatic onboarding, "
-                    "or paste this mat's kl_secret to keep its existing Withings pairing."
-                ),
-                "firmware_ready": firmware is not None,
-            }
         except Exception as exc:  # noqa: BLE001
             code, msg, hint = classify_onboarding_error(exc, "preflight")
+            _LOGGER.warning("First check of %s failed: %s (%s)", addr, msg, code)
             return {
                 "ok": False,
                 "needs_auth": code in {"auth_required", "auth_rejected"},
@@ -666,9 +683,9 @@ class OpenThingsOnboardingManager:
             # Stage 1: Probe mat & firmware verification
             # ------------------------------------------------------------------
             session.stage = "preflight"
-            session.status_label = "Checking firmware & BLE link"
+            session.status_label = "Checking the firmware and the Bluetooth link"
             session.overall_pct = 8
-            session.set_check("ble_reachable", "running", "Connecting over BLE...")
+            session.set_check("ble_reachable", "running", "Connecting over Bluetooth...")
             self._emit_update(session)
 
             probe = await async_probe_for_onboarding(
@@ -696,12 +713,12 @@ class OpenThingsOnboardingManager:
             session.set_check(
                 "ble_reachable",
                 "pass",
-                f"Connected via {session.preferred_source or 'BLE'} (RSSI {probe.get('rssi')})",
+                f"Connected via {session.preferred_source or 'Bluetooth'} (signal {probe.get('rssi')} dBm)",
             )
             session.set_check(
                 "auth_ready",
                 "pass",
-                "Factory / reset mode (NOAUTH)" if session.auth_mode == "noauth" else "Authenticated with kl_secret",
+                "Unlocked: the mat is new or was reset" if session.auth_mode == "noauth" else "Unlocked with the mat's key",
             )
 
             if session.cancel_event.is_set():
@@ -710,9 +727,9 @@ class OpenThingsOnboardingManager:
             fw_art, fw_bytes = await async_find_local_firmware(self.hass, load_bytes=True)
             if fw_art is not None:
                 session.target_fw = fw_art.version
-                session.set_check("firmware_file", "pass", f"{fw_art.filename} (v{fw_art.version})")
+                session.set_check("firmware_file", "pass", f"Ready: version {fw_art.version}")
             else:
-                session.set_check("firmware_file", "warn", "Local YOW binary not found")
+                session.set_check("firmware_file", "warn", "Not prepared yet")
 
             already_custom = is_custom_firmware_ready(session.current_fw, session.target_fw)
             if not already_custom:
@@ -722,7 +739,7 @@ class OpenThingsOnboardingManager:
 
             if already_custom:
                 session.flash_completed = True
-                session.set_check("firmware_ready", "pass", f"Already running custom fw={session.current_fw}")
+                session.set_check("firmware_ready", "pass", f"Already runs OpenThings firmware {session.current_fw}")
 
             # ------------------------------------------------------------------
             # Stage 2: BLE OTA Flash (skipped if already on >= v103 or checkpointed)
@@ -734,10 +751,10 @@ class OpenThingsOnboardingManager:
                     )
                 stage = "flashing"
                 session.stage = "flashing"
-                session.status_label = f"Flashing firmware v{fw_art.version}"
+                session.status_label = f"Installing firmware {fw_art.version} on the mat"
                 session.overall_pct = 15
                 session.bytes_total = len(fw_bytes)
-                session.set_check("firmware_ready", "running", f"Streaming {len(fw_bytes)} bytes...")
+                session.set_check("firmware_ready", "running", f"Sending {len(fw_bytes):,} bytes over Bluetooth...")
                 self._emit_update(session)
 
                 last_emit_ts = 0.0
@@ -779,16 +796,16 @@ class OpenThingsOnboardingManager:
                 if session.auth_mode == "kl_secret":
                     stage = "waiting_replug"
                     session.stage = "action_needed"
-                    session.status_label = "Power-cycle mat to load flashed firmware"
+                    session.status_label = "Unplug and replug the mat to start the new firmware"
                     session.action_needed = {
                         "kind": "replug_usb",
                         "title": "Unplug and replug the Sleep Mat USB power",
                         "detail": (
-                            "Because this mat kept its existing Withings pairing instead of a 5-second factory reset, "
-                            "unplug USB-C for 3 seconds, plug it back in, then click Continue."
+                            "This mat kept its Withings pairing, so it only starts the new firmware after a power cut: "
+                            "unplug its USB cable for 3 seconds, plug it back in, then click Continue."
                         ),
                     }
-                    session.set_check("firmware_ready", "running", "Flash streamed; waiting for USB replug")
+                    session.set_check("firmware_ready", "running", "Firmware sent; waiting for you to replug the mat")
                     session.resume_event.clear()
                     self._emit_update(session)
                     await session.resume_event.wait()
@@ -798,12 +815,12 @@ class OpenThingsOnboardingManager:
 
                 stage = "waiting_reboot"
                 session.stage = "waiting_reboot"
-                session.status_label = "Waiting for mat to boot flashed firmware"
+                session.status_label = "Waiting for the mat to restart"
                 session.overall_pct = 72
                 session.set_check(
                     "firmware_ready",
                     "running",
-                    f"Flash streamed (100%); waiting for mat to boot v{session.target_fw}...",
+                    f"Firmware sent; the mat is restarting into version {session.target_fw}...",
                 )
                 self._emit_update(session)
 
@@ -831,16 +848,16 @@ class OpenThingsOnboardingManager:
                     raise RuntimeError(
                         f"Mat rebooted on fw={session.current_fw} instead of custom fw v{session.target_fw}; retry flashing."
                     )
-                session.set_check("firmware_ready", "pass", f"Booted fw={session.current_fw}")
+                session.set_check("firmware_ready", "pass", f"Runs firmware {session.current_fw}")
 
             # ------------------------------------------------------------------
             # Stage 4: Provision Owner Target + Wi-Fi + Credentials + Exit Factory
             # ------------------------------------------------------------------
             stage = "provisioning"
             session.stage = "provisioning"
-            session.status_label = "Configuring server target & Wi-Fi"
+            session.status_label = "Setting up Wi-Fi on the mat"
             session.overall_pct = 80
-            session.set_check("wifi_provisioned", "running", f"Connecting mat to '{session.ssid}'...")
+            session.set_check("wifi_provisioned", "running", f"Connecting the mat to '{session.ssid}'...")
             self._emit_update(session)
 
             # Re-fetch hub in case user reloaded options while flashing
@@ -878,7 +895,7 @@ class OpenThingsOnboardingManager:
             session.set_check(
                 "wifi_provisioned",
                 "pass",
-                f"Joined '{session.ssid}' (status {prov_res.get('status')}); targeting {owner_host}",
+                f"Joined '{session.ssid}'; the mat will report to {owner_host}",
             )
 
             # ------------------------------------------------------------------
@@ -886,9 +903,9 @@ class OpenThingsOnboardingManager:
             # ------------------------------------------------------------------
             stage = "registering"
             session.stage = "registering"
-            session.status_label = "Registering device & bed assignment"
+            session.status_label = "Adding the mat to Home Assistant"
             session.overall_pct = 90
-            session.set_check("hub_registered", "running", "Saving device to OpenThings...")
+            session.set_check("hub_registered", "running", "Saving the mat...")
             self._emit_update(session)
 
             registered_at = time.time()
@@ -929,9 +946,7 @@ class OpenThingsOnboardingManager:
                     if str(existing_cfg.get(CONF_BED_SIDE) or BED_SIDE_SINGLE) == BED_SIDE_SINGLE:
                         existing_cfg[CONF_BED_SIDE] = partner_side
                     if not target_area:
-                        partner_dev = dr.async_get(self.hass).async_get_device(
-                            identifiers={(DOMAIN, ex_mac)}
-                        )
+                        partner_dev = find_registry_device(dr.async_get(self.hass), ex_mac)
                         if partner_dev and partner_dev.area_id:
                             target_area = partner_dev.area_id
 
@@ -946,7 +961,7 @@ class OpenThingsOnboardingManager:
             await asyncio.sleep(1.5)
             dev_reg = dr.async_get(self.hass)
             if target_area:
-                reg_dev = dev_reg.async_get_device(identifiers={(DOMAIN, session.wifi_mac)})
+                reg_dev = find_registry_device(dev_reg, session.wifi_mac)
                 if reg_dev is not None and reg_dev.area_id != target_area:
                     dev_reg.async_update_device(reg_dev.id, area_id=target_area)
                     session.area_id = target_area
@@ -970,9 +985,9 @@ class OpenThingsOnboardingManager:
             # ------------------------------------------------------------------
             stage = "verifying_sync"
             session.stage = "verifying_sync"
-            session.status_label = "Waiting for mat Wi-Fi check-in"
+            session.status_label = "Waiting for the mat's first check-in"
             session.overall_pct = 95
-            session.set_check("first_sync", "running", "Listening for local HTTPS /once handshake...")
+            session.set_check("first_sync", "running", "Waiting for the mat to report over Wi-Fi...")
             self._emit_update(session)
 
             synced = False
@@ -986,16 +1001,16 @@ class OpenThingsOnboardingManager:
                 await asyncio.sleep(1.0)
 
             if synced:
-                session.set_check("first_sync", "pass", "Live local sync confirmed")
+                session.set_check("first_sync", "pass", "The mat reported over Wi-Fi")
             else:
                 session.set_check(
                     "first_sync",
                     "warn",
-                    "Registered in HA; mat will check in on its next Wi-Fi cycle",
+                    "Added; the mat will report at its next check-in (a few minutes)",
                 )
 
             session.stage = "complete"
-            session.status_label = "Onboarding complete"
+            session.status_label = "Setup complete"
             session.overall_pct = 100
             session.action_needed = None
             session.error = ""
@@ -1005,6 +1020,15 @@ class OpenThingsOnboardingManager:
 
         except Exception as exc:  # noqa: BLE001
             code, msg, hint = classify_onboarding_error(exc, stage)
+            if code != "cancelled":
+                _LOGGER.warning(
+                    "Setup of %s stopped at step %s: %s (%s)",
+                    session.ble_address,
+                    stage,
+                    msg,
+                    code,
+                    exc_info=exc if code == "unexpected_error" else None,
+                )
             if code == "cancelled":
                 session.stage = "cancelled"
                 session.status_label = "Cancelled"
@@ -1026,7 +1050,7 @@ class OpenThingsOnboardingManager:
                 if chk_val.get("status") == "running":
                     session.checks[chk_key] = {
                         "status": "warn",
-                        "detail": "Interrupted before completion",
+                        "detail": "Stopped before it finished",
                     }
             self._emit_update(session)
 

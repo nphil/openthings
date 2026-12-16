@@ -24,6 +24,7 @@ from ..const import (
     DOMAIN,
     MODEL_WSM02,
     SIGNAL_DEVICE_UPDATE,
+    find_registry_device,
     normalize_mac,
 )
 from ..sleep_engine import MinuteSample, NightSession, _derive_night_metrics
@@ -328,7 +329,7 @@ def _resolve_target_entities(hass: HomeAssistant, mac: str) -> dict[str, er.Regi
     norm_mac = normalize_mac(mac)
     ent_reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
-    device_entry = dev_reg.async_get_device(identifiers={(DOMAIN, norm_mac)})
+    device_entry = find_registry_device(dev_reg, norm_mac)
 
     by_key: dict[str, er.RegistryEntry] = {}
     prefix = f"{norm_mac}_"
@@ -1013,7 +1014,7 @@ async def _async_write_recorder_stats(
         spec = WSM02_METRIC_SPECS[key]
         existing = existing_meta_by_id.get(stat_id)
         if existing is not None:
-            unit = existing.get("unit_of_measurement")
+            unit = existing.get("statistics_unit_of_measurement")
             unit_class = existing.get("unit_class")
             has_mean = bool(existing.get("has_mean", True))
             raw_mt = existing.get("mean_type")
@@ -1126,7 +1127,7 @@ async def async_discover_sleep_sources(hass: HomeAssistant) -> dict[str, Any]:
                     {
                         "statistic_id": sid,
                         "metric_key": matched[0],
-                        "unit": row.get("unit_of_measurement"),
+                        "unit": row.get("statistics_unit_of_measurement"),
                     }
                 )
     except ImportError:
@@ -1360,7 +1361,7 @@ async def _fetch_recorder_sleep_history(
         if sid not in stat_mapping:
             continue
         metric_key, conv_mode = stat_mapping[sid]
-        src_unit = (meta_by_id.get(sid) or {}).get("unit_of_measurement")
+        src_unit = (meta_by_id.get(sid) or {}).get("statistics_unit_of_measurement")
         for row in rows:
             raw_mean = row.get("mean")
             if raw_mean is None:

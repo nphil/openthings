@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import voluptuous as vol
 
 from homeassistant.components import websocket_api
 from homeassistant.components.http import HomeAssistantView
+from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import (
     area_registry as ar,
@@ -27,6 +29,7 @@ from .ble_ota import (
     async_probe_device,
     async_scan_wifi,
     discover_ble_mats,
+    gatt_seen,
 )
 from .const import (
     BED_SIDE_LEFT,
@@ -48,6 +51,7 @@ from .const import (
     MODEL_LABELS,
     MODEL_WSM02,
     SLEEP_PUSH_MIN_FIRMWARE,
+    find_registry_device,
     normalize_mac,
     normalize_person_entity_id,
     slugify_bed_id,
@@ -62,6 +66,9 @@ from .onboarding import (
     OpenThingsOnboardingManager,
     async_find_local_firmware,
 )
+from .support_report import NEW_ISSUE_URL, REPORT_LOG, build_support_report, install_report_log
+
+_LOGGER = logging.getLogger(__name__)
 
 WS_REGISTERED_KEY = f"{DOMAIN}_ws_registered"
 ONBOARDING_MANAGER_KEY = f"{DOMAIN}_onboarding_manager"
@@ -388,7 +395,7 @@ async def ws_list_devices(
     devices_out = []
     for dev in hub.devices.values():
         item = _serialize_device_summary(dev, hass, hub)
-        reg_dev = dev_reg.async_get_device(identifiers={(DOMAIN, dev.mac)})
+        reg_dev = find_registry_device(dev_reg, dev.mac)
         item["area_id"] = reg_dev.area_id if reg_dev else None
         area_obj = area_reg.async_get_area(reg_dev.area_id) if reg_dev and reg_dev.area_id else None
         item["area_name"] = area_obj.name if area_obj else None
@@ -838,6 +845,46 @@ async def ws_onboarding_cancel(
 @websocket_api.require_admin
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): f"{DOMAIN}/support_report",
+        vol.Optional("ble_address", default=""): str,
+        vol.Optional("mac", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_support_report(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """A report to paste into a GitHub issue, with private details already removed."""
+    hub, _ = _get_hub_and_entry(hass)
+    mgr = _get_onboarding_manager(hass)
+    addr = msg["ble_address"].strip().upper()
+    session = mgr.get_session(addr) if addr else None
+    names = {person["name"]: "[person]" for person in _list_ha_persons(hass)}
+    names.update({area.name: "[room]" for area in ar.async_get(hass).async_list_areas()})
+    names[hass.config.location_name] = "[home]"
+    connection.send_result(
+        msg["id"],
+        {
+            "markdown": build_support_report(
+                hub,
+                ha_version=HA_VERSION,
+                entries=REPORT_LOG.entries,
+                ble_address=addr,
+                setup=session.to_public_dict() if session is not None else mgr.last_probe.get(addr),
+                gatt=gatt_seen(addr) if addr else None,
+                about_mac=msg["mac"],
+                names=names,
+            ),
+            "issue_url": NEW_ISSUE_URL,
+        },
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): f"{DOMAIN}/update_bed_assignment",
         vol.Required("mac"): str,
         vol.Optional("name"): str,
@@ -891,7 +938,7 @@ async def ws_update_bed_assignment(
 
     if msg.get("area_id") is not None:
         dev_reg = dr.async_get(hass)
-        reg_dev = dev_reg.async_get_device(identifiers={(DOMAIN, norm_mac)})
+        reg_dev = find_registry_device(dev_reg, norm_mac)
         if reg_dev is not None:
             dev_reg.async_update_device(reg_dev.id, area_id=msg["area_id"] or None)
 
@@ -1195,6 +1242,7 @@ async def ws_import_from_ha_withings(
         )
         connection.send_result(msg["id"], res)
     except Exception as exc:  # noqa: BLE001
+        _LOGGER.exception("Withings history import failed")
         connection.send_error(msg["id"], "import_failed", str(exc))
 
 
@@ -1444,6 +1492,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
     hass.data[WS_REGISTERED_KEY] = True
 
     _get_onboarding_manager(hass)
+    install_report_log()
     for cmd in (
         ws_get_sleep_data,
         ws_get_sleep_history,
@@ -1465,6 +1514,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_onboarding_resume,
         ws_onboarding_status,
         ws_onboarding_cancel,
+        ws_support_report,
         ws_update_bed_assignment,
         ws_set_hardware_setting,
         ws_set_ui_setting,

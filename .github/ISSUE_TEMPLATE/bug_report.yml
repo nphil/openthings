@@ -3,28 +3,35 @@ description: Report a bug or compatibility issue in OpenThings
 title: "[Bug]: "
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The quickest way to a fix is the built-in report:
+
+        1. Setup problem: in the setup wizard click **Copy report for GitHub**.
+           Anything else: on the Sleep Card open **Settings** (the gear) > **Firmware** > **Report a problem**.
+        2. Click **Copy** and paste the text into the "OpenThings report" box below.
+
+        The report holds the OpenThings and Home Assistant versions, each mat's model and firmware, the setup step and error, and recent log lines. Addresses, names and keys are already removed; please still read it once before posting.
   - type: textarea
     id: description
     attributes:
       label: What happened?
-      description: Clear description of the issue and expected behavior.
+      description: What you did, what you expected, and what you saw instead.
     validations:
       required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: OpenThings report
+      description: Paste the text from "Copy report for GitHub" here. If you cannot reach that button, paste the Home Assistant log lines that mention openthings, and remove keys (secret, kl_secret), addresses and names first.
   - type: input
     id: ha_version
     attributes:
-      label: Home Assistant version
-      placeholder: "e.g. 2026.11.0"
-    validations:
-      required: true
+      label: Home Assistant version (only without a report)
+      placeholder: "e.g. 2026.12.0"
   - type: input
     id: device_model
     attributes:
-      label: Withings device model & firmware
-      placeholder: "e.g. WSM02 fw 103"
-  - type: textarea
-    id: diagnostics
-    attributes:
-      label: Logs / Diagnostics
-      description: Paste relevant Home Assistant logs or redacted diagnostics output (never share secret or kl_secret).
-      render: text
+      label: Withings device model and firmware (only without a report)
+      placeholder: "e.g. WSM02 fw 6201"

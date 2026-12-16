@@ -41,6 +41,7 @@ jobs:
           node --check custom_components/openthings/www/openthings-brand.js
           node --check custom_components/openthings/www/openthings-onboarding-wizard.js
           node --check custom_components/openthings/www/openthings-sleep-card.js
+          node --check custom_components/openthings/www/openthings-support-report.js
       - name: Repository hygiene, parity, and zip-release audit
         run: |
           python - <<'PY'
