@@ -1,6 +1,6 @@
 # OpenThings Roadmap & Future Ideas
 
-## Current Field Test and Open Items (state after 0.10.6)
+## Current Field Test and Open Items (state after 0.10.7)
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 

@@ -8,7 +8,7 @@ OpenThings can write the report for you, so you do not have to dig through logs:
 2. Read the text that appears. It holds the OpenThings and Home Assistant versions, each mat's model and firmware, the setup step and error, the Bluetooth services the mat offered, and the newest OpenThings log entries.
 3. Click **Copy**, then **Open GitHub issue**, paste it and describe what you did.
 
-Private details are replaced before the text is shown: device and network addresses (the same device always gets the same placeholder, such as `[mat 1]`), names of mats, people, beds, rooms and Wi-Fi networks, and anything that looks like a key. Nothing is sent anywhere by OpenThings; you decide what to post. The log part only contains what Home Assistant's log level lets through; for more detail set `custom_components.openthings` to `info` or `debug` under `logger:` and repeat the step that failed.
+Private details are replaced before the text is shown: device and network addresses (the same device always gets the same placeholder, such as `[mat 1]`), account numbers, names of mats, people, beds, rooms and Wi-Fi networks, and anything that looks like a key. The routine log lines that say when someone got into bed or fell asleep are left out. Nothing is sent anywhere by OpenThings; you decide what to post. The log part only contains what Home Assistant's log level lets through; for more detail set `custom_components.openthings` to `info` or `debug` under `logger:` and repeat the step that failed.
 
 ## Home Assistant Bluetooth Cannot Find or Connect to Sleep Mat
 
