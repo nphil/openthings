@@ -36,6 +36,10 @@ While you sleep, the mat sends a short live update every 30 to 33 minutes and it
 
 This is by design (firmware `v105` and newer). `Likely asleep` is the mat's own call the minute it changes; `Asleep` waits 10 minutes so short dozes do not count, turns off 5 minutes after waking, and turns off at once when you leave the bed. Use `Asleep` in automations.
 
+### `Asleep` Stays Off, With `reading_partner` Set
+
+On a bed with two mats, a mat that carries little of its sleeper's weight (sitting up against the headboard, lying mostly on the other side) picks up the partner's heartbeat. OpenThings then keeps `Asleep` and `Likely asleep` off for that sleeper instead of reporting the partner's sleep, and sets the attribute `reading_partner` on both sensors. It clears by itself once the sleeper lies on their own mat again; `Asleep` then needs new evidence, which can take up to about 40 minutes. A mat cannot tell someone lying still and awake from someone asleep, so automations that switch things off should allow a manual override.
+
 ### Firmware Could Not Be Prepared, or the Firmware Update Will Not Install
 
 - **"Someone is in the bed"**: the mat reboots during an update, so Install is refused until both sides of that bed are empty.

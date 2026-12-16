@@ -110,6 +110,10 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
             if isinstance(ct, dict):
                 attrs["dual_mat_fusion"] = True
                 attrs["live_snore_reassigned"] = bool(ct.get("live_snore_reassigned", False))
+        elif self.entity_description.snapshot_key in ("asleep", "likely_asleep"):
+            if self.hub.get_sleep_snapshot(self.mac).get("sleep_signal") == "partner":
+                # Off because the mat is picking up the partner, not because of a reading.
+                attrs["reading_partner"] = True
         return attrs or None
 
     @property
