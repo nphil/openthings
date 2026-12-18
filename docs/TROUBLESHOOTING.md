@@ -54,6 +54,14 @@ This is by design (firmware `v105` and newer). `Likely asleep` is the mat's own 
 
 On a bed with two mats, a mat that carries little of its sleeper's weight (sitting up against the headboard, lying mostly on the other side) picks up the partner's heartbeat. OpenThings then keeps `Asleep` and `Likely asleep` off for that sleeper instead of reporting the partner's sleep, and sets the attribute `reading_partner` on both sensors. It clears by itself once the sleeper lies on their own mat again; `Asleep` then needs new evidence, which can take up to about 40 minutes. The night report treats such a stretch of 10 minutes or more as awake and says so in the night's insights ("N min not counted as sleep: the mat was reading your partner"). A mat cannot tell someone lying still and awake from someone asleep, so automations that switch things off should allow a manual override.
 
+### A Mat Restarted on Its Own
+
+Signs: the mat pumps itself up while the bed is empty, a night has a gap of a few minutes, or the log shows `Debug upload kept ... type=5`. After every restart (a firmware update included) the mat sends a small debug file, and OpenThings keeps the last five per mat in `openthings_data/mat_reports/`. One file right after an update is normal. A file at any other time means the mat crashed or lost power: use **Copy report for GitHub** (it states how many files exist and how old the newest is, never their contents) and attach the newest `.bin` file to the issue if you are comfortable sharing it. If it started after a firmware update, install the previous build again from the mat's `Firmware` update entity.
+
+### A Snoring Clip Is Silent or Very Faint
+
+Clips are played back louder than they were recorded, so a clip that still sounds like soft hiss holds almost no sound. `openthings/list_snore_clips` gives each clip's recorded `peak` and `rms` (of 32,768): a peak below about 100 is near silence. Firmware `109` records much too quietly for snoring; a build with a higher recording level is under test (see Firmware Status in [ONBOARDING.md](ONBOARDING.md#firmware-status)).
+
 ### Firmware Could Not Be Prepared, or the Firmware Update Will Not Install
 
 - **"Someone is in the bed"**: the mat reboots during an update, so Install is refused until both sides of that bed are empty.

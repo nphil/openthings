@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import importlib.util
 import io
+import json
 import logging
 import math
 import struct
@@ -248,12 +249,17 @@ def test_store_writes_wav_and_index(tmp_path: Path) -> None:
     path = tmp_path / "snore_clips" / "aabbccddee66" / f"{NOW - 100}.wav"
     assert path.is_file() and path.read_bytes()[:4] == b"RIFF"
     (item,) = store.list_sync(MAC_A)
+    level = {k: item.pop(k) for k in ("peak", "rms", "clipped_pct")}
     assert item == {
         "epoch": NOW - 100,
         "duration_s": round(4 * SPB / RATE, 1),
         "aborted": True,
         "size": path.stat().st_size,
+        "shift": 8,
     }
+    # The level is the mat's own: the test tone peaks near 6000 of 32768.
+    assert 5000 < level["peak"] < 7000 and 1500 < level["rms"] < level["peak"]
+    assert level["clipped_pct"] == 0
     assert store.read_wav_sync(MAC_A, NOW - 100) == path.read_bytes()
     assert store.read_wav_sync(MAC_A, NOW - 99) is None
     # Junk is reported, not stored, and leaves the earlier clip alone.
@@ -337,6 +343,50 @@ def test_store_refuses_bad_epochs(tmp_path: Path, epoch: Any) -> None:
         store.clip_path(MAC_A, epoch)
 
 
+def _wav_peak(wav: bytes) -> int:
+    with wave.open(io.BytesIO(wav)) as w:
+        data = struct.unpack(f"<{w.getnframes()}h", w.readframes(w.getnframes()))
+    return max(abs(s) for s in data)
+
+
+@pytest.mark.parametrize(
+    ("amp", "check"),
+    [
+        # Near silence: the gain stops at its limit instead of turning noise into full volume.
+        (30, lambda raw, loud: loud == raw * 256),
+        # Quiet: raised to the listening level.
+        (2000, lambda raw, loud: 22000 < loud <= 23000),
+        # Already loud: served as stored.
+        (30000, lambda raw, loud: loud == raw),
+    ],
+)
+def test_quiet_clips_are_served_louder_and_the_file_keeps_the_mats_level(
+    tmp_path: Path, amp: int, check: Any
+) -> None:
+    store = SnoreClipStore(tmp_path / "snore_clips")
+    store.ingest_sync(MAC_A, make_body(NOW - 100, samples=tone(4 * SPB, amp=amp)), NOW)
+    stored = (tmp_path / "snore_clips" / "aabbccddee66" / f"{NOW - 100}.wav").read_bytes()
+    raw = store.read_wav_sync(MAC_A, NOW - 100)
+    loud = store.read_wav_sync(MAC_A, NOW - 100, boost=True)
+    assert raw == stored and len(loud) == len(raw)
+    (item,) = store.list_sync(MAC_A)
+    assert item["peak"] == _wav_peak(raw), "the listed level is the recorded one, not the boosted one"
+    assert check(_wav_peak(raw), _wav_peak(loud)), (_wav_peak(raw), _wav_peak(loud))
+
+
+def test_a_clip_stored_before_levels_were_kept_gets_its_level_on_the_next_read(tmp_path: Path) -> None:
+    store = SnoreClipStore(tmp_path / "snore_clips")
+    store.ingest_sync(MAC_A, make_body(NOW - 100, 4), NOW)
+    (fresh,) = store.list_sync(MAC_A)
+    index = tmp_path / "snore_clips" / "aabbccddee66" / "index.json"
+    old = {"v": 1, "clips": {str(NOW - 100): {k: fresh[k] for k in ("duration_s", "aborted", "size")}}}
+    index.write_text(json.dumps(old))
+    (item,) = store.purge_sync(MAC_A, NOW)
+    assert (item["peak"], item["rms"], item["clipped_pct"]) == (fresh["peak"], fresh["rms"], 0)
+    assert "shift" not in item, "the shift is only known from the upload"
+    assert json.loads(index.read_text())["clips"][str(NOW - 100)]["peak"] == fresh["peak"]
+
+
 # ---------------------------------------------------------------------------
 # HTTP view and WebSocket commands (need Home Assistant installed)
 # ---------------------------------------------------------------------------
@@ -378,8 +428,9 @@ def _unwrap(fn: Any) -> Any:
 class _Req(dict):
     """Minimal aiohttp request stand-in for the clip view."""
 
-    def __init__(self, hub: Any, user: Any) -> None:
+    def __init__(self, hub: Any, user: Any, query: dict[str, str] | None = None) -> None:
         super().__init__()
+        self.query = query or {}
         if user is not None:
             self["hass_user"] = user
         self.app = {"hass": SimpleNamespace(config_entries=SimpleNamespace(
@@ -406,6 +457,10 @@ def test_http_view_serves_wav_to_admin_only_and_refuses_escapes(tmp_path: Path) 
         assert resp.headers["Cache-Control"] == "no-store"
         assert resp.body[:4] == b"RIFF"
         assert (await view.get(_Req(hub, admin), "aabbccddee66", str(start))).status == 200
+        # The player gets the louder version; ?raw=1 is the stored file.
+        raw = await view.get(_Req(hub, admin, {"raw": "1"}), MAC_A, str(start))
+        stored = (tmp_path / "data" / "snore_clips" / "aabbccddee66" / f"{start}.wav").read_bytes()
+        assert raw.body == stored and resp.body != stored and len(resp.body) == len(stored)
 
         assert (await view.get(_Req(hub, SimpleNamespace(is_admin=False)), MAC_A, str(start))).status == 403
         assert (await view.get(_Req(hub, None), MAC_A, str(start))).status == 403
@@ -461,7 +516,9 @@ def test_websocket_list_and_delete_clips(tmp_path: Path) -> None:
         assert sent[0][0] == "result"
         first = sent[0][1]["clips"]
         assert [c["epoch"] for c in first] == [t, t + 100, t + 200]
-        assert set(first[0]) == {"epoch", "duration_s", "aborted", "size"}
+        assert set(first[0]) == {
+            "epoch", "duration_s", "aborted", "size", "peak", "rms", "clipped_pct", "shift"
+        }
         assert [c["epoch"] for c in sent[1][1]["clips"]] == [t + 100]
         assert sent[2] == ("error", "not_found")
         assert sent[3][1]["deleted"] == 1

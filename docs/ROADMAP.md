@@ -1,6 +1,6 @@
 # OpenThings Roadmap & Future Ideas
 
-## Current Field Test and Open Items (state after 0.10.7)
+## Current Field Test and Open Items (state after 0.10.8)
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
@@ -44,9 +44,9 @@ Open bugs (tracked here; give a new one the next number, and move a fixed one to
 
 | # | Bug | Found | Effect | Lives in | State |
 |---|---|---|---|---|---|
-| B1 | Snoring clips are recorded far too quietly (`CLIP_SHIFT` 8 was sized for the thump of getting into bed) | 2026-12-18 | The first real clip peaks at 0.1 % of the range; nothing recognisable | Firmware | Fix: build `110`, `CLIP_SHIFT` 5. In work |
-| B2 | The hub acknowledges and drops the mat's type 5 debug upload, sent right after a reboot | 2026-12-15 | A firmware crash shows as a reboot with no cause | Hub | In work for 0.10.8: keep the last few |
-| B3 | Clips play at their raw level and carry no loudness figure | 2026-12-18 | A quiet clip sounds like silence; judging a clip needs a manual decode | Hub, card | In work for 0.10.8 |
+| B1 | Snoring clips are recorded far too quietly (`CLIP_SHIFT` 8 was sized for the thump of getting into bed) | 2026-12-18 | The first real clip peaks at 0.1 % of the range; nothing recognisable | Firmware | Fix built: `110` (`CLIP_SHIFT` 5), shipped as a recipe in 0.10.8, emulator-tested, not on a mat yet. Open until a real clip from `110` shows a usable level (`peak` in `openthings/list_snore_clips`) |
+| B2 | The hub acknowledged and dropped the mat's type 5 debug upload, sent right after a reboot | 2026-12-15 | A firmware crash showed as a reboot with no cause | Hub | Fixed in 0.10.8 (the last five are kept as files). Stays listed until one has been seen arriving on the reference bed |
+| B3 | Clips played at their raw level and carried no loudness figure | 2026-12-18 | A quiet clip sounded like silence; judging a clip needed a manual decode | Hub | Fixed in 0.10.8 (louder playback; `peak`, `rms`, `clipped_pct`, `shift` per clip). Stays listed until checked on a real clip |
 | B4 | Right mat on `109` sent no awake push after its bed-entry asleep push, so no asleep push at the real onset | 2026-12-18 | `Likely asleep` and `Asleep` came from the hub's fallback, 15 min after onset instead of 1 and 10 | Firmware or the mat's own classifier (unknown) | One night. Watch the next nights before changing anything; the left mat on the same build pushes correctly |
 | B5 | The partner-signal rule lets go late: 22 min after the sleeper was back on their own mat, and `Asleep` another 22 min later | 2026-12-17 | `Asleep` 44 min late; projector off about 35 min late | Hub (`dual_mat_fusion.py`, live rule) | Open. Causes known: the breathing-rate limit drops out on a weakly loaded mat, and after its first 10 min a mat only delivers rows every 30 min. Next after the `110` night; replay on stored nights first |
 | B6 | Heart rate in the live-only tail of a night (after the mat's last 6-hourly CSV) always counts as valid, because live rows have no gain column | 2026-12-18 | Coverage read the same morning is too high (100 % read, 88 % real); values shown for those minutes can disappear when the CSV arrives | Hub | Open, low. The morning review judges coverage on CSV-delivered minutes only |
@@ -63,7 +63,7 @@ Open bugs (tracked here; give a new one the next number, and move a fixed one to
 
 Other open items:
 
-- **Keep the mat's type 5 debug upload.** Right after a reboot the mat posts a small `/maint` type 5 body (3,152 B after the 108 update) that the hub acknowledges and drops. Store the last few: if a trap ever fires, the fault record is likely to arrive this way (not yet decoded).
+- **Decode the mat's type 5 debug upload.** From 0.10.8 the hub keeps the last five per mat (`openthings_data/mat_reports/`; 3,152 B after the 108 update, 6,440 B after the 109 update). Their format is unknown; if a trap ever fires, the fault record is likely to arrive this way.
 - **Live heart/breathing view is unvalidated on a person.** Record 2 minutes with someone lying still and a pulse reference (`openthings/record_live_stream`), then tune or reject the estimator.
 - **Detailed night data needs a week of nights** before its numbers are trusted: one night showed snoring intensity on 51 minutes against a much lower snoring count from the normal report, and 33 limb movements per hour.
 - **Score formula review** (deferred by the owner): extra light sleep past 7.5 h lowers the Sleep Score; efficiency can read 100 % when sleep over time-in-bed is about 80 %; Recovery gives decent scores for missing data.

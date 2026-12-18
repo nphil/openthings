@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.8
+
+### New
+- **A mat that restarts on its own now leaves evidence**: right after a restart a mat sends a small debug file, which OpenThings used to acknowledge and throw away. The newest five per mat are now kept in `openthings_data/mat_reports/`, the log says when one arrives, and "Copy report for GitHub" states how many a mat has and how old the newest is (never their contents).
+- **Quiet snoring clips can be heard**: a clip is played back louder than it was recorded (the stored file is not changed), and each clip now carries its recorded loudness (`peak`, `rms`, share of clipped samples, recording level) in `openthings/list_snore_clips` and in the log.
+
+### Firmware (source in `firmware/`; nothing is flashed automatically)
+- **Test build `110`: snoring clips recorded 8 times louder.** The first clip from a real mat (build `109`) was close to silent: the recording level had been sized for the thump of getting into bed, which is about a hundred times louder than snoring. `110` is `109` with that one value changed (`CLIP_SHIFT` 8 to 5); samples that are too loud are limited, not wrapped. Installable by name from a mat's `Firmware` update entity, like `109`. The recommended build is unchanged.
+
 ## 0.10.7
 
 ### Fixed

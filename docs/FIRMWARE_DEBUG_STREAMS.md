@@ -180,7 +180,7 @@ Procedure (nothing of it has been run):
    - body sections in the order PRESENCE, PSG, SNORING, ASLEEP, LM, HRV, MOV;
    - about 1 row per minute per section, timestamps increasing, userid equal to the mat's user id;
    - normal `/v2/measure`, `/maint` form CSV, `/v2/event` and `/v2/activity` traffic unchanged;
-   - **no** `type=5`/`3`/`7` uploads. If one appears, acknowledge with status 0 and note what it is.
+   - **no** `type=5`/`3`/`7` uploads. If one appears the hub acknowledges it with status 0 and keeps the body as a file (see [ARCHITECTURE.md](ARCHITECTURE.md), Debug Uploads a Mat Sends on Its Own); a type 5 follows a reboot.
    After that, **no further debug POST for at least 6 h** on that mat (`last` is now the newest sent timestamp).
 5. Check the data: sections complete (every Begin has an End), values plausible (`score_*` bytes, `presence` 0-3, `asleep_forest_proba` range, snoring/movement fields), no hub errors, no repeated POSTs (a repeat means the mat saw a non-zero status or a parse error).
 6. **Revert**: send `"stp": 0` (or omit it) in the next session response. Expect `[DBG_MASK] Change IE_DEBUG_MASK to 0` and `[WS] Raw data disabled` on the console, and no more `format=bin` requests. No reboot needed. A second test run can only produce data again after 6 h, unless the mat loses its backup RAM (power cycle) which resets `last` and re-sends the ring.
