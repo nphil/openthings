@@ -21,7 +21,7 @@ from custom_components.openthings.debug_streams import (
     parse_debug_body,
     query_payload,
 )
-from custom_components.openthings.storage import DebugStreamStore
+from custom_components.openthings.storage import DebugStreamStore, MatReportStore
 
 T0 = 1_796_605_500  # minute-aligned start of the synthetic window
 MAC_A = "aa:bb:cc:dd:ee:66"
@@ -226,6 +226,7 @@ async def _hub(tmp_path: Path, *, a_on: bool, b_on: bool = False) -> Any:
         ],
     )
     hub._debug_store = DebugStreamStore(tmp_path / "data")
+    hub._report_store = MatReportStore(tmp_path / "data")
     hub.set_hardware_setting(MAC_A, "debug_streams", a_on)
     hub.set_hardware_setting(MAC_B, "debug_streams", b_on)
     await hub.async_start()
@@ -342,10 +343,22 @@ def test_bin_upload_is_acknowledged_stored_and_never_hits_sleep_csv(tmp_path: Pa
                     resp, _ = await _post_bin(http, base, sid_a, junk)
                     assert resp == {"status": 0, "body": {}}
 
-                # 4. Other binary uploads (rawdata 5, wlog 7, DbLib 3) are acknowledged and dropped.
+                # 4. The small binary uploads (rawdata 5 after a reboot, wlog 7, DbLib 3) are
+                #    acknowledged and kept as files, whatever the debug setting says.
                 for t in (3, 5, 7):
-                    resp, _ = await _post_bin(http, base, sid_a, b"\x00\x01binary", mtype=t)
+                    resp, _ = await _post_bin(http, base, sid_b, b"\x00\x01binary", mtype=t)
                     assert resp == {"status": 0, "body": {}}
+                kept = hub.mat_reports(MAC_B)
+                assert sorted(r["type"] for r in kept) == [3, 5, 7]
+                assert all(r["size"] == 8 for r in kept)
+                folder = tmp_path / "data" / "mat_reports" / MAC_B.replace(":", "")
+                assert sorted(p.read_bytes() for p in folder.iterdir()) == [b"\x00\x01binary"] * 3
+                # An empty or oversized one is acknowledged and not kept; nor is a type 9 body
+                # that is not a clip (it could be audio).
+                for junk, t in ((b"", 5), (b"x" * (MatReportStore.MAX_BYTES + 1), 5), (b"not a clip", 9)):
+                    resp, _ = await _post_bin(http, base, sid_b, junk, mtype=t)
+                    assert resp == {"status": 0, "body": {}}
+                assert hub.mat_reports(MAC_B) == kept and hub.mat_reports(MAC_A) == []
 
                 # 5. Unknown session keeps the normal unknown-session answer.
                 resp, _ = await _post_bin(http, base, "nosuchsession", body)

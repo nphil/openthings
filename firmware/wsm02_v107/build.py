@@ -179,12 +179,13 @@ def build(source, variant="109"):
     variant "v106": byte-identical v106 image; "107t": v106 behaviour plus trap-filled dead-code holes
     and neutralised console commands; "108": the "107t" image plus the idle-heap measurement
     (YOW_IDLE_HEAP), reporting version 108; "109": the 108 image's trap holes and idle-heap sampling
-    with the snoring clip recorder (clip.c, YOW_CLIP) linked into those holes.
+    with the snoring clip recorder (clip.c, YOW_CLIP, CLIP_SHIFT 8) linked into those holes; "110": the 109 image
+    with CLIP_SHIFT 5, reporting version 110.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
     holes_on = variant != "v106"
-    clip = variant == "109"
+    clip = variant in C.CLIP_SHIFTS
     validate_source(source)
     if holes_on:
         for name, start, end, digest in C.HOLES:
@@ -199,7 +200,7 @@ def build(source, variant="109"):
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in C.HOLES],
-            cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFT}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u"],
+            cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFTS[variant]}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u"],
         )
         names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook", "yow_clip_idle")
         require(set(names) <= clip_syms.keys(), "recorder symbols")

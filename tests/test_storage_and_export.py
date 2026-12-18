@@ -11,11 +11,38 @@ import zipfile
 from custom_components.openthings.importers.withings_sleep import _parse_export_bytes_sync
 from custom_components.openthings.sleep_engine import MinuteSample, NightSession, SleepEngine
 from custom_components.openthings.storage import (
+    MatReportStore,
     RedundantSleepStore,
     build_sleep_export,
     decode_envelope_gz,
     encode_envelope_gz,
 )
+
+
+def test_mat_reports_keep_the_newest_five_and_refuse_anything_else(tmp_path: Path) -> None:
+    store = MatReportStore(tmp_path)
+    mac = "aa:bb:cc:dd:ee:01"
+    for i in range(7):
+        kept = store.store_sync(mac, 5, bytes([i]) * (i + 1), 1_800_000_000 + i)
+    assert [r["epoch"] - 1_800_000_000 for r in kept] == [2, 3, 4, 5, 6]
+    assert kept == store.list_sync(mac) == store.load_all_sync()["aabbccddee01"]
+    folder = tmp_path / "mat_reports" / "aabbccddee01"
+    assert sorted(p.name for p in folder.iterdir()) == [f"{1_800_000_000 + i}_t5.bin" for i in range(2, 7)]
+    assert (folder / "1800000006_t5.bin").read_bytes() == bytes([6]) * 7
+    for bad_mac, mtype, body in (
+        (mac, 4, b"night data"),  # the big debug window has its own store
+        (mac, 9, b"clip"),  # audio never lands here
+        (mac, 5, b""),
+        (mac, 5, b"x" * (MatReportStore.MAX_BYTES + 1)),
+        ("../../etc", 5, b"x"),
+    ):
+        try:
+            store.store_sync(bad_mac, mtype, body, 1_800_000_100)
+        except ValueError:
+            continue
+        raise AssertionError((bad_mac, mtype, len(body)))
+    assert store.list_sync(mac) == kept
+    assert store.list_sync("aa:bb:cc:dd:ee:02") == []
 
 
 def _sample_engine() -> SleepEngine:

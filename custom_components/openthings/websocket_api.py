@@ -215,6 +215,7 @@ def _serialize_device_summary(
         "supports_snore_clips": dev.model == MODEL_WSM02
         and (dev.firmware_version or 0) >= SNORE_CLIPS_MIN_FIRMWARE,
         "snore_clip_count": hub.snore_clip_count(dev.mac) if hub is not None else 0,
+        "mat_reports": hub.mat_reports(dev.mac) if hub is not None else [],
         "supports_sleep_push": dev.model == MODEL_WSM02
         and (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE,
         "sleep_push_evidence": [dict(e) for e in dev.sleep_push_evidence],
@@ -1074,7 +1075,8 @@ async def ws_list_snore_clips(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Stored snoring clips of one mat (admin only): epoch, duration_s, aborted, size."""
+    """Stored snoring clips of one mat (admin only): epoch, duration_s, aborted, size, and
+    the recorded level (peak, rms, clipped_pct, shift)."""
     hub, _entry = _get_hub_and_entry(hass)
     if hub is None:
         connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
@@ -1132,7 +1134,10 @@ _CLIP_URL_EPOCH_RE = re.compile(r"\d{1,10}")
 
 
 class OpenThingsSnoreClipView(HomeAssistantView):
-    """One stored snoring clip as audio/wav. Admin only; the path is validated strictly."""
+    """One stored snoring clip as audio/wav. Admin only; the path is validated strictly.
+
+    Quiet clips are served louder for listening; `?raw=1` returns the stored file.
+    """
 
     url = f"/api/{DOMAIN}/snore_clip/{{mac}}/{{epoch}}"
     name = f"api:{DOMAIN}:snore_clip"
@@ -1151,7 +1156,9 @@ class OpenThingsSnoreClipView(HomeAssistantView):
         if norm_mac not in hub.devices:
             return web.Response(status=404)
         try:
-            wav = await hub.async_read_snore_clip(norm_mac, valid_epoch(epoch))
+            wav = await hub.async_read_snore_clip(
+                norm_mac, valid_epoch(epoch), raw=request.query.get("raw") == "1"
+            )
         except ValueError:
             return web.Response(status=400)
         if wav is None:

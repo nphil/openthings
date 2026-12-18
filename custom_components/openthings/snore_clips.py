@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -50,6 +51,11 @@ _INDEX_FILE = "index.json"
 _CLIP_FILE_RE = re.compile(r"(\d{1,10})\.wav")
 _MAC_KEY_RE = re.compile(r"[0-9a-f]{12}")
 _WAV_HEADER_LEN = 44
+# Listening: a quiet clip is served louder, up to this peak and this gain. The stored file
+# keeps the level the mat recorded; `peak` and `rms` in the index are that level.
+PLAYBACK_TARGET_PEAK = 23000
+PLAYBACK_MAX_GAIN = 256.0
+_LEVEL_KEYS = ("peak", "rms", "clipped_pct", "shift")
 
 _STEP_TABLE = (
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
@@ -171,6 +177,54 @@ def wav_bytes(samples: list[int], sample_rate: int) -> bytes:
     )
 
 
+def clip_level(samples: list[int]) -> dict[str, Any]:
+    """How loud the mat recorded a clip: peak and RMS of the 16-bit samples (0 to 32768,
+    RMS around the mean) and the share of samples at the 16-bit limit, in percent."""
+    if not samples:
+        return {"peak": 0, "rms": 0.0, "clipped_pct": 0.0}
+    count = len(samples)
+    mean = sum(samples) / count
+    at_limit = sum(1 for s in samples if s >= 32767 or s <= -32768)
+    return {
+        "peak": max(max(samples), -min(samples)),
+        "rms": round(math.sqrt(sum((s - mean) ** 2 for s in samples) / count), 1),
+        "clipped_pct": round(100 * at_limit / count, 2),
+    }
+
+
+def _wav_samples(wav: bytes) -> tuple[int, list[int]] | None:
+    """(sample_rate, samples) of a WAV written by ``wav_bytes``, or None when unusable."""
+    if len(wav) < _WAV_HEADER_LEN or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        return None
+    rate = struct.unpack_from("<I", wav, 24)[0]
+    if rate <= 0:
+        return None
+    count = (len(wav) - _WAV_HEADER_LEN) // 2
+    return rate, list(struct.unpack_from(f"<{count}h", wav, _WAV_HEADER_LEN))
+
+
+def playback_gain(peak: int) -> float:
+    """Factor a clip with this peak is played back with (1.0 = as recorded)."""
+    if peak <= 0:
+        return 1.0
+    return max(1.0, min(PLAYBACK_MAX_GAIN, PLAYBACK_TARGET_PEAK / peak))
+
+
+def boosted_wav(wav: bytes) -> bytes:
+    """The clip for listening: quiet audio raised towards ``PLAYBACK_TARGET_PEAK``.
+
+    Returns the input unchanged when it is already loud enough or cannot be read.
+    """
+    parsed = _wav_samples(wav)
+    if parsed is None:
+        return wav
+    rate, samples = parsed
+    gain = playback_gain(clip_level(samples)["peak"])
+    if gain <= 1.0:
+        return wav
+    return wav_bytes([max(-32768, min(32767, round(s * gain))) for s in samples], rate)
+
+
 def _wav_info(path: Path) -> tuple[int, int] | None:
     """(sample_rate, samples) read from a stored WAV header, or None when unusable."""
     try:
@@ -266,6 +320,7 @@ class SnoreClipStore:
                     "duration_s": float(val["duration_s"]),
                     "aborted": bool(val["aborted"]),
                     "size": int(val["size"]),
+                    **{k: val[k] for k in _LEVEL_KEYS if isinstance(val.get(k), (int, float))},
                 }
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             saved = {}
@@ -297,6 +352,14 @@ class SnoreClipStore:
                     "aborted": bool(entry["aborted"]) if entry else False,
                     "size": size,
                 }
+            if "peak" not in entry:
+                # A clip stored before levels were kept, or a file adopted from the folder.
+                try:
+                    parsed = _wav_samples(path.read_bytes())
+                except OSError:
+                    parsed = None
+                if parsed is not None:
+                    entry = {**entry, **clip_level(parsed[1])}
             found[epoch] = entry
         return found
 
@@ -354,6 +417,8 @@ class SnoreClipStore:
             "duration_s": clip.duration_s,
             "aborted": clip.aborted,
             "size": len(wav),
+            **clip_level(clip.samples),
+            "shift": clip.shift,
         }
         self._apply_retention(mdir, entries, now)
         self._write_index(mdir, entries)
@@ -361,6 +426,7 @@ class SnoreClipStore:
             "stored": epoch in entries,
             "reason": "" if epoch in entries else "over the per-mat limit",
             "epoch": epoch,
+            "entry": entries.get(epoch),
             "index": self._as_list(entries),
         }
 
@@ -410,12 +476,16 @@ class SnoreClipStore:
             self._write_index(mdir, entries)
         return {"deleted": deleted, "index": self._as_list(entries)}
 
-    def read_wav_sync(self, mac: str, epoch: Any) -> bytes | None:
-        """WAV bytes of one clip, or None when it does not exist."""
+    def read_wav_sync(self, mac: str, epoch: Any, boost: bool = False) -> bytes | None:
+        """WAV bytes of one clip, or None when it does not exist.
+
+        ``boost`` returns the listening version (see ``boosted_wav``) instead of the file.
+        """
         path = self.clip_path(mac, epoch)
         if path.is_symlink():
             return None
         try:
-            return path.read_bytes()
+            wav = path.read_bytes()
         except OSError:
             return None
+        return boosted_wav(wav) if boost else wav

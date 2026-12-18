@@ -246,6 +246,13 @@ def build_support_report(
         ]
         if dev.model == MODEL_WSM02:
             facts += [f"bed side {dev.bed_side}", f"{len(dev.engine.nights)} nights stored"]
+        reports = hub.mat_reports(dev.mac)
+        if reports:
+            newest = reports[-1]
+            facts.append(
+                f"{len(reports)} debug uploads kept, newest {_age(now, newest['epoch'])} "
+                f"(type {newest['type']}, {newest['size']} B; type 5 follows a reboot)"
+            )
         marker = " (this report is about this mat)" if about_mac and normalize_mac(about_mac) == dev.mac else ""
         head.append(f"  - mat {number}: {', '.join(facts)}{marker}")
 

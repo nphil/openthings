@@ -88,7 +88,7 @@ from .sleep_engine import (
     _opt_int,
     compute_withings_score,
 )
-from .storage import DebugStreamStore, RedundantSleepStore, build_sleep_export
+from .storage import DebugStreamStore, MatReportStore, RedundantSleepStore, build_sleep_export
 from .snore_clips import (
     KEEP_SECONDS as CLIP_KEEP_SECONDS,
     MAGIC as CLIP_MAGIC,
@@ -383,6 +383,14 @@ class OpenThingsHub:
             else None
         )
         self._debug_locks: dict[str, asyncio.Lock] = {}
+        # The mat's own small debug uploads (type 5 after a reboot): the last few per mat,
+        # kept as files; the index is what the event loop reads ({mac: [{epoch, type, size}]}).
+        self._report_store: MatReportStore | None = (
+            MatReportStore(Path(hass.config.path("openthings_data")))
+            if hass is not None
+            else None
+        )
+        self._mat_reports: dict[str, list[dict[str, int]]] = {}
         # Opt-in snoring audio clips (WSM02 v107+): the store does disk I/O in the executor,
         # the index is the in-memory list the event loop reads ({mac: [{epoch, duration_s, ...}]}).
         self._clip_store: SnoreClipStore | None = (
@@ -686,6 +694,45 @@ class OpenThingsHub:
         self._debug_rev[mac] = self._debug_rev.get(mac, 0) + 1
         self._snap_detail_cache.pop(mac, None)
         self._notify_update(mac)
+
+    def mat_reports(self, mac: str) -> list[dict[str, int]]:
+        """Kept debug uploads of one mat, oldest first: `{epoch, type, size}`."""
+        return [dict(r) for r in self._mat_reports.get(normalize_mac(mac), ())]
+
+    async def _load_mat_reports(self) -> None:
+        """Startup: index the debug uploads kept on disk."""
+        store = self._report_store
+        if store is None:
+            return
+        try:
+            by_key = await self._run_blocking(store.load_all_sync)
+        except Exception:  # noqa: BLE001 - optional; never block startup
+            _LOGGER.warning("Could not load the mats' debug uploads", exc_info=True)
+            return
+        for mac in self.devices:
+            kept = by_key.get(mac.replace(":", ""))
+            if kept:
+                self._mat_reports[mac] = kept
+
+    async def _keep_mat_report(self, dev: OpenThingsDevice, mtype: int | None, body: bytes) -> bool:
+        """Keep one small debug upload as a file. True when it was stored; never raises."""
+        store = self._report_store
+        if store is None or mtype not in store.TYPES or not 0 < len(body) <= store.MAX_BYTES:
+            return False
+        try:
+            self._mat_reports[dev.mac] = await self._run_blocking(
+                store.store_sync, dev.mac, mtype, body, int(time.time())
+            )
+        except Exception:  # noqa: BLE001 - the mat must still get status 0
+            _LOGGER.warning(
+                "Debug upload mac=%s type=%s bytes=%d could not be kept",
+                dev.mac,
+                mtype,
+                len(body),
+                exc_info=True,
+            )
+            return False
+        return True
 
     async def _load_debug_rows(self) -> None:
         """Load every mat's existing debug file into memory (executor, once at startup)."""
@@ -1911,7 +1958,17 @@ class OpenThingsHub:
             return
         self._clip_index[dev.mac] = result["index"]
         if result["stored"]:
-            _LOGGER.info("Snoring clip stored mac=%s bytes=%d", dev.mac, len(body))
+            entry = result.get("entry") or {}
+            _LOGGER.info(
+                "Snoring clip stored mac=%s bytes=%d seconds=%s peak=%s rms=%s clipped_pct=%s shift=%s",
+                dev.mac,
+                len(body),
+                entry.get("duration_s"),
+                entry.get("peak"),
+                entry.get("rms"),
+                entry.get("clipped_pct"),
+                entry.get("shift"),
+            )
             self._notify_update(dev.mac)
         else:
             _LOGGER.warning(
@@ -1933,19 +1990,23 @@ class OpenThingsHub:
         self._notify_update(norm)
         return int(result["deleted"])
 
-    async def async_read_snore_clip(self, mac: str, epoch: int) -> bytes | None:
-        """WAV bytes of one stored clip (None when it is gone or past retention)."""
+    async def async_read_snore_clip(self, mac: str, epoch: int, raw: bool = False) -> bytes | None:
+        """WAV bytes of one stored clip (None when it is gone or past retention).
+
+        A quiet clip comes back louder for listening; `raw` returns the stored file.
+        """
         store = self._clip_store
         if store is None:
             return None
         norm = normalize_mac(mac)
         if not any(c["epoch"] == epoch for c in self._live_clips(norm)):
             return None
-        return await self._run_blocking(store.read_wav_sync, norm, epoch)
+        return await self._run_blocking(store.read_wav_sync, norm, epoch, not raw)
 
     async def async_start(self) -> None:
         await self.async_load_storage()
         await self._load_debug_rows()
+        await self._load_mat_reports()
         await self._load_snore_clips()
 
         if self.hass is not None:
@@ -2350,7 +2411,8 @@ class OpenThingsHub:
         A non-zero status makes the mat resend the same ~150 KB window at every sync, so a
         failed parse, a disabled setting or a non-debug type (3/5/7) never changes the answer.
         Only an unknown session is refused, like every other endpoint. The body is never
-        passed to the sleep-CSV parser.
+        passed to the sleep-CSV parser. The small types 3, 5 and 7 (5 follows a reboot) are
+        kept as files, unparsed, so a crash leaves something to look at.
         """
         params = dict(request.query)
         sid = request.headers.get("Session-Id", "").strip()
@@ -2401,6 +2463,13 @@ class OpenThingsHub:
                         len(body),
                         summary["rows"],
                     )
+        elif await self._keep_mat_report(dev, mtype, body):
+            _LOGGER.warning(
+                "Debug upload kept mac=%s type=%s bytes=%d (a type 5 upload follows a reboot of the mat)",
+                dev.mac,
+                mtype,
+                len(body),
+            )
         else:
             _LOGGER.info(
                 "Debug upload acknowledged and dropped mac=%s type=%s bytes=%d (debug_streams=%s)",
