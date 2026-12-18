@@ -40,6 +40,27 @@ Must be done before the recorder is flashed:
 - **Images that are in no release** (a one-off test build) still go through `openthings.stage_wifi_ota`: give a file name inside `openthings_firmware/` and always its `sha256`. The upload endpoint stores an image as `wsm02_yow_<version>.bin`, so two builds with the same number overwrite each other.
 - Consent for bedroom audio is given for both sleepers; the switch still stays off until the recorder is on a mat, and the microphone switch remains the master off.
 
+Open bugs (tracked here; give a new one the next number, and move a fixed one to the changelog entry that fixed it):
+
+| # | Bug | Found | Effect | Lives in | State |
+|---|---|---|---|---|---|
+| B1 | Snoring clips are recorded far too quietly (`CLIP_SHIFT` 8 was sized for the thump of getting into bed) | 2026-12-18 | The first real clip peaks at 0.1 % of the range; nothing recognisable | Firmware | Fix: build `110`, `CLIP_SHIFT` 5. In work |
+| B2 | The hub acknowledges and drops the mat's type 5 debug upload, sent right after a reboot | 2026-12-15 | A firmware crash shows as a reboot with no cause | Hub | In work for 0.10.8: keep the last few |
+| B3 | Clips play at their raw level and carry no loudness figure | 2026-12-18 | A quiet clip sounds like silence; judging a clip needs a manual decode | Hub, card | In work for 0.10.8 |
+| B4 | Right mat on `109` sent no awake push after its bed-entry asleep push, so no asleep push at the real onset | 2026-12-18 | `Likely asleep` and `Asleep` came from the hub's fallback, 15 min after onset instead of 1 and 10 | Firmware or the mat's own classifier (unknown) | One night. Watch the next nights before changing anything; the left mat on the same build pushes correctly |
+| B5 | The partner-signal rule lets go late: 22 min after the sleeper was back on their own mat, and `Asleep` another 22 min later | 2026-12-17 | `Asleep` 44 min late; projector off about 35 min late | Hub (`dual_mat_fusion.py`, live rule) | Open. Causes known: the breathing-rate limit drops out on a weakly loaded mat, and after its first 10 min a mat only delivers rows every 30 min. Next after the `110` night; replay on stored nights first |
+| B6 | Heart rate in the live-only tail of a night (after the mat's last 6-hourly CSV) always counts as valid, because live rows have no gain column | 2026-12-18 | Coverage read the same morning is too high (100 % read, 88 % real); values shown for those minutes can disappear when the CSV arrives | Hub | Open, low. The morning review judges coverage on CSV-delivered minutes only |
+| B7 | The mat pushes asleep for the minute of every bed entry and withdraws it 1 to 2 min later | 2026-12-14 | False `Likely asleep` blip | Firmware (the mat's own classifier) | Worked around in the hub since 0.10.2 (asleep push within 2 min of bed entry is dropped). Not fixed in the firmware |
+| B8 | No awake push before bed exit | 2026-12-15 | Automations cannot react to waking, only to getting out of bed | Firmware (the mat's own classifier) | Open. Six mornings without one |
+| B9 | A clip starts only on the rising edge of the mat's snoring flag, once per episode, and lasts about 4 s; if the edge falls in a blocked moment (Wi-Fi up, 10 min gap) the whole episode is lost. The one real clip started 44 s after the last minute the report flagged | 2026-12-18 | Unknown until a loud night at the new level: a clip may miss the snoring it was triggered by | Firmware | Open; needs data from `110` before any change |
+| B10 | The mat counts clips it dropped for lack of memory (`clip_dropped`) but never sends the count, and sends no reason for a clip it did not start | 2026-12-18 | "Why was this episode not recorded" cannot be answered from the hub | Firmware (the push request has no room for another key) | Open |
+| B11 | Right mat: heart rate valid in only 22 % of asleep minutes on one night, with the same load on the mat as on good nights | 2026-12-16 | A night with almost no heart rate and too much deep sleep | Unknown | Open, unexplained; 87 to 96 % on the two nights since |
+| B12 | Both mats lose about 0.7 to 1 mmHg per hour when empty | 2026-12-15 | None so far (presence correct at 27 to 29 mmHg empty); a reboot re-inflates | Hardware | Watch |
+| B13 | Detailed night data: snoring intensity on 51 minutes against a much lower count in the normal report; 33 limb movements per hour | 2026-12-13 | Those numbers cannot be trusted yet | Hub derivation or the mat's stream (unknown) | Open; week review due 2026-12-20 |
+| B14 | Score formulas: extra light sleep past 7.5 h lowers the Sleep Score; efficiency can read 100 % at about 80 %; Recovery scores well on missing data | 2026-12-13 | Misleading scores | Hub (`sleep_engine.py`) | Deferred by the owner; review due 2026-12-27 |
+| B15 | The hub setting behind the session flag `livezcr` does nothing (no reader in the firmware) | 2026-12-13 | A switch with no effect | Hub | Open, low |
+| B16 | The `Stage confidence` line wraps in the narrow score box | 2026-12-13 | Cosmetic | Card | Open; the owner asked for no card changes for now |
+
 Other open items:
 
 - **Keep the mat's type 5 debug upload.** Right after a reboot the mat posts a small `/maint` type 5 body (3,152 B after the 108 update) that the hub acknowledges and drops. Store the last few: if a trap ever fires, the fault record is likely to arrive this way (not yet decoded).
