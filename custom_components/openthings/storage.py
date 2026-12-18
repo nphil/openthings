@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 from typing import Any
@@ -277,6 +278,77 @@ class DebugStreamStore:
         limit: int | None = None,
     ) -> dict[str, Any]:
         return query_payload(self.load_sync(mac), start_ts, end_ts, section, limit)
+
+
+class MatReportStore:
+    """The small binary `/maint` uploads a mat sends on its own, kept as files.
+
+    Type 5 (the raw-data module) arrives right after a reboot and is where a crash dump
+    would be; types 3 and 7 are the other two debug uploads. The newest ``KEEP`` per mat
+    are kept as ``mat_reports/<mac without colons>/<epoch>_t<type>.bin``; the contents are
+    never parsed, logged or put into a report. Blocking; meant for the executor.
+    """
+
+    KEEP = 5
+    MAX_BYTES = 64 * 1024
+    TYPES = (3, 5, 7)
+    _NAME_RE = re.compile(r"(\d{1,10})_t(\d{1,2})\.bin")
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root_dir = Path(root_dir) / "mat_reports"
+
+    def dir_for(self, mac: str) -> Path:
+        key = mac.replace(":", "").lower()
+        if not re.fullmatch(r"[0-9a-f]{12}", key):
+            raise ValueError("not a device address")
+        return self.root_dir / key
+
+    def list_sync(self, mac: str) -> list[dict[str, int]]:
+        """Kept uploads of one mat, oldest first: ``{epoch, type, size}``."""
+        mdir = self.dir_for(mac)
+        out: list[dict[str, int]] = []
+        try:
+            names = os.listdir(mdir)
+        except OSError:
+            return out
+        for name in names:
+            m = self._NAME_RE.fullmatch(name)
+            path = mdir / name
+            if not m or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            out.append({"epoch": int(m.group(1)), "type": int(m.group(2)), "size": size})
+        return sorted(out, key=lambda e: (e["epoch"], e["type"]))
+
+    def store_sync(self, mac: str, mtype: int, body: bytes, now: int | None = None) -> list[dict[str, int]]:
+        """Keep one upload and drop the oldest beyond ``KEEP``. Returns what is kept."""
+        if mtype not in self.TYPES or not 0 < len(body) <= self.MAX_BYTES:
+            raise ValueError("not a mat report")
+        now = int(time.time()) if now is None else int(now)
+        mdir = self.dir_for(mac)
+        _atomic_write_bytes(mdir / f"{now}_t{mtype}.bin", body)
+        kept = self.list_sync(mac)
+        for old in kept[: max(0, len(kept) - self.KEEP)]:
+            try:
+                (mdir / f"{old['epoch']}_t{old['type']}.bin").unlink()
+            except OSError:
+                pass
+        return kept[-self.KEEP :]
+
+    def load_all_sync(self) -> dict[str, list[dict[str, int]]]:
+        """Startup: ``{mac without colons: kept uploads}`` for every mat folder."""
+        out: dict[str, list[dict[str, int]]] = {}
+        try:
+            names = sorted(os.listdir(self.root_dir))
+        except OSError:
+            return out
+        for name in names:
+            if re.fullmatch(r"[0-9a-f]{12}", name) and (self.root_dir / name).is_dir():
+                out[name] = self.list_sync(name)
+        return out
 
 
 def _iso_utc(epoch: int | float | None) -> str:

@@ -33,6 +33,7 @@ PINNED_IMAGES = {
     "v106": "62492728ca12573387983623a7fd9cedb35277e93e0adc4e140662cef875a288",
     "107t": "c502a3572a1540537e381fc13ef30fb52761dea841d03f3495d4c8db660547e6",
     "109": "e9a5ebfd92807290b7e02d5ce6019c9cdcea93078691fac5822907abe46602e4",
+    "110": "124b74f6b508f4ee506554932846eaf97890f47825d9880a345ba174234b31f8",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -128,6 +129,10 @@ class RecorderImage(B.TestWsm02V101):
     BODY_TAIL = ',"fi":0,"sc":0'
 
 
+class RecorderImage110(RecorderImage):
+    VARIANT = "110"
+
+
 class IdleHeapImage(B.TestWsm02V101):
     VARIANT = "108"
     BODY_TAIL = ',"fi":0,"mi":0'
@@ -141,7 +146,7 @@ class Images(unittest.TestCase):
         cls.stock = B.read_pinned(B.STOCK_PATH)
         cls.img = {}
         cls.meta = {}
-        for v in ("v106", "107t", "108", "109"):
+        for v in ("v106", "107t", "108", "109", "110"):
             cls.img[v], cls.meta[v] = B.build(cls.stock, v)
         cls.base = {v: cls.img[v] for v in cls.img}
 
@@ -186,7 +191,7 @@ class Images(unittest.TestCase):
         self.assertTrue(all(i < 0x100 or i in words or i >= len(t) - 16 for i in outside), outside)
 
     def test_console_table_points_nowhere_into_holes_and_keeps_core_commands(self):
-        for variant in ("107t", "108", "109"):
+        for variant in ("107t", "108", "109", "110"):
             img = self.img[variant]
             stub = self.meta[variant]["consoleStubVa"]
             self.assertEqual(img[C.app_offset(stub) : C.app_offset(stub) + 4], C.STUB_BYTES)
@@ -239,12 +244,14 @@ class Images(unittest.TestCase):
 
 
 class Recorder(unittest.TestCase):
+    VARIANT = "109"
+
     @classmethod
     def setUpClass(cls):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
         stock = B.read_pinned(B.STOCK_PATH)
-        cls.image, cls.meta = B.build(stock, "109")
+        cls.image, cls.meta = B.build(stock, cls.VARIANT)
         cls.sym = cls.meta["clipSymbols"]
         cls.o_bed, cls.o_tail, cls.state_size = state_offsets()
 
@@ -367,7 +374,11 @@ class Recorder(unittest.TestCase):
         self.assertEqual(u.reg_read(UC_ARM_REG_SP), B.STACK)
         return u.reg_read(UC_ARM_REG_R0)
 
-    def tone(self, k, amp=2_000_000, noise=20_000, seed=1):
+    def tone(self, k, amp=None, noise=None, seed=1):
+        # the same decoded level at every shift: full tone amplitude 2,000,000 at shift 8
+        scale = 1 << (8 - self.shift())
+        amp = 2_000_000 // scale if amp is None else amp
+        noise = 20_000 // scale if noise is None else noise
         rnd = random.Random(seed + k)
         return [int(amp * math.sin(2 * math.pi * 440 * (k * BLOCK + i) / 8152) + rnd.uniform(-noise, noise)) for i in range(BLOCK)]
 
@@ -389,10 +400,14 @@ class Recorder(unittest.TestCase):
             sig += self.feed(start_k + k, 1)
         return sig
 
+    @classmethod
+    def shift(cls):
+        return C.CLIP_SHIFTS[cls.VARIANT]
+
     @staticmethod
-    def pair_avg(sig):
+    def pair_avg(sig, shift):
         """What the recorder encodes: each pair of microphone samples, shifted to 16 bits, averaged (floor)."""
-        s16 = [max(-32768, min(32767, s >> C.CLIP_SHIFT)) for s in sig]
+        s16 = [max(-32768, min(32767, s >> shift)) for s in sig]
         return [(s16[i] + s16[i + 1]) >> 1 for i in range(0, len(s16) - 1, 2)]
 
     def wire(self):
@@ -418,17 +433,17 @@ class Recorder(unittest.TestCase):
         self.assertEqual(len(body), 16 + 56 * 604)
         self.assertEqual(body[:4], b"YSNC")
         self.assertEqual(body[4:6], bytes([1, 1]))
-        self.assertEqual(body[6], C.CLIP_SHIFT)
+        self.assertEqual(body[6], self.shift())
         self.assertEqual(body[7], 0)
         self.assertEqual(struct.unpack_from("<HHI", body, 8), (4076, 1200, 1_700_000_123))
         hdr, dec, consistent = decode_clip(body)
         self.assertTrue(consistent, "block header states must equal the previous block's end state")
         self.assertEqual(len(dec), 56 * BLOCK)
         self.assertEqual(len(sig), 2 * len(dec), "two microphone samples per output sample")
-        ref = self.pair_avg(sig)
+        ref = self.pair_avg(sig, self.shift())
         # the same 440 Hz tone without noise, pair-averaged in floating point at the microphone rate
-        shift = C.CLIP_SHIFT
-        mic = [2_000_000 * math.sin(2 * math.pi * 440 * i / 8152) for i in range(len(sig))]
+        shift = self.shift()
+        mic = [(2_000_000 >> (8 - shift)) * math.sin(2 * math.pi * 440 * i / 8152) for i in range(len(sig))]
         clean = [((mic[i] + mic[i + 1]) / 2) / (1 << shift) for i in range(0, len(mic), 2)]
         def snr(a, b):
             return 10 * math.log10(sum(x * x for x in a) / sum((x - y) ** 2 for x, y in zip(a, b)))
@@ -441,8 +456,9 @@ class Recorder(unittest.TestCase):
 
     def test_known_input_decodes_to_the_pair_average(self):
         # +1,000,000 and -1,000,000 alternate around an offset: the pair average is a constant, not either sample
-        offset = 300_000
-        samples = [offset + (1_000_000 if i % 2 == 0 else -1_000_000) for i in range(BLOCK)]
+        div = 1 << (8 - self.shift())
+        offset, amp = 300_000 // div, 1_000_000 // div
+        samples = [offset + (amp if i % 2 == 0 else -amp) for i in range(BLOCK)]
         self.feed(0, 0, samples=samples)
         self.feed(0, 1, samples=samples)
         for _ in range(3):
@@ -453,11 +469,45 @@ class Recorder(unittest.TestCase):
         self.assertEqual(len(body), 16 + 2 * WIRE_BLOCK)
         _hdr, dec, ok = decode_clip(body)
         self.assertTrue(ok)
-        want = ((offset + 1_000_000) >> C.CLIP_SHIFT) + ((offset - 1_000_000) >> C.CLIP_SHIFT) >> 1
-        self.assertEqual(want, 1171)
+        want = ((offset + amp) >> self.shift()) + ((offset - amp) >> self.shift()) >> 1
+        self.assertTrue(abs(want - 1171) <= 1, want)
         self.assertTrue(all(abs(d - want) <= 40 for d in dec[200:]), (min(dec[200:]), max(dec[200:])))
         # an encoder that kept every sample would decode to +-3000 around the offset
         self.assertLess(max(dec[200:]) - min(dec[200:]), 80)
+
+    def encode_constant(self, value):
+        """Decode a clip whose every microphone sample is `value`; returns the decoded samples after the ADPCM settles."""
+        samples = [value] * BLOCK
+        self.feed(0, 0, samples=samples)
+        for _ in range(4):
+            self.feed(0, 1, samples=samples)
+        self.u.mem_write(WIFIM, b"\x02")
+        self.feed(0, 1, samples=samples)
+        _hdr, dec, ok = decode_clip(self.wire())
+        self.assertTrue(ok)
+        return dec[400:]
+
+    def test_loud_input_saturates_and_does_not_wrap(self):
+        if self.shift() != 5:
+            self.skipTest("saturation checked at shift 5")
+        for value, want in ((3_000_000, 32767), (-3_000_000, -32768), (2**23 - 1, 32767), (-(2**23), -32768)):
+            self.setUp()  # fresh machine: one clip per value
+            dec = self.encode_constant(value)
+            # ADPCM overshoots its target slightly; a wrapped sample would land on the opposite sign
+            self.assertTrue(all(abs(d - want) < 1500 for d in dec[-200:]), (value, min(dec), max(dec)))
+
+    def test_quiet_input_is_eight_times_louder_than_in_the_109_image(self):
+        if self.shift() != 5:
+            self.skipTest("compared against the 109 image at shift 5")
+        Recorder.setUpClass()  # the 109 image and its machine
+        old = Recorder("test_clip_decodes_to_pair_averaged_tone_with_correct_header")
+        old.setUp()
+        mine = self.encode_constant(2_000)
+        theirs = old.encode_constant(2_000)
+        m, t = sum(mine[-200:]) / 200, sum(theirs[-200:]) / 200
+        self.assertAlmostEqual(m, 2_000 / 32, delta=8)  # 62
+        self.assertAlmostEqual(t, 2_000 / 256, delta=8)  # 7
+        self.assertGreater(m / max(t, 1), 5)
 
     def test_encoder_is_bit_exact_with_reference_ima(self):
         sig = self.record(nblocks=2)
@@ -466,7 +516,7 @@ class Recorder(unittest.TestCase):
         body = self.wire()
         _hdr, dec, _ = decode_clip(body)
         # an independent reference encoder run on the same pair-averaged samples must produce the same bytes
-        avg = self.pair_avg(sig)
+        avg = self.pair_avg(sig, self.shift())
         pred, idx = avg[0], 0
         out = bytearray()
         for b in range(2):
@@ -895,6 +945,12 @@ class Recorder(unittest.TestCase):
         self.assertTrue(all(v for v in self.meta["clipSymbols"].values()))
 
 
+class Recorder110(Recorder):
+    """The same recorder tests on the build 110 image (shift 5), plus the shift 5 checks."""
+
+    VARIANT = "110"
+
+
 class MicBench(unittest.TestCase):
     """Harness: whole microphone blocks and asleep/awake event bodies through the real hooks of one image variant."""
 
@@ -1206,6 +1262,12 @@ class SyncCost(MicBench):
         encoded = self.u.mem_read(self.OUT, self.u.reg_read(UC_ARM_REG_R0))
         self.assertEqual(len(encoded), 134)
         self.assertLessEqual(113 + len(encoded), 254)  # sc takes the place of mi: same worst case as 108
+
+
+class SyncCost110(SyncCost):
+    """Build 110 measures exactly like 109."""
+
+    VARIANT = "110"
 
 
 if __name__ == "__main__":

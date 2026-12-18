@@ -170,7 +170,7 @@ Consequence: the fastest trustworthy sleep signal is the real-time `still_awake`
 | 0-3 | `YSNC` |
 | 4 | version = 1 |
 | 5 | codec = 1 (IMA ADPCM, 4 bit, mono) |
-| 6 | right shift applied to the 24-bit samples (build constant `CLIP_SHIFT`, 8) |
+| 6 | right shift applied to the 24-bit samples (per build, `CLIP_SHIFTS` in `constants.py`: 8 in `109`, 5 in `110`; out-of-range samples saturate) |
 | 7 | flags, bit 0 = aborted early |
 | 8-9 | sample rate 4076 (the 8,152 Hz microphone rate halved) |
 | 10-11 | samples per block 1200 |
@@ -236,13 +236,17 @@ python3 firmware/wsm02_v106/build.py --source "$WSM02_STOCK_PATH" --output wsm02
 # Expected output SHA-256: 62492728ca12573387983623a7fd9cedb35277e93e0adc4e140662cef875a288
 python3 firmware/wsm02_v106/test_v106.py
 
-# v107/v108/v109 (v106 + trap build + idle-heap measurement + snoring clip recorder); 121 tests, includes the v106 suite on all four images:
+# v107/v108/v109/v110 (v106 + trap build + idle-heap measurement + snoring clip recorder at two recording levels); 180 tests, includes the v106 suite on every image:
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 107t --output wsm02_yow_107t.bin
 # Expected output SHA-256: c502a3572a1540537e381fc13ef30fb52761dea841d03f3495d4c8db660547e6
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 108 --output wsm02_yow_108.bin
 # Expected output SHA-256: b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 109 --output wsm02_yow_109.bin
 # Expected output SHA-256: e9a5ebfd92807290b7e02d5ce6019c9cdcea93078691fac5822907abe46602e4
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 110 --output wsm02_yow_110.bin
+# Expected output SHA-256: 124b74f6b508f4ee506554932846eaf97890f47825d9880a345ba174234b31f8
+# (110 is 109 with CLIP_SHIFT 5 instead of 8: clips 8 times louder. A real 109 clip of faint snoring peaked at
+# 29 of 32,768; the 5 to 7 million peaks that suggested 8 were the thump of getting into bed.)
 # (--variant v106 rebuilds the exact v106 image)
 python3 firmware/wsm02_v107/test_v107.py
 
