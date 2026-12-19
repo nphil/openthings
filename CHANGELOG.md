@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Getting back into bed after a break no longer shows you away 3 minutes later**: after more than 5 minutes out of bed, the mat's first minutes back in are uploaded as empty (its own presence check lags about 2 minutes behind), and the hub took those as leaving the bed. It also made a mat look unavailable, because the hub then expected the frequent check-ins of an empty bed. Empty minutes now end a stay only after an occupied minute of that stay or 5 minutes after getting in.
+
 ## 0.10.8
 
 ### New
