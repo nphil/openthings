@@ -146,6 +146,88 @@ V112_FN void yow_v112_header(const uint8_t *s, uint32_t len) {
     st->rk_dirty = 1u;
 }
 
+#ifdef YOW_V113
+enum {
+    V113_RK_NO_ROW = 6,
+    V113_RK_AMBIGUOUS = 7,
+    V113_RK_READBACK = 8,
+    V113_ACCOUNTS = 0xCF,
+    V113_ROW_BYTES = 0x26,
+    V113_ROWS = 8,
+    V113_TABLE_BYTES = V113_ROWS * V113_ROW_BYTES,
+    V113_ID_BYTES = 4,
+    V113_KEY_BYTES = 32,
+};
+
+typedef int (*v113_get_row_fn_t)(void *, uint32_t);
+
+static inline uint32_t v113_user_id(const uint8_t *row) {
+    return v104_rd_u32(row);
+}
+
+static inline uint8_t v113_same(const uint8_t *a, const volatile uint8_t *b, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+/* 0x2D358 authenticates against 0xCF through 0x4E87C and stops at the first empty row.
+ * Without an account selector in the authenticated request, only a sole row in slot 0 is unambiguous.
+ * Write 0x79 first so a failure there cannot change the key the verifier accepts. */
+V112_FN static uint8_t v113_apply(const volatile uint8_t *kl) {
+    uint8_t *table = CALL_MALLOC(V113_TABLE_BYTES);
+    if (table == 0) {
+        return V112_RK_WRITE;
+    }
+    uint8_t result = V113_RK_NO_ROW;
+    if (CALL_DB_GET(V113_ACCOUNTS, table, V113_TABLE_BYTES) != 0 || v113_user_id(table) == 0u) {
+        goto out;
+    }
+    for (uint32_t i = 1; i < V113_ROWS; i++) {
+        if (v113_user_id(table + i * V113_ROW_BYTES) != 0u) {
+            result = V113_RK_AMBIGUOUS;
+            goto out;
+        }
+    }
+    uint8_t cur[V112_KEY_ITEM_BYTES];
+    if (CALL_DB_GET(V112_KEY_ITEM, cur, V112_KEY_ITEM_BYTES) != 0 ||
+        !v113_same(cur, kl, V112_KEY_ITEM_BYTES)) {
+        if (CALL_DB_SET(V112_KEY_ITEM, (const void *)kl, V112_KEY_ITEM_BYTES) != 0) {
+            result = V112_RK_WRITE;
+            goto out;
+        }
+        if (CALL_DB_GET(V112_KEY_ITEM, cur, V112_KEY_ITEM_BYTES) != 0 ||
+            !v113_same(cur, kl, V112_KEY_ITEM_BYTES)) {
+            result = V113_RK_READBACK;
+            goto out;
+        }
+    }
+    uint8_t *row_key = table + V113_ID_BYTES;
+    if (!v113_same(row_key, kl, V113_KEY_BYTES)) {
+        for (uint32_t i = 0; i < V113_KEY_BYTES; i++) {
+            row_key[i] = kl[i];
+        }
+        if (CALL_DB_SET(V113_ACCOUNTS, table, V113_TABLE_BYTES) != 0) {
+            result = V112_RK_WRITE;
+            goto out;
+        }
+    }
+    uint32_t user = v113_user_id(table);
+    int rc = ((v113_get_row_fn_t)0x4E87Du)(table, 0u);
+    result = (rc == 0 && v113_user_id(table) == user &&
+              v113_same(row_key, kl, V113_KEY_BYTES)) ? V112_RK_OK : V113_RK_READBACK;
+out:
+    for (uint32_t i = 0; i < V113_TABLE_BYTES; i++) {
+        ((volatile uint8_t *)table)[i] = 0u;
+    }
+    CALL_FREE(table);
+    return result;
+}
+#endif
+
 /* End of a sync (sync task, yow_wifim_cleanup): write the staged key with the stock setter. */
 V112_FN void yow_v112_apply(void) {
     volatile yow_state_t *const st = YOW_STATE;
@@ -154,10 +236,14 @@ V112_FN void yow_v112_apply(void) {
     }
     st->rk_dirty = 0u;
     volatile uint8_t kl[V112_KEY_ITEM_BYTES];
+#ifndef YOW_V113
     uint8_t cur[V112_KEY_ITEM_BYTES];
+#endif
     for (uint32_t i = 0; i < V112_KEY_ITEM_BYTES; i++) {
         kl[i] = 0u;
+#ifndef YOW_V113
         cur[i] = 0u;
+#endif
     }
     for (uint32_t i = 0; i < 16u; i++) {
         uint8_t b = st->rk_key[i];
@@ -166,6 +252,9 @@ V112_FN void yow_v112_apply(void) {
         kl[2u * i] = (uint8_t)(hi + (hi < 10u ? '0' : 'a' - 10));
         kl[2u * i + 1u] = (uint8_t)(lo + (lo < 10u ? '0' : 'a' - 10));
     }
+#ifdef YOW_V113
+    uint8_t code = v113_apply(kl);
+#else
     uint8_t same = (CALL_DB_GET(V112_KEY_ITEM, cur, V112_KEY_ITEM_BYTES) == 0) ? 1u : 0u;
     for (uint32_t i = 0; i < V112_KEY_ITEM_BYTES; i++) {
         if (cur[i] != kl[i]) {
@@ -176,6 +265,7 @@ V112_FN void yow_v112_apply(void) {
     if (same != 0u || CALL_DB_SET(V112_KEY_ITEM, (const void *)kl, V112_KEY_ITEM_BYTES) == 0) {
         code = V112_RK_OK;
     }
+#endif
     for (uint32_t i = 0; i < V112_KEY_ITEM_BYTES; i++) {
         kl[i] = 0u;
     }

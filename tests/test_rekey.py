@@ -1,8 +1,10 @@
-"""Firmware 112: instant Bluetooth wake over UDP, and the Bluetooth key change over the check-in."""
+"""Instant Bluetooth wake (112+) and Bluetooth key change over the encrypted check-in (113+)."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import struct
 import time
@@ -40,7 +42,7 @@ OLD_KEY = "ab" * 16
 SECRET = "s" * 32
 
 
-def _hub(tmp_path: Path, *, firmware: int = 112, last_ip: str = "192.0.2.7") -> OpenThingsHub:
+def _hub(tmp_path: Path, *, firmware: int = REKEY_MIN_FIRMWARE, last_ip: str = "192.0.2.7") -> OpenThingsHub:
     hub = OpenThingsHub(
         None,
         lan_host="192.0.2.10",
@@ -126,17 +128,15 @@ def test_the_waiting_text_is_honest_about_both_paths() -> None:
     assert "10 seconds" in wifi_change.WAKE_LABEL_INSTANT
     assert "4 minutes" in wifi_change.WAKE_LABEL_INSTANT, "the fallback wait is still stated"
     assert "10 seconds" not in wifi_change.WAKE_LABEL
-    assert BLE_UDP_WAKE_MIN_FIRMWARE == REKEY_MIN_FIRMWARE == 112
+    assert BLE_UDP_WAKE_MIN_FIRMWARE == 112
 
 
 # --- the key change -------------------------------------------------------------------------------
 
 
 def _deliver_live_key(hub: OpenThingsHub, mac: str = MAT) -> None:
-    """The /session answer that carries the live key (the proof is checked under it)."""
-    headers = hub._cmd_headers(hub.devices[mac], None, include_live_config=True)
-    assert headers is not None and "X-Yow-Live-Key" in headers
-    assert "X-Yow-Kl" not in headers, "the first answer cannot carry a proof: the mat has no live key yet"
+    """Close the first TLS session so the mat can apply the live key sent when it opened."""
+    assert "X-Yow-Kl" not in _close_headers(hub, mac)
 
 
 def _proof_parts(value: str) -> tuple[int, str, int]:
@@ -152,7 +152,10 @@ def _report(mac: str, outcome: int, ts: int, *, corrupt: bool = False) -> bytes:
 
 
 class _Req:
-    def __init__(self, sid: str, body: bytes) -> None:
+    def __init__(self, sid: str = "", body: bytes = b"", *, secure: bool = True) -> None:
+        self.secure = secure
+        self.transport = None
+        self.can_read_body = bool(body)
         self.query = {"type": "9"}
         self.headers = {"Session-Id": sid}
         self.content_type = "application/x-binary"
@@ -163,15 +166,34 @@ class _Req:
         return self._body
 
 
-def _upload(hub: OpenThingsHub, body: bytes, mac: str = MAT) -> bytes:
+def _upload(hub: OpenThingsHub, body: bytes, mac: str = MAT, *, secure: bool = True) -> bytes:
     hub._sessions["sid"] = mac
-    resp = asyncio.run(hub._handle_binary_upload(_Req("sid", body), 0.0))  # type: ignore[arg-type]
+    resp = asyncio.run(hub._handle_binary_upload(_Req("sid", body, secure=secure), 0.0))  # type: ignore[arg-type]
     return resp.body if isinstance(resp.body, bytes) else bytes(resp.body)
 
 
+def _close_headers(
+    hub: OpenThingsHub, mac: str = MAT, *, secure: bool = True, open_secure: bool = True, valid: bool = True,
+):
+    sid = "unknown-session"
+    if valid:
+        nonce = "0123456789abcdef"
+        hub._nonces.append(nonce)
+        digest = hashlib.sha256(f"{mac}:{SECRET}:{nonce}".encode()).hexdigest()
+        opened = _Req(secure=open_secure)
+        opened.query = {"action": "new", "auth": mac, "hash": digest}
+        resp = asyncio.run(hub._handle_session(opened))  # type: ignore[arg-type]
+        assert "X-Yow-Live-Key" in resp.headers
+        assert "X-Yow-Kl" not in resp.headers, "the session must report its last outcome before another offer"
+        sid = json.loads(resp.body)["body"]["sessionid"]
+    req = _Req(secure=secure)
+    req.query = {"action": "delete", "sessionid": sid}
+    return asyncio.run(hub._handle_session(req)).headers  # type: ignore[arg-type]
+
+
 def _next_proof(hub: OpenThingsHub, mac: str = MAT) -> tuple[int, str, int]:
-    headers = hub._cmd_headers(hub.devices[mac])
-    assert headers is not None and "X-Yow-Kl" in headers
+    headers = _close_headers(hub, mac)
+    assert "X-Yow-Kl" in headers
     return _proof_parts(headers["X-Yow-Kl"])
 
 
@@ -180,14 +202,14 @@ def _pending_key(hub: OpenThingsHub, mac: str = MAT) -> str:
 
 
 def test_request_is_refused_for_an_old_mat_an_unknown_mat_and_a_missing_secret(tmp_path: Path) -> None:
-    hub = _hub(tmp_path, firmware=111)
+    hub = _hub(tmp_path, firmware=112)
     with pytest.raises(rekey.RekeyError) as err:
         hub.rekey.request(MAT, "admin_request")
     assert err.value.code == "firmware_too_old"
     with pytest.raises(rekey.RekeyError) as err:
         hub.rekey.request("aa:bb:cc:99:99:99", "admin_request")
     assert err.value.code == "not_found"
-    hub.devices[MAT].firmware_version = 112
+    hub.devices[MAT].firmware_version = 113
     hub.devices[MAT].secret = ""
     with pytest.raises(rekey.RekeyError) as err:
         hub.rekey.request(MAT, "admin_request")
@@ -197,15 +219,15 @@ def test_request_is_refused_for_an_old_mat_an_unknown_mat_and_a_missing_secret(t
 
 def test_nothing_is_offered_without_a_request_or_before_the_live_key(tmp_path: Path) -> None:
     hub = _hub(tmp_path)
-    assert "X-Yow-Kl" not in (hub._cmd_headers(hub.devices[MAT]) or {})
+    assert "X-Yow-Kl" not in _close_headers(hub, PARTNER)
     status = hub.rekey.request(MAT, "admin_request")
     assert status["state"] == "pending" and "key" not in status
-    # Pending, but this mat has not been given the live key in this run yet.
-    assert "X-Yow-Kl" not in (hub._cmd_headers(hub.devices[MAT]) or {})
     _deliver_live_key(hub)
-    assert "X-Yow-Kl" in (hub._cmd_headers(hub.devices[MAT]) or {})
-    # The partner mat has no request: nothing for it.
-    assert "X-Yow-Kl" not in (hub._cmd_headers(hub.devices[PARTNER]) or {})
+    assert "X-Yow-Kl" not in _close_headers(hub, secure=False)
+    assert "X-Yow-Kl" not in _close_headers(hub, open_secure=False)
+    assert "X-Yow-Kl" not in _close_headers(hub, valid=False)
+    assert "X-Yow-Kl" in _close_headers(hub)
+    assert "X-Yow-Kl" not in _close_headers(hub, PARTNER), "the partner mat has no request"
 
 
 def test_the_proof_matches_what_the_firmware_checks_and_is_new_every_time(tmp_path: Path) -> None:
@@ -233,18 +255,19 @@ def test_pending_stays_pending_until_the_mat_reports_and_then_switches(tmp_path:
     # A report the mat did not sign, one for a proof this hub never sent, and a failure: no switch.
     _upload(hub, _report(MAT, 1, ts, corrupt=True))
     _upload(hub, _report(MAT, 1, ts + 1000))
+    _upload(hub, _report(MAT, 1, ts), secure=False)
     assert hub.devices[MAT].kl_secret == OLD_KEY
     _upload(hub, _report(MAT, 3, ts))
     assert hub.devices[MAT].kl_secret == OLD_KEY
     status = hub.rekey.status(MAT)
     assert status["state"] == "pending" and status["failures"] == 1 and status["last_outcome"] == "write_failed"
-    assert "X-Yow-Kl" in (hub._cmd_headers(hub.devices[MAT]) or {}), "a failed try is retried at the next answer"
+    assert "X-Yow-Kl" in _close_headers(hub), "a failed try is retried at session close"
 
     body = _upload(hub, _report(MAT, 1, ts))
     assert b'"status": 0' in body or b'"status":0' in body
     assert hub.devices[MAT].kl_secret == key_hex
     assert hub.rekey.status(MAT)["state"] == "confirmed"
-    assert "X-Yow-Kl" not in (hub._cmd_headers(hub.devices[MAT]) or {})
+    assert "X-Yow-Kl" not in _close_headers(hub)
     assert hub.devices[PARTNER].kl_secret == OLD_KEY
     # A late repeat of the same report changes nothing.
     _upload(hub, _report(MAT, 1, ts))
@@ -286,10 +309,10 @@ def test_five_failed_reports_stop_the_retries_and_a_new_request_restarts(tmp_pat
         _upload(hub, _report(MAT, 2, ts))
     assert hub.rekey.status(MAT)["state"] == "failed"
     assert hub.devices[MAT].kl_secret == OLD_KEY
-    assert "X-Yow-Kl" not in (hub._cmd_headers(hub.devices[MAT]) or {})
+    assert "X-Yow-Kl" not in _close_headers(hub)
     assert hub.rekey.request(MAT, "admin_request")["state"] == "pending"
     assert _pending_key(hub) == key_before, "a retry offers the same key, so a mat that already took it just agrees"
-    assert "X-Yow-Kl" in (hub._cmd_headers(hub.devices[MAT]) or {})
+    assert "X-Yow-Kl" in _close_headers(hub)
 
 
 def test_pending_state_survives_a_restart_and_a_finished_change_is_not_resumed(tmp_path: Path) -> None:
@@ -330,26 +353,108 @@ def test_pending_state_survives_a_restart_and_a_finished_change_is_not_resumed(t
     assert third.rekey.status(MAT) == {"state": "none"}
 
 
-def test_a_rejected_login_queues_a_change_only_for_a_112_mat_and_the_stored_key(tmp_path: Path) -> None:
+def _hass_for(hub: OpenThingsHub) -> Any:
+    entry = SimpleNamespace(runtime_data=hub)
+    return SimpleNamespace(data={}, config_entries=SimpleNamespace(async_entries=lambda d: [entry]))
+
+
+def test_a_rejected_login_queues_a_change_only_for_a_113_mat_and_the_stored_key(tmp_path: Path) -> None:
     error = "WPP error 0x0100: 0106 0128 fffffffa"
     assert is_wpp_auth_rejected(RuntimeError(error))
     assert not is_wpp_auth_rejected(RuntimeError("WPP error 0x0100: 0106 0155 fffffffa"))
     assert not is_wpp_auth_rejected(RuntimeError("Timed out waiting for ['0x101']"))
 
-    def hass_for(hub: OpenThingsHub) -> Any:
-        entry = SimpleNamespace(runtime_data=hub)
-        return SimpleNamespace(config_entries=SimpleNamespace(async_entries=lambda d: [entry]))
-
     hub = _hub(tmp_path)
-    rekey.note_auth_rejected(hass_for(hub), "aa:bb:cc:00:10:01", "cd" * 16)
+    hass = _hass_for(hub)
+    rekey.note_auth_rejected(hass, "aa:bb:cc:00:10:01", "cd" * 16)
     assert hub.rekey.status(MAT)["state"] == "none", "a key the person typed is not the hub's key"
-    rekey.note_auth_rejected(hass_for(hub), "aa:bb:cc:00:10:01", OLD_KEY)
+    rekey.note_auth_rejected(hass, "aa:bb:cc:00:10:01", OLD_KEY)
     assert hub.rekey.status(MAT)["state"] == "pending"
     assert hub.rekey.status(MAT)["reason"] == "bluetooth_login_rejected"
 
-    old = _hub(tmp_path, firmware=111)
-    rekey.note_auth_rejected(hass_for(old), "aa:bb:cc:00:10:01", OLD_KEY)
+    old = _hub(tmp_path, firmware=112)
+    rekey.note_auth_rejected(_hass_for(old), "aa:bb:cc:00:10:01", OLD_KEY)
     assert old.rekey.status(MAT)["state"] == "none"
+
+
+@pytest.mark.parametrize(("outcome", "code", "message"), [
+    (6, "account_not_found", "no Bluetooth login account"),
+    (7, "account_ambiguous", "more than one Bluetooth login account"),
+    (8, "readback_mismatch", "could not verify the stored Bluetooth key"),
+])
+def test_terminal_failure_stops_after_one_report_and_requires_an_admin(
+    tmp_path: Path, outcome: int, code: str, message: str
+) -> None:
+    hub = _hub(tmp_path)
+    hub.rekey.request(MAT, "admin_request")
+    _deliver_live_key(hub)
+    ts, key, _ = _next_proof(hub)
+    _upload(hub, _report(MAT, outcome, ts + 1000))
+    assert hub.rekey.status(MAT)["state"] == "pending"
+    _upload(hub, _report(MAT, outcome, ts))
+    status = hub.rekey.status(MAT)
+    assert status["state"] == "failed" and status["last_outcome"] == code
+    assert message in status["message"]
+    _upload(hub, _report(MAT, 1, ts))
+    assert hub.devices[MAT].kl_secret == OLD_KEY
+    rekey.note_auth_rejected(_hass_for(hub), BLE, OLD_KEY)
+    assert "X-Yow-Kl" not in _close_headers(hub)
+    assert hub.rekey.request(MAT, "admin_request")["state"] == "pending"
+    assert _next_proof(hub)[1] == key
+
+
+def test_old_firmware_report_cannot_confirm_a_113_change(tmp_path: Path) -> None:
+    hub = _hub(tmp_path)
+    old_ts = int(time.time())
+    old_pending_key = "23" * 16
+    payload = {"pending": {MAT: {"key": old_pending_key, "sent": [old_ts]}}}
+    hub.rekey._store = SimpleNamespace(
+        async_load=lambda: asyncio.sleep(0, result=payload),
+        async_delay_save=lambda *_: None,
+    )
+    asyncio.run(hub.rekey.async_load())
+    _deliver_live_key(hub)
+    ts, key, _ = _next_proof(hub)
+    assert ts > old_ts and key == old_pending_key
+    _upload(hub, _report(MAT, 1, old_ts))
+    assert hub.devices[MAT].kl_secret == OLD_KEY
+    _upload(hub, _report(MAT, 1, ts))
+    assert hub.devices[MAT].kl_secret == key
+
+
+def test_auto_rekey_waits_an_hour_after_confirmation_even_in_a_fresh_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = _hub(tmp_path)
+    hub.rekey.request(MAT, "admin_request")
+    _deliver_live_key(hub)
+    ts, key, _ = _next_proof(hub)
+    _upload(hub, _report(MAT, 1, ts))
+    ready_at = hub.rekey.status(MAT)["confirmed_at"] + rekey.AUTO_COOLDOWN_S
+    hass = _hass_for(hub)
+    monkeypatch.setattr(rekey.time, "time", lambda: ready_at - 1)
+    rekey.note_auth_rejected(hass, BLE, key)
+    assert hub.rekey.status(MAT)["state"] == "confirmed"
+    monkeypatch.setattr(rekey.time, "time", lambda: ready_at)
+    rekey.note_auth_rejected(hass, BLE, key)
+    assert hub.rekey.status(MAT)["reason"] == "bluetooth_login_rejected"
+
+
+def test_auto_rekey_budget_survives_config_entry_reload_and_admin_can_override(tmp_path: Path) -> None:
+    hub = _hub(tmp_path)
+    hass = _hass_for(hub)
+    rekey.note_auth_rejected(hass, BLE, OLD_KEY)
+    _deliver_live_key(hub)
+    ts, key, _ = _next_proof(hub)
+    _upload(hub, _report(MAT, 1, ts))
+
+    # Config entry reload replaces the hub, but Home Assistant's process data remains.
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    fresh = entry.runtime_data = _hub(tmp_path)
+    fresh.devices[MAT].kl_secret = key
+    rekey.note_auth_rejected(hass, BLE, key)
+    assert fresh.rekey.status(MAT)["state"] == "none"
+    assert fresh.rekey.request(MAT, "admin_request")["state"] == "pending"
 
 
 # --- the key stays out of logs, reports and diagnostics -------------------------------------------
@@ -364,7 +469,7 @@ def test_the_key_never_reaches_the_log_the_report_or_the_status(
     hub = _hub(tmp_path)
     hub.rekey.request(MAT, "bluetooth_login_rejected")
     _deliver_live_key(hub)
-    header = (hub._cmd_headers(hub.devices[MAT]) or {})["X-Yow-Kl"]
+    header = _close_headers(hub)["X-Yow-Kl"]
     new_key = _pending_key(hub)
     ts, _, _ = _proof_parts(header)
     _upload(hub, _report(MAT, 2, ts))

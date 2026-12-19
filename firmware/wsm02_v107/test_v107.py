@@ -37,6 +37,7 @@ PINNED_IMAGES = {
     "110": "124b74f6b508f4ee506554932846eaf97890f47825d9880a345ba174234b31f8",
     "111": "e7c48c2546608f5b8b79b73350b139dd16e133dca1e0ca460b2086027416bce2",
     "112": "2dbe5aab0b2469105931d7acc2fc670c6934ac26733baffd3d75744e0cc7123f",
+    "113": "afc890e1309b511da4d4c05ffacf6b24de6733fe2e29e15b3ed951b3bcac1469",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -182,7 +183,7 @@ class Images(unittest.TestCase):
         cls.stock = B.read_pinned(B.STOCK_PATH)
         cls.img = {}
         cls.meta = {}
-        for v in ("v106", "107t", "108", "109", "110", "111", "112"):
+        for v in PINNED_IMAGES:
             cls.img[v], cls.meta[v] = B.build(cls.stock, v)
         cls.base = {v: cls.img[v] for v in cls.img}
 
@@ -227,7 +228,7 @@ class Images(unittest.TestCase):
         self.assertTrue(all(i < 0x100 or i in words or i >= len(t) - 16 for i in outside), outside)
 
     def test_console_table_points_nowhere_into_holes_and_keeps_core_commands(self):
-        for variant in ("107t", "108", "109", "110", "111", "112"):
+        for variant in (v for v in PINNED_IMAGES if v != "v106"):
             img = self.img[variant]
             stub = self.meta[variant]["consoleStubVa"]
             self.assertEqual(img[C.app_offset(stub) : C.app_offset(stub) + 4], C.STUB_BYTES)
@@ -1896,18 +1897,19 @@ class AdminV112Image(unittest.TestCase):
     """The same two features through the built 112 image: extension hooks, the code linked into the holes and the stock return paths."""
 
     S = STATE
+    VARIANT = "112"
 
     @classmethod
     def setUpClass(cls):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
-        cls.image, cls.meta = B.build(B.read_pinned(B.STOCK_PATH), "112")
+        cls.image, cls.meta = B.build(B.read_pinned(B.STOCK_PATH), cls.VARIANT)
         cls.o_bed = state_offsets()[0]
 
     def machine(self, in_bed=0, live=True, epoch=EPOCH_NOW):
         am = B.AppMachine(self.image)
         u = am.uc
-        u.mem_write(self.S, struct.pack("<I", magic("112")))
+        u.mem_write(self.S, struct.pack("<I", magic(self.VARIANT)))
         u.mem_write(self.S + self.o_bed, bytes([in_bed]))
         if live:
             u.mem_write(self.S + OFF_LIVE_KEY, LIVE_KEY)
@@ -2093,6 +2095,103 @@ class AdminV112Image(unittest.TestCase):
         for name in C.V112_SYMBOLS:
             self.assertTrue(any(s <= syms[name] < e for _, s, e, _ in C.HOLES), name)
         self.assertGreaterEqual(self.meta["extensionFreeBeforeTail"], 200)
+
+
+class AdminV113Image(AdminV112Image):
+    """Exercise the stock account getter and login verifier with the 113 write path."""
+    VARIANT = "113"
+    ACCOUNT_DB = 0xCF
+    OLD_KEY = b"24" * 16
+    ROW_ID = b"\x04\x03\x02\x01"
+    ROW_TAIL = b"\x00\x56"
+    NONCE = bytes(range(16))
+    MAC_ASCII = b"aa:bb:cc:00:00:01"
+
+    def table(self):
+        # Empty account slots have a zero user ID; remaining bytes must be left unchanged.
+        return self.ROW_ID + self.OLD_KEY + self.ROW_TAIL + (bytes(4) + bytes(range(34))) * 7
+
+    def login(self, am, key):
+        """Use the stock verifier and account getter, with test MAC and decoded TLV."""
+        u = am.uc
+        body = hashlib.sha1(self.NONCE + self.MAC_ASCII + key).digest()
+        u.mem_write(0x1FFF47B1, self.NONCE)
+
+        def decode_tlv(uc):
+            if uc.reg_read(UC_ARM_REG_R3) != 0x123:
+                return 1
+            uc.mem_write(uc.reg_read(UC_ARM_REG_R0), bytes([len(body)]) + body)
+            return 0
+
+        am.stub_return(0x21EA4, decode_tlv)
+        am.stub_return(0xE354, lambda uc: uc.mem_write(uc.reg_read(UC_ARM_REG_R0), self.MAC_ASCII + b"\0") or 0)
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        u.reg_write(UC_ARM_REG_R0, 0x20003000)
+        am.stop_addrs = {B.STOP}
+        u.emu_start(0x2D359, B.STOP, count=50000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_PC), B.STOP)
+        return u.reg_read(UC_ARM_REG_R0)
+
+    def apply(self, am, *, ts=EPOCH_NOW):
+        self.response(am, b"X-Yow-Kl: " + kl_value(ts=ts).encode())
+        self.assertEqual(self.rd(am, OFF_RK_DIRTY), b"\x01")
+        self.assertEqual(self.db_sets, [], "no write inside the response scanner")
+        self.cleanup(am)
+        self.assertEqual(self.rd(am, OFF_RK_DIRTY), b"\x00")
+        self.assertEqual(self.rd(am, OFF_RK_KEY, 16), bytes(16))
+
+    def test_a_valid_header_is_staged_by_the_scanner_and_written_at_the_end_of_the_sync(self):
+        am = self.machine()
+        before = self.db[self.ACCOUNT_DB] = self.table()
+        key = NEW_KEY.hex().encode()
+        self.assertEqual(self.login(am, self.OLD_KEY), 0)
+        self.assertNotEqual(self.login(am, key), 0)
+        self.apply(am)
+        expected = before[:4] + key + before[36:]
+        self.assertEqual(self.db_sets, [(0x79, key + b"\0\0"), (self.ACCOUNT_DB, expected)])
+        self.assertEqual(self.rd(am, OFF_RK_REP), b"\x01")
+        self.assertEqual(self.login(am, key), 0, "the stock verifier uses the new key without a reboot")
+        self.assertNotEqual(self.login(am, self.OLD_KEY), 0)
+        self.db_sets.clear()
+        self.apply(am, ts=EPOCH_NOW + 1)
+        self.assertEqual(self.db_sets, [], "retrying the same key does not wear flash")
+        self.assertEqual(self.rd(am, OFF_RK_REP), b"\x01")
+
+    def test_absent_or_unreachable_account_table_leaves_both_keys_unchanged(self):
+        for table in (None, bytes(0x130), bytes(0x26) + self.table()[:-0x26]):
+            with self.subTest(table=table):
+                am = self.machine()
+                self.db[0x79] = self.OLD_KEY + b"\0\0"
+                if table is not None:
+                    self.db[self.ACCOUNT_DB] = table
+                self.apply(am)
+                self.assertEqual(self.rd(am, OFF_RK_REP), b"\x06")
+                self.assertEqual(self.db_sets, [])
+
+    def test_multiple_accounts_are_not_guessed_or_rewritten(self):
+        am = self.machine()
+        self.db[self.ACCOUNT_DB] = self.table()[:0x26] + self.table()[:-0x26]
+        self.apply(am)
+        self.assertEqual(self.rd(am, OFF_RK_REP), b"\x07")
+        self.assertEqual(self.db_sets, [])
+
+    def test_a_stale_account_readback_is_not_reported_as_applied(self):
+        am = self.machine()
+        self.db[self.ACCOUNT_DB] = self.table()
+
+        def db_set(uc):
+            item, buf, size = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+            self.db_sets.append((item, bytes(uc.mem_read(buf, size))))
+            if item == 0x79:
+                self.db[item] = self.db_sets[-1][1]
+            return 0  # stock write says OK but the account getter still sees the old record
+
+        am.stub_return(0x1E500, db_set)
+        self.apply(am)
+        self.assertEqual([item for item, _ in self.db_sets], [0x79, self.ACCOUNT_DB])
+        self.assertEqual(self.rd(am, OFF_RK_REP), b"\x08")
+        self.assertEqual(self.login(am, self.OLD_KEY), 0)
 
 
 if __name__ == "__main__":

@@ -182,7 +182,8 @@ def build(source, variant="109"):
     with the snoring clip recorder (clip.c, YOW_CLIP, CLIP_SHIFT 8) linked into those holes; "110": the 109 image
     with CLIP_SHIFT 5, reporting version 110; "111": the 110 image with the weight-based presence exit
     (YOW_PRESENCE_V111), reporting version 111; "112": the 111 image with the instant Bluetooth wake (OTL1 op 6)
-    and the re-key header (YOW_V112, admin_v112.h), reporting version 112, with a state slot of 0xD8 bytes.
+    and the re-key header (YOW_V112, admin_v112.h), reporting version 112, with a state slot of 0xD8 bytes;
+    "113": the 112 image with re-key writing and verifying the existing Bluetooth login account key.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -201,6 +202,8 @@ def build(source, variant="109"):
     if clip:
         presence = ["-DYOW_PRESENCE_V111"] if variant in C.PRESENCE_V111 else []
         v112 = ["-DYOW_V112"] if variant in C.V112 else []
+        if variant == "113":
+            v112.append("-DYOW_V113")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in C.HOLES],
