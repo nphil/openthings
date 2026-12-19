@@ -20,6 +20,7 @@ from .const import (
     EVENT_IN_BED,
     EVENT_OUT_OF_BED,
     MAX_STORED_NIGHTS,
+    ROW_EXIT_GRACE_S,
     SLEEP_STAGE_MAP,
 )
 
@@ -1078,11 +1079,12 @@ class SleepEngine:
         for nid in reversed(self._ordered_night_ids()):
             n = self.nights[nid]
             ref_end = self._last_occupied_ts(n)
-            if ref_end is None:
-                if n.night_id == self._active_night_id and self.in_bed:
-                    ref_end = n.start_ts
-                else:
-                    continue
+            if n.night_id == self._active_night_id and self.in_bed:
+                # Getting back into bed counts as occupied: rows after a re-entry
+                # belong to this stay even when the last occupied row is older.
+                ref_end = max(ref_end or n.start_ts, self.last_presence_ts)
+            elif ref_end is None:
+                continue
             if n.start_ts - max_gap_s <= epoch <= ref_end + max_gap_s:
                 return n
         return None
@@ -1377,11 +1379,11 @@ class SleepEngine:
                     self._begin_stay(ts)
                 self.in_bed = True
         elif stage == 15 and ts >= self.last_presence_ts:
-            had_occupied_since_event = night is None or any(
+            had_occupied_since_event = night is not None and any(
                 t >= self.last_presence_ts and t < ts and s.stage != 15
                 for t, s in night.samples.items()
             )
-            if had_occupied_since_event or ts >= self.last_presence_ts + 180:
+            if had_occupied_since_event or ts >= self.last_presence_ts + ROW_EXIT_GRACE_S:
                 self.last_presence_ts = ts
                 if self.in_bed:
                     self._end_stay()
@@ -2336,7 +2338,7 @@ class SleepEngine:
                     t >= self.last_presence_ts and t < max_ts and s.stage != 15
                     for t, s in latest_night.samples.items()
                 )
-                if had_occ or max_ts >= self.last_presence_ts + 180:
+                if had_occ or max_ts >= self.last_presence_ts + ROW_EXIT_GRACE_S:
                     self.in_bed = False
                     self.last_presence_ts = max_ts
 
