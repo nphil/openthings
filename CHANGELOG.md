@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.9
 
 ### New
 - **Change Wi-Fi for a mat that is already set up**: Settings > Firmware > **Change Wi-Fi** scans the networks the mat can see over Bluetooth (or you type the name), asks for the password, joins the mat to the new network, restarts it and waits up to 3 minutes for it to check in again. The mat keeps reporting to this Home Assistant. It is refused, in the card and again in the hub (`openthings/change_wifi`), while anyone is in that mat's bed or its partner's, because the mat restarts. A wrong password or an unreachable network leaves the mat as it was and says so in plain words, with the usual **Copy report for GitHub** below. The Wi-Fi password is never logged, stored or put in the support report.
