@@ -356,7 +356,6 @@ class OpenThingsHub:
         self.devices: dict[str, OpenThingsDevice] = {}
         self._nonces: deque[str] = deque(maxlen=NONCE_HISTORY_LIMIT)
         self._sessions: dict[str, str] = {}
-        self._rekey_sessions: set[str] = set()
         self._pending_cmds: dict[str, str] = {}
         # One-shot `clips_on` / `clips_off` per mat; kept apart from `_pending_cmds` so it
         # never replaces (or is replaced by) reboot/ble/live. Delivered on the next response.
@@ -1621,10 +1620,19 @@ class OpenThingsHub:
         if cmd:
             headers["X-Yow-Cmd"] = cmd
             _LOGGER.info("Dispatched remote command mac=%s cmd=%s", dev.mac, cmd)
+        secure = bool(getattr(request, "secure", False))
+        if secure and dev.model == MODEL_WSM02 and dev.secret:
+            # Bluetooth key offer (firmware 113+): any TLS response, never on plain HTTP. Before
+            # this response's own live key is noted, so a first response never carries both.
+            kl = self.rekey.header_for(dev, dev.mac in self._live_key_sent)
+            if kl:
+                headers["X-Yow-Kl"] = kl
         if (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
             target_ip = self._resolve_target_ipv4(request)
             if target_ip:
                 headers["X-Yow-Live-Key"] = derive_live_key(dev.mac, dev.secret).hex()
+                if secure:
+                    self._live_key_sent.add(dev.mac)
                 headers["X-Yow-Live-Target"] = f"{target_ip}:{self.bound_udp_port}"
                 watch = self._live_watch.get(dev.mac)
                 if cmd == "live" and watch is not None:
@@ -2269,7 +2277,7 @@ class OpenThingsHub:
         dev = matches[0] if len(matches) == 1 else None
         return _json_keepalive_response(
             {"status": 0, "body": {"once": nonce}},
-            extra_headers=self._cmd_headers(dev),
+            extra_headers=self._cmd_headers(dev, request),
         )
 
     async def _handle_session(self, request: web.Request) -> web.Response:
@@ -2295,7 +2303,6 @@ class OpenThingsHub:
             if len(self._sessions) > 128:
                 oldest = next(iter(self._sessions))
                 self._sessions.pop(oldest, None)
-                self._rekey_sessions.discard(oldest)
 
             fw = _opt_int(params.get("currentfw"))
             if fw is not None:
@@ -2382,10 +2389,10 @@ class OpenThingsHub:
             )
             self._notify_update(dev.mac)
             self._schedule_save()
-            headers = self._cmd_headers(dev, request, include_live_config=True)
-            if getattr(request, "secure", False) and headers and "X-Yow-Live-Key" in headers:
-                self._rekey_sessions.add(sid)
-            return _json_keepalive_response(resp, extra_headers=headers)
+            return _json_keepalive_response(
+                resp,
+                extra_headers=self._cmd_headers(dev, request, include_live_config=True),
+            )
 
         if action == "delete":
             sid = params.get("sessionid", "").strip()
@@ -2396,17 +2403,10 @@ class OpenThingsHub:
                 self._touch_device(dev, request, t0)
                 self._notify_update(dev.mac)
                 self._schedule_save()
-            headers = self._cmd_headers(dev)
-            if sid in self._rekey_sessions:
-                self._rekey_sessions.remove(sid)
-                if dev is not None and getattr(request, "secure", False):
-                    # Reports arrived before close. The live key sent at open takes effect after this sync.
-                    kl = self.rekey.header_for(dev, dev.mac in self._live_key_sent)
-                    self._live_key_sent.add(dev.mac)
-                    if kl:
-                        headers = headers or {}
-                        headers["X-Yow-Kl"] = kl
-            return _json_keepalive_response({"status": 0, "body": {}}, extra_headers=headers)
+            return _json_keepalive_response(
+                {"status": 0, "body": {}},
+                extra_headers=self._cmd_headers(dev, request),
+            )
 
         return _json_keepalive_response({"status": 0, "body": {}})
 
@@ -2460,7 +2460,7 @@ class OpenThingsHub:
         nudge = self._session_nudge_status(dev)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {}},
-            extra_headers=self._cmd_headers(dev),
+            extra_headers=self._cmd_headers(dev, request),
         )
 
     async def _run_blocking(self, fn: Callable[..., Any], *args: Any) -> Any:
@@ -2569,7 +2569,7 @@ class OpenThingsHub:
         self._touch_device(dev, request, t0)
         return _json_keepalive_response(
             {"status": 0, "body": {}},
-            extra_headers=self._cmd_headers(dev),
+            extra_headers=self._cmd_headers(dev, request),
         )
 
     async def _handle_maint(self, request: web.Request) -> web.Response:
@@ -2602,7 +2602,7 @@ class OpenThingsHub:
         nudge = self._session_nudge_status(dev)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {}},
-            extra_headers=self._cmd_headers(dev),
+            extra_headers=self._cmd_headers(dev, request),
         )
 
     async def _handle_activity(self, request: web.Request) -> web.Response:
@@ -2631,7 +2631,7 @@ class OpenThingsHub:
         nudge = self._session_nudge_status(dev)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {"id": aid}},
-            extra_headers=self._cmd_headers(dev),
+            extra_headers=self._cmd_headers(dev, request),
         )
 
     async def _handle_measure(self, request: web.Request) -> web.Response:
@@ -2668,7 +2668,7 @@ class OpenThingsHub:
         nudge = self._session_nudge_status(dev)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {}},
-            extra_headers=self._cmd_headers(dev),
+            extra_headers=self._cmd_headers(dev, request),
         )
 
     def _ingest_device_measures(

@@ -10,8 +10,10 @@ Flow, per mat:
 
 1. ``request`` makes a random key and keeps it as *pending*; the hub's own record
    (``kl_secret``) is not touched yet.
-2. The session close response carries ``X-Yow-Kl`` with a fresh timestamp once the hub sent
-   the live key over TLS. This gives the mat time to report a terminal failure before another offer.
+2. Any TLS response to the mat carries ``X-Yow-Kl`` with a fresh timestamp once the hub has
+   given it the live key, at most once per ``OFFER_INTERVAL_S`` (the mat keeps one session
+   across many check-ins, so a session close cannot be waited for). Every offer holds the same
+   pending key, so a repeat is harmless and a report for any offer sent counts.
 3. The mat's signed report says applied: only then the hub switches ``kl_secret`` (and the
    configuration entry) to the new key and drops the pending one. Any other outcome keeps the
    old key. Account selection and readback failures stop immediately, other failures retry up to
@@ -53,6 +55,9 @@ STORAGE_VERSION = 1
 REPORT_MAGIC = b"YRKS"
 REPORT_LEN = 20
 MAX_SENT_STAMPS = 32  # proofs sent per pending key that a report may still refer to
+# A mat keeps one session across many check-ins, so the offer rides on any TLS response; it is
+# repeated at most this often, which leaves the mat a sync to apply the key and report back.
+OFFER_INTERVAL_S = 150
 MAX_FAILURE_REPORTS = 5  # failed outcomes the mat may report before the hub stops trying
 AUTO_COOLDOWN_S = 3600
 _AUTO_REQUESTS_KEY = f"{DOMAIN}.rekey_auto_requests"
@@ -232,12 +237,16 @@ class RekeyManager:
     def header_for(self, dev: Any, live_key_delivered: bool) -> str | None:
         """The `X-Yow-Kl` value for the next response to this mat, or None.
 
-        Sent only on firmware 113 or newer, while a change is pending, and only after the mat has
-        been given the live key (the proof is checked under it).
+        Sent only on firmware 113 or newer, while a change is pending, only after the mat has been
+        given the live key (the proof is checked under it), and at most once per `OFFER_INTERVAL_S`.
         """
         rec = self._pending.get(dev.mac)
         if rec is None or rec["state"] != PENDING or not live_key_delivered or not _eligible(dev):
             return None
+        now = time.time()
+        if now - float(rec.get("offered_at", 0.0)) < OFFER_INTERVAL_S:
+            return None
+        rec["offered_at"] = now
         live = derive_live_key(dev.mac, dev.secret)
         if not live:
             return None

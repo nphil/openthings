@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.14
+
+### Fixed
+- **The Bluetooth key change now reaches the mat**: 0.10.13 offered the new key only when a mat closed its session, but a mat keeps one session open across many check-ins, so the offer never left Home Assistant. The offer now goes out on any encrypted reply, at most once every 2.5 minutes, never over plain HTTP.
+
 ## 0.10.13
 
 ### Fixed
