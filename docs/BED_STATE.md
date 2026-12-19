@@ -2,7 +2,7 @@
 
 How well does the live state of one sleeper (Away, In bed awake, Asleep) match what the mat's own data says happened? `tools/bed_state_score.py` answers that with numbers, so a change to the hub or the firmware can be judged against a baseline instead of a feeling. It never changes detection logic and never talks to Home Assistant or a mat: it reads one export file.
 
-Files: `tools/bed_state_score.py` (ground truth, metrics, report), `tools/bed_state_replay.py` (`--replay`), `tests/test_bed_state_score.py` (rules on synthetic rows). Current baseline: [ROADMAP.md](ROADMAP.md#bed-state-scorecard-baseline).
+Files: `tools/bed_state_score.py` (ground truth, metrics, report), `tools/bed_state_replay.py` (`--replay`), `tests/test_bed_state_score.py` (rules on synthetic rows). Current baseline: [ROADMAP.md](ROADMAP.md#bed-state-scorecard-baseline). The `Bed state` sensor ([ARCHITECTURE.md](ARCHITECTURE.md#bed-state-one-sensor-per-mat)) is scored against that baseline in [Bed state sensor results](#bed-state-sensor-results) below.
 
 ## Run it
 
@@ -46,7 +46,7 @@ Threshold evidence: the B17 episode is 15 to 20 mmHg over empty, and the empty b
 
 ## What the live state is
 
-From the export's Home Assistant history. `in_bed` off is Away. `in_bed` on is Asleep when the `asleep` entity is on, otherwise In bed awake.  `unavailable` (the in-bed entity, or the asleep entity while in bed) is its own outcome, never counted as Away. The shown state of a minute is the state in force 30 s into it. `likely_asleep` is scored on its own as information. Minutes before the first record of the in-bed entity are not scored. 
+From the export's Home Assistant history. `in_bed` off is Away. `in_bed` on is Asleep when the `asleep` entity is on, otherwise In bed awake.  `unavailable` (the in-bed entity, or the asleep entity while in bed) is its own outcome, never counted as Away. The shown state of a minute is the state in force 30 s into it. `likely_asleep` is scored on its own as information. Minutes before the first record of the in-bed entity are not scored. The `Bed state` sensor exists only in the replay (Home Assistant's history in the export predates it): every state but `away` counts as in bed, `asleep` as asleep, and the minutes Home Assistant showed Unavailable are copied in, so presence is scored identically to the entities.
 
 ## Metrics and targets
 
@@ -77,11 +77,43 @@ How the inputs are rebuilt, and where it is approximate:
 - The push capability follows the first appearance of the `likely_asleep` entity (older firmware used rows).
 - **Not replayed:** the 6-hourly CSV uploads, activity and summary uploads, hub restarts, and the mat going silent (Home Assistant's own unavailable stretches longer than a minute are copied in, since the mat's keepalive traffic is not in the export). The export series are the finished nights (the fusion rules already rewrote stages), so the live path sees corrected stages.
 - The 60 s timer phase is the hub's start time from the log.
+- **Bed state**: `run_replay` returns `(entities, info, bed_state)`; the third item is the `Bed state` timeline scored in the same terms (`None` for an engine without the sensor, such as `--engine-root` on an older checkout). `HubModel.bed_state` reads `SleepEngine._bed_state_fields()` after each tick; the report prints a second scorecard block without the cause ranking (those causes are written for the `Asleep` entity) and `--json` carries it as `replay.bed_scores`.
+- Nights before the sleep push firmware (the push start is read from the first `likely_asleep` record, 2026-12-13 for both mats) cannot be replayed for sleep: their `Asleep` came from the 6-hourly CSV, which is not replayed, so the replay of `main` and of `Bed state` both miss thousands of minutes there. Compare sleep numbers from the push start on (`--since 2026-12-13T23:00`).
 
 Validation on the 2026-12-19 export: the engine of the commit before the B20 fix (what Home Assistant ran) reproduces both B20 false-Away episodes and agrees with Home Assistant on 100 % of the minutes inside the log window on both mats (99.7 % and 99.0 % over the whole window since 2026-12-16, the rest being Home Assistant restarts and one stretch Home Assistant held In bed with no rows). The same replay with the engine of `main` shows both episodes gone, which is the effect of the B20 fix. To judge a change: replay a checkout of the version that took the export first (expect close to 100 % inside the log window), then the change, and compare the two scorecards.
+
+## Bed state sensor results
+
+Same export (2026-12-19), owner notes applied, times UTC-5, `--replay`; "Home Assistant" is what the live entities (`In bed` plus `Asleep`) showed, "replay of main" is the entities' code replayed, "Bed state" the new sensor replayed. They agree with each other on presence by construction (entry, exit and false Away are the same in all three; the replay of main differs from Home Assistant only by the B20 fix). Wrong minutes are false asleep + missed asleep + false Away + unavailable + false in bed.
+
+Newest four nights (`--since 2026-12-16T00:00`):
+
+| | Right mat: Home Assistant | replay of main | Bed state | Left mat: Home Assistant | replay of main | Bed state |
+|---|---|---|---|---|---|---|
+| Minutes scored | 1,805 | 1,805 | 1,805 | 1,582 | 1,582 | 1,582 |
+| Entry on time / exit on time | 3 of 4 / 3 of 3 | same | same | 4 of 4 / 3 of 3 | same | same |
+| Asleep on within 10 min | 5 of 6, median 5.3 min | 5 of 6, 5.3 | 5 of 6, median 1.8 min | 4 of 5, median 10.4 | 4 of 5, 10.6 | 4 of 5, median 3.6 min |
+| Asleep off within 5 min | 0 of 3 | 0 of 3 | 0 of 3 | 0 of 1 | 0 of 1 | 0 of 1 |
+| Shown asleep while awake (min) | 106 | 105 | 113 | 25 | 25 | 28 |
+| Shown awake while asleep (min) | 38 | 38 | 24 | 104 | 105 | 84 |
+| False Away + unavailable + false in bed (min) | 30 | 18 | 18 | 11 | 2 | 2 |
+| Wrong minutes | 174 | 161 | 155 | 140 | 132 | 114 |
+
+Both mats: 314 wrong minutes (Home Assistant), 293 (replay of main), 269 (Bed state), 8 % fewer than the same code replayed. Since the push start (`--since 2026-12-13T23:00`, the 6 nights up to the export): 424, 405 and 353, 13 % fewer. Asleep on within 10 min in that window: right 10 of 11 in all three, left 7 of 8 in all three; the median delay falls from 10.6 to 3.6 min on the left mat and stays at 0 on the right (most right-mat onsets were already on time). Asleep off: 0 of 4 and 0 of 2 in all three.
+
+What changed, episode by episode (push start window, both mats): each of 9 onsets that `Asleep` showed 11 min late (4 on the right mat, 5 on the left) is now 4 min late, 63 minutes saved. Three things got worse: the 2026-12-16 right mat sit-up stretch by 7 minutes (68 against 61 min shown asleep while awake), and two onsets whose push was withdrawn after more than 3 minutes by 1 and 3 minutes (right 12-17 03:40, left 12-19 04:20). Total false asleep rises from 130 to 141 minutes (newest nights) and from 184 to 195 (push window): the price of the 3 minute confirm. Net 52 fewer wrong minutes (405 to 353).
+
+The whole gain is the shorter confirm: the same sensor with the entities' 600 s confirm replays to exactly the entities' 293 and 405 wrong minutes. The other rules (a withdrawn false start turns it off at once, the partner signal, the row heal, away from `In bed`) tie with the entities on this data; they are there so the shorter confirm does not cost more than it earns. Confirm sweep, wrong minutes (newest nights / push window, false asleep in the push window): 60 s 263 / 335 (204), 120 s 267 / 347 (198), 180 s 269 / 353 (195), 300 s 274 / 366 (190), 600 s 293 / 405 (184).
+
+Sensitivity, newest four nights (wrong minutes, both mats): leaving out the right mat 2026-12-16 02:16 to 03:36 (the sit-up on a laptop; the export holds rewritten rows there, so a row rule looks better than it would live) gives 252 (Home Assistant), 232 (replay of main), 201 (Bed state); also leaving out the left mat 2026-12-17 03:45 to 04:58 (the partner-reading signal was on while the mat's own rows said asleep, so the truth is ambiguous) gives 180, 160, 129.
+
+What it does not fix, newest four nights (wrong minutes of the 269): wake-ups that the mat only reveals when you leave (right 12-17 08:25, 12-18 05:43 and 10:04, 12-19 09:01, left 12-18 02:46 and 07:15: 66 min, no awake push ever came), the 72 min left mat 12-17 03:45 (partner-reading case, the mat's own push was dropped), one onset with no push and rows 10 to 40 min late (right 12-18 00:49, 16 min), the 2026-12-16 sit-up (68 min), the 14 min unavailable stretch after a Home Assistant restart and the false Away of the B17/B20 cases.
+
+Tried and left out, with the numbers: asleep off from 10 awake rows on push firmware (on 2026-12-15 the right mat read 18 awake rows ending 02:39, the sleeper was asleep again from 02:43, the next rows arrived 30 min later: 30 min worse; on 2026-12-16 it cut 31 min of false asleep and added 32 min of missed asleep right after); a 60 s confirm (6 fewer wrong minutes than 180 s on the newest nights and 18 fewer in the push window, but 9 more minutes of false asleep on the newest nights: 150 against 141); a still-awake percentage from the push evidence (only 7 non-entry pushes exist: real onsets read 24 to 59 %, the single false start 64 %, too few to calibrate); a lying-load veto (see ARCHITECTURE). Run the sweep again with more nights before moving the 180 s.
 
 ## Limits
 
 - The truth is the mat's own data. Where the mat is wrong (the classifier says asleep while the sleeper is sitting up, the partner's heartbeat on a mat) only the notes file fixes that; the report names the minutes the notes decided.
 - A few nights make a baseline, not a statistic; counts of wake-ups and entries per mat are small (single digits since the newest build).
+- The `Bed state` numbers are from a replay of the finished-night rows, not from a live run of the sensor: live rows differ from the finished ones (the 2026-12-16 stretch above), and the rows-only path for firmware without the push could not be checked on real nights at all.
 - Nights before the sleep push firmware (about 2026-12-14) are scored but show the older, row-based Asleep; read them separately with `--since`.

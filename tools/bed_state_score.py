@@ -880,7 +880,7 @@ def _fmt_s(v: float | None) -> str:
     return "never" if v is None else (f"{v / 60:.1f} min" if v >= 90 else f"{v:.0f} s")
 
 
-def format_scorecard(scores: dict[str, MatScore], truths: dict[str, MatTruth], off: float, title: str, full: bool = True) -> str:
+def format_scorecard(scores: dict[str, MatScore], truths: dict[str, MatTruth], off: float, title: str, full: bool = True, causes: bool = True) -> str:
     out: list[str] = [f"== {title} =="]
     tz = f"UTC{off:+g}"
     for mat, sc in scores.items():
@@ -941,7 +941,7 @@ def format_scorecard(scores: dict[str, MatScore], truths: dict[str, MatTruth], o
     out.append("")
     if full:
         out.extend(_episode_lists(scores, truths, off))
-    out.extend(_ranking(scores))
+    out.extend(_ranking(scores, causes))
     return "\n".join(out)
 
 
@@ -978,7 +978,7 @@ def _episode_lists(scores: dict[str, MatScore], truths: dict[str, MatTruth], off
 _SHOWN_FOR_LAGS: dict[str, Shown] = {}
 
 
-def _ranking(scores: dict[str, MatScore]) -> list[str]:
+def _ranking(scores: dict[str, MatScore], causes: bool = True) -> list[str]:
     tot: dict[str, int] = {}
     cause: dict[str, int] = {}
     for sc in scores.values():
@@ -989,6 +989,8 @@ def _ranking(scores: dict[str, MatScore]) -> list[str]:
     out = ["## Wrong minutes by kind (both mats)"]
     for k, v in sorted(tot.items(), key=lambda kv: -kv[1]):
         out.append(f"  {k:<20} {v:>5} min")
+    if not causes:
+        return out
     out.append("## Biggest error sources by minutes")
     for k, v in sorted(cause.items(), key=lambda kv: -kv[1])[:8]:
         out.append(f"  {v:>5} min  {k}")

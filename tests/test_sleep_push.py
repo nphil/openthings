@@ -5,6 +5,7 @@ from __future__ import annotations
 from custom_components.openthings.const import (
     ASLEEP_CONFIRM_S,
     AWAKE_CONFIRM_S,
+    BED_ASLEEP_CONFIRM_S,
     EVENT_ASLEEP,
     EVENT_AWAKE,
     EVENT_IN_BED,
@@ -39,6 +40,7 @@ def test_push_asleep_likely_at_once_confirmed_after_600s() -> None:
     assert snap["asleep_since_ts"] == T0 + 120
     assert snap["sleep_signal"] == "push"
 
+    assert eng.tick(T0 + 120 + BED_ASLEEP_CONFIRM_S) is True  # the Bed state sensor is quicker
     assert eng.tick(T0 + 120 + ASLEEP_CONFIRM_S - 1) is False
     assert eng.current_snapshot()["asleep"] is False
     assert eng.tick(T0 + 120 + ASLEEP_CONFIRM_S) is True

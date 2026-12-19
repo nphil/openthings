@@ -75,6 +75,10 @@ While you sleep, the mat sends a short live update every 30 to 33 minutes and it
 
 This is by design (firmware `v105` and newer). `Likely asleep` is the mat's own call the minute it changes; `Asleep` waits 10 minutes so short dozes do not count, turns off 5 minutes after waking, and turns off at once when you leave the bed. Use `Asleep` in automations.
 
+### `Bed state` Says `asleep` After I Woke Up, or `awake in bed` While I Slept
+
+`Bed state` turns `asleep` 3 minutes after the mat's asleep message and back to `awake_in_bed` 5 minutes after the mat's awake message (at once when the asleep message was less than 10 minutes old). The mat usually does not send an awake message, and it holds its minute data for 10 to 40 minutes and releases the last of it when you leave, so a wake-up while you stay in bed shows as `asleep` until you leave (the state then changes to `away`). That is a limit of the mat, not a setting. The other way round, `awake_in_bed` while you slept is most often the mat reading your partner (the same cause as `Asleep` staying off, see below): `reason` reads `partner`. The attributes `since` and `reason` say which rule made the last change.
+
 ### `Asleep` Stays Off, With `reading_partner` Set
 
 On a bed with two mats, a mat that carries little of its sleeper's weight (sitting up against the headboard, lying mostly on the other side) picks up the partner's heartbeat. OpenThings then keeps `Asleep` and `Likely asleep` off for that sleeper instead of reporting the partner's sleep, and sets the attribute `reading_partner` on both sensors. It clears by itself once the sleeper lies on their own mat again; `Asleep` then needs new evidence, which can take up to about 40 minutes. The night report treats such a stretch of 10 minutes or more as awake and says so in the night's insights ("N min not counted as sleep: the mat was reading your partner"). A mat cannot tell someone lying still and awake from someone asleep, so automations that switch things off should allow a manual override.
