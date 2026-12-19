@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.13
 
 ### Fixed
 - **A Bluetooth key change no longer reports success without updating the login key.** Firmware 113 verifies the new key in the existing account before confirming. The hub no longer asks firmware 112 to change keys, and a rejected login can trigger at most one automatic change per mat per Home Assistant run, never within an hour of a confirmation. An administrator can still request one explicitly.
