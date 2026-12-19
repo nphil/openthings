@@ -66,6 +66,29 @@ Open bugs (tracked here; give a new one the next number, and move a fixed one to
 | B18 | The live view stays silently empty when the mat's network cannot send UDP 8446 to Home Assistant: the hub told the mat to stream, no frame ever came, and the card showed only "Waiting for the mat..." | 2026-12-19 | Heart rate and breathing never show, and nothing says why | Hub and card | Fixed on branch, not released. The hub reports a link status (waiting for check-in, armed, unreachable after 15 s with no frame, streaming, stalled) and the live view says it in words, with both subnets and the two fixes. Needs a check on a real mat on another network |
 | B19 | No way to change a mat's Wi-Fi after setup: only a factory reset and the full wizard | 2026-12-19 | A mat on the wrong network (the cause of B18) cannot be moved | Hub and card | Fixed on branch, not released. Settings > Firmware > Change Wi-Fi scans over Bluetooth, joins, restarts the mat and waits up to 3 minutes for its check-in; refused while anyone is in that mat's bed. The Bluetooth step has not been run against a real mat |
 
+### Bed-state scorecard baseline
+
+`tools/bed_state_score.py` ([BED_STATE.md](BED_STATE.md)) scores the live Away / In bed awake / Asleep state against the mat's own rows. Baseline: the 2026-12-19 export (Home Assistant history and the integration's log), times UTC-5, owner notes applied for the morning of 12-19. "Newest build" is the four nights 12-16 to 12-19 (older nights ran older firmware and hub code: flapping presence, no sleep push); the all-nights column is 12-06 to 12-19. Targets are from the owner; timing targets get half a minute of slack for the row resolution and one minute for the hub tick.
+
+| Metric (target) | Right mat, newest build | Left mat, newest build | Right mat, all nights | Left mat, all nights |
+|---|---|---|---|---|
+| Minutes scored | 1,805 | 1,582 | 6,227 | 5,101 |
+| Entry shown (within 1 min) | 3 of 4, median 42 s, worst 2.3 min | 4 of 4, median 39 s | 24 of 26, worst 13.1 min | 14 of 14 |
+| Exit shown (within 2 min) | 3 of 3, worst 50 s | 3 of 3, worst 19 s | 21 of 21 | 13 of 13 |
+| False Away while in bed (0) | 2 episodes, 13 min | 2 episodes, 10 min | 20 episodes, 177 min | 15 episodes, 96 min |
+| Asleep on within 10 min of onset | 5 of 6, median 5.3 min, worst 15.5 min | 4 of 5, one never shown (72 min) | 15 of 26, median 10.6 min | 14 of 23, median 10.3 min |
+| Asleep off within 5 min of waking | 0 of 3 (median 10.0 min, one never) | 0 of 1 (never) | 1 of 6 | 0 of 9 |
+| Unavailable while in bed (0) | 15 min | 0 | 15 min | 0 |
+| Shown asleep while awake | 106 min | 25 min | 192 min | 179 min |
+| Shown awake while asleep | 38 min | 104 min | 553 min | 485 min |
+| Shown in bed while away | 2 min | 1 min | 59 min | 1 min |
+
+False Away in the newest build: right mat 12-19 09:11 to 09:13 (B17, 15 to 20 mmHg on the mat, stage 15) and 09:17 to 09:28 (B20, no rows); left mat 12-19 09:34 to 09:43 (B20) and 12-17 02:42 (1 min, unexplained). Unavailable in bed: right mat 12-19 09:28 to 09:43, no Home Assistant restart: after the B20 false exit the hub expected the 2 min check-ins of an empty bed, while the mat, with its sleeper lying still, checked in only every 30 min. Late or missed Asleep on: right 12-18 00:49 (15.5 min, B4: no awake push after the bed-entry asleep push), left 12-17 03:45 (no asleep push accepted for 72 min). Late or missed Asleep off: waking while Asleep stays on, 10 min late (the confirm delay) or never (B8, no awake push before getting out): right 12-17 08:25, 12-18 10:04, 12-19 09:01, left 12-18 07:15.
+
+Biggest error sources in the newest build, in minutes of wrong state for both mats: (1) Asleep shown late or not at all, 142 min (54 of them the 10 minute confirm by design, 88 a missing or rejected asleep push, 72 of those on one left mat night); (2) Asleep still on after the sleeper woke, 131 min (62 of them the partner-reading case B5 on 12-16 before the 0.10.4 rule, 59 waiting for an awake push that never came, 10 on the 12-19 morning); (3) In bed shown as away, 23 min (B17, B20 and the 1 min case), plus 15 min Unavailable that followed the B20 exit.
+
+Replay (`--replay`) of the engine Home Assistant ran at the time (the commit before the B20 fix) agrees with Home Assistant on 100 % of the minutes inside the hub log window on both mats, and reproduces both B20 episodes; the same replay on `main` shows them gone. Remaining differences are restarts and stretches Home Assistant held with no rows. Re-run the scorecard after every change to presence or push handling and after every firmware change; update this table when it moves.
+
 Other open items:
 
 - **Decode the mat's type 5 debug upload.** From 0.10.8 the hub keeps the last five per mat (`openthings_data/mat_reports/`; 3,152 B after the 108 update, 6,440 B after the 109 update). Their format is unknown; if a trap ever fires, the fault record is likely to arrive this way.
