@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.10
 
 ### New
 - **`Bed state` sensor, one per mat**: `away`, `awake in bed` or `asleep`, decided from the mat's own data only. It turns `asleep` 3 minutes after the mat's asleep message (the `Asleep` entity waits 10), turns off at once when a message is withdrawn within 10 minutes, stays `awake in bed` while the mat reads the partner, and uses the same presence as `In bed`. Its attributes `since` and `reason` say when and why it changed. On the 2026-12-19 export it showed 13 % fewer wrong minutes than `In bed` plus `Asleep` over the nights since the push firmware (353 against 405 in the replay) and cut the delay from 11 to 4 minutes at the 9 sleep onsets where `Asleep` came late; it does not detect waking up any sooner, because the mat does not report that in time, and it showed 11 more minutes of false asleep (see [docs/BED_STATE.md](docs/BED_STATE.md)). `In bed`, `Likely asleep` and `Asleep` are unchanged; use `Bed state` when one answer per sleeper is wanted.
