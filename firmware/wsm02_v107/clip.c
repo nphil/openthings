@@ -486,3 +486,7 @@ CLIP_FN void yow_clip_idle(void) {
     HEAP_MIN_VAR = heap;
     st->idle_last8 = (uint16_t)(heap >> 3);
 }
+
+#ifdef YOW_PRESENCE_V111
+#include "presence_v111.h"
+#endif

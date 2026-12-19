@@ -34,6 +34,7 @@ PINNED_IMAGES = {
     "107t": "c502a3572a1540537e381fc13ef30fb52761dea841d03f3495d4c8db660547e6",
     "109": "e9a5ebfd92807290b7e02d5ce6019c9cdcea93078691fac5822907abe46602e4",
     "110": "124b74f6b508f4ee506554932846eaf97890f47825d9880a345ba174234b31f8",
+    "111": "e7c48c2546608f5b8b79b73350b139dd16e133dca1e0ca460b2086027416bce2",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -133,6 +134,10 @@ class RecorderImage110(RecorderImage):
     VARIANT = "110"
 
 
+class RecorderImage111(RecorderImage):
+    VARIANT = "111"
+
+
 class IdleHeapImage(B.TestWsm02V101):
     VARIANT = "108"
     BODY_TAIL = ',"fi":0,"mi":0'
@@ -146,7 +151,7 @@ class Images(unittest.TestCase):
         cls.stock = B.read_pinned(B.STOCK_PATH)
         cls.img = {}
         cls.meta = {}
-        for v in ("v106", "107t", "108", "109", "110"):
+        for v in ("v106", "107t", "108", "109", "110", "111"):
             cls.img[v], cls.meta[v] = B.build(cls.stock, v)
         cls.base = {v: cls.img[v] for v in cls.img}
 
@@ -191,7 +196,7 @@ class Images(unittest.TestCase):
         self.assertTrue(all(i < 0x100 or i in words or i >= len(t) - 16 for i in outside), outside)
 
     def test_console_table_points_nowhere_into_holes_and_keeps_core_commands(self):
-        for variant in ("107t", "108", "109", "110"):
+        for variant in ("107t", "108", "109", "110", "111"):
             img = self.img[variant]
             stub = self.meta[variant]["consoleStubVa"]
             self.assertEqual(img[C.app_offset(stub) : C.app_offset(stub) + 4], C.STUB_BYTES)
@@ -951,6 +956,12 @@ class Recorder110(Recorder):
     VARIANT = "110"
 
 
+class Recorder111(Recorder):
+    """Build 111 carries the build 110 recorder unchanged next to the presence exit code in the holes."""
+
+    VARIANT = "111"
+
+
 class MicBench(unittest.TestCase):
     """Harness: whole microphone blocks and asleep/awake event bodies through the real hooks of one image variant."""
 
@@ -1268,6 +1279,274 @@ class SyncCost110(SyncCost):
     """Build 110 measures exactly like 109."""
 
     VARIANT = "110"
+
+
+class SyncCost111(SyncCost):
+    """Build 111 measures exactly like 110."""
+
+    VARIANT = "111"
+
+
+class PresenceExit111(unittest.TestCase):
+    """The presence exit of build 111 in the host simulation, next to the same sequences on build 110.
+
+    Pressures are 0.01 mmHg, one step is one 2 s presence tick. The mat is empty at EMPTY; a sleeper
+    adds LIE when lying flat. dc_min sits 4 mmHg under the empty level (it is the lowest plateau of a day,
+    so a stay always starts with a large delta_p).
+    """
+
+    EMPTY, LIE, DC_MIN, DC_MAX = 4700, 4000, 4300, 9000
+
+    @classmethod
+    def setUpClass(cls):
+        cls.new_dir, cls.new = B.compile_host_sim(("-DYOW_PRESENCE_V111",))
+        cls.old_dir, cls.old = B.compile_host_sim()
+
+    @classmethod
+    def tearDownClass(cls):
+        for d in (cls.new_dir, cls.old_dir):
+            for p in Path(d).iterdir():
+                p.unlink(missing_ok=True)
+            Path(d).rmdir()
+
+    def setUp(self):
+        self.sim = self.new
+        self.start(self.new)
+
+    def start(self, sim):
+        self.sim = sim
+        sim.host_reset()
+        sim.sim_set_sensitive(1)
+        sim.sim_set_vitals(3000, 250)
+        sim.sim_set_dc_range(0, self.DC_MIN, self.DC_MAX)
+
+    def ticks(self, press, forest, n, stock=0):
+        """Run n ticks; return the number of ticks until the mat reported out of bed (None: never)."""
+        for i in range(n):
+            if self.sim.sim_step(press, 1, forest, stock) == 0:
+                return i + 1
+        return None
+
+    def idle(self, press, forest, n, stock=0):
+        """Run n ticks whatever the mat reports; return the last report."""
+        state = None
+        for _ in range(n):
+            state = self.sim.sim_step(press, 1, forest, stock)
+        return state
+
+    def learn_empty(self, n=40):
+        self.assertEqual(self.idle(self.EMPTY, 0, n), 0)
+        if self.sim is self.new:
+            self.assertEqual(self.sim.sim_get_idle_ref(), self.EMPTY)
+
+    def lie_down(self, load=None, n=40, stock=0):
+        load = self.LIE if load is None else load
+        entered = 0
+        for _ in range(6):
+            entered = self.sim.sim_step(self.EMPTY + load, 1, 720, stock)
+            if entered:
+                break
+        self.assertEqual(entered, 1, "entry failed")
+        self.assertIsNone(self.ticks(self.EMPTY + load, 720, n, stock))
+
+    def test_empty_level_is_learned_and_frozen_at_entry(self):
+        self.learn_empty()
+        self.assertEqual(self.sim.sim_get_idle_ref(), self.EMPTY)
+        self.lie_down()
+        self.assertEqual(self.sim.sim_get_stay_ref(), self.EMPTY)
+        self.assertGreater(self.sim.sim_get_stay_lie(), self.LIE - 200)
+        self.assertLessEqual(self.sim.sim_get_stay_lie(), self.LIE + 50)
+
+    def test_propped_up_with_weight_and_no_heartbeat_stays_in_bed(self):
+        # the 2026-12-19 case: propped on an elbow, ~40% of the lying weight, no heartbeat score, long delta_p
+        for sim in (self.old, self.new):
+            self.start(sim)
+            self.learn_empty()
+            self.lie_down()
+            exited = self.ticks(self.EMPTY + 1600, 100, 120)
+            if sim is self.old:
+                self.assertIsNotNone(exited, "control: build 110 calls him away")
+                self.assertLessEqual(exited, 16)
+            else:
+                self.assertIsNone(exited, "build 111 keeps him in bed")
+                self.assertGreaterEqual(self.sim.sim_get_partial(), 100)
+
+    def test_propped_up_stays_in_bed_for_an_hour_then_the_hold_ends(self):
+        self.learn_empty()
+        self.lie_down()
+        self.assertIsNone(self.ticks(self.EMPTY + 1600, 0, 1790))
+        exited = self.ticks(self.EMPTY + 1600, 0, 100)
+        self.assertIsNotNone(exited)
+        self.assertLessEqual(exited, 30)
+
+    def test_a_heartbeat_again_restarts_the_hold(self):
+        self.learn_empty()
+        self.lie_down()
+        self.assertIsNone(self.ticks(self.EMPTY + 1600, 100, 1500))
+        self.assertIsNone(self.ticks(self.EMPTY + 1600, 300, 1))
+        self.assertEqual(self.sim.sim_get_partial(), 0)
+        self.assertIsNone(self.ticks(self.EMPTY + 1600, 100, 1700))
+
+    def test_real_exit_is_still_fast(self):
+        for stock, limit in ((0, 12), (1, 16)):
+            self.start(self.new)
+            self.learn_empty()
+            self.lie_down(stock=stock)
+            # standing up: the weight is gone, a few mmHg of mattress memory stay
+            exited = self.ticks(self.EMPTY + 600, 0, 40, stock)
+            self.assertIsNotNone(exited)
+            self.assertLessEqual(exited, limit, f"stock_seen={stock}")
+            self.assertEqual(self.sim.sim_get_stay_ref(), 0)
+
+    def test_real_exit_after_propping_up(self):
+        self.learn_empty()
+        self.lie_down()
+        self.assertIsNone(self.ticks(self.EMPTY + 1600, 100, 60))
+        exited = self.ticks(self.EMPTY + 300, 0, 40)
+        self.assertIsNotNone(exited)
+        self.assertLessEqual(exited, 12)
+
+    def test_partner_stays_in_bed_and_the_sleeper_leaves(self):
+        # partner's weight leans on this mat: +2.5 mmHg when the sleeper is gone
+        self.learn_empty()
+        self.lie_down()
+        exited = self.ticks(self.EMPTY + 250, 0, 40)
+        self.assertIsNotNone(exited)
+        self.assertLessEqual(exited, 12)
+
+    def test_partner_leaves_and_the_sleeper_stays(self):
+        self.learn_empty()
+        self.lie_down()
+        # coupling of the partner goes: the load drops by 2.5 mmHg, the heartbeat stays
+        self.assertIsNone(self.ticks(self.EMPTY + self.LIE - 250, 720, 60))
+        # propped up at the same time, no heartbeat
+        self.assertIsNone(self.ticks(self.EMPTY + 1600 - 250, 100, 120))
+
+    def test_sleeper_mostly_on_the_partner_side_stays_while_a_heartbeat_shows(self):
+        self.learn_empty()
+        self.lie_down(load=900)
+        self.assertIsNone(self.ticks(self.EMPTY + 900, 720, 300))
+        self.assertIsNone(self.ticks(self.EMPTY + 900, 100, 100))
+
+    def test_reinflated_mat_moves_the_empty_level(self):
+        self.learn_empty()
+        # a slow drift up (below the jump size) is followed
+        self.idle(self.EMPTY + 300, 0, 150)
+        self.assertAlmostEqual(self.sim.sim_get_idle_ref(), self.EMPTY + 300, delta=20)
+        # a jump of 6 mmHg (re-inflation after a reboot) is adopted only after 30 quiet ticks
+        new_empty = self.EMPTY + 900
+        self.idle(new_empty, 0, 29)
+        self.assertAlmostEqual(self.sim.sim_get_idle_ref(), self.EMPTY + 300, delta=20)
+        self.idle(new_empty, 0, 90)
+        self.assertAlmostEqual(self.sim.sim_get_idle_ref(), new_empty, delta=20)
+        # entry and exit use the new level
+        for _ in range(6):
+            if self.sim.sim_step(new_empty + self.LIE, 1, 720, 0):
+                break
+        self.assertAlmostEqual(self.sim.sim_get_stay_ref(), new_empty, delta=20)
+        self.ticks(new_empty + self.LIE, 720, 30)
+        exited = self.ticks(new_empty + 300, 0, 40)
+        self.assertIsNotNone(exited)
+        self.assertLessEqual(exited, 12)
+        # the level falls back quickly (the pump settles) and the hold does not trap the mat
+        self.idle(self.EMPTY, 0, 40)
+        self.assertAlmostEqual(self.sim.sim_get_idle_ref(), self.EMPTY, delta=20)
+
+    def test_a_person_walking_on_the_empty_mat_does_not_move_the_empty_level(self):
+        self.learn_empty()
+        self.assertEqual(self.idle(self.EMPTY + 3000, 400, 100), 0)  # alive on the mat, not in bed
+        self.assertEqual(self.sim.sim_get_idle_ref(), self.EMPTY)
+
+    def test_stay_without_a_learned_level_falls_back_to_the_baseline(self):
+        self.lie_down()
+        self.assertEqual(self.sim.sim_get_stay_ref(), self.DC_MIN)
+        exited = self.ticks(self.EMPTY + 300, 0, 40)
+        self.assertIsNotNone(exited)
+
+    def test_no_asleep_report_while_weight_lies_there_without_a_heartbeat(self):
+        self.learn_empty()
+        self.lie_down()
+        self.sim.sim_sleep_hook(0, 100)  # stock says asleep, a heartbeat is on the mat
+        self.assertEqual(self.sim.sim_sleep_sent(), 1)
+        self.sim.sim_sleep_hook(1, 160)
+        self.assertEqual(self.sim.sim_sleep_sent(), 0)
+        self.assertIsNone(self.ticks(self.EMPTY + 1600, 100, 30))
+        before = self.sim.sim_ev_count()
+        self.sim.sim_sleep_hook(0, 280)
+        self.assertEqual(self.sim.sim_sleep_sent(), 0)
+        self.assertEqual(self.sim.sim_ev_count(), before)
+        self.assertIsNone(self.ticks(self.EMPTY + self.LIE, 720, 1))
+        self.sim.sim_sleep_hook(0, 340)
+        self.assertEqual(self.sim.sim_sleep_sent(), 1)
+
+
+class PresenceImage111(unittest.TestCase):
+    """The same exit rule through the real build 111 image: the hook in the extension calls the code linked into the holes."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not B.STOCK_PATH.is_file():
+            raise unittest.SkipTest("set WSM02_STOCK_PATH")
+        cls.image, cls.meta = B.build(B.read_pinned(B.STOCK_PATH), "111")
+
+    def machine(self):
+        am = B.AppMachine(self.image)
+        ctx = 0x1FFF8000
+        now = {"press": 0, "forest": 0}
+
+        def stock_step(uc):
+            uc.mem_write(ctx, struct.pack("<I", 20000))
+            uc.mem_write(ctx + 0x0C, struct.pack("<i", 0))
+            uc.mem_write(ctx + 0x2B4, struct.pack("<i", 4300))
+            uc.mem_write(ctx + 0x2B8, struct.pack("<i", 9000))
+            uc.mem_write(ctx + 0x2C8, struct.pack("<i", 3000))
+            uc.mem_write(ctx + 0x2E8, struct.pack("<i", 250))
+            uc.mem_write(ctx + 0x304, struct.pack("<h", 1))
+            uc.mem_write(ctx + 0x306, struct.pack("<h", now["forest"]))
+            uc.mem_write(ctx + 0x30C, struct.pack("<i", 0))
+            return 1
+
+        am.stub_return(0x458CC, stock_step)
+        am.stub_return(0x5308E, lambda uc: (uc.mem_write(uc.reg_read(UC_ARM_REG_R1), b"\x01") or 0))
+
+        def step(press, forest):
+            now["press"], now["forest"] = press, forest
+            am.uc.mem_write(B.STACK, struct.pack("<I", 0xCAFEBABE))
+            am.uc.reg_write(UC_ARM_REG_SP, B.STACK)
+            am.uc.reg_write(UC_ARM_REG_R0, ctx)
+            am.uc.reg_write(UC_ARM_REG_R1, press)
+            am.uc.reg_write(UC_ARM_REG_R2, 0x22)
+            am.uc.reg_write(UC_ARM_REG_R3, 0x33)
+            am.uc.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+            am.call_at_hook(C.PRESENCE_STEP_HOOK_VA)
+            am.uc.reg_write(UC_ARM_REG_R0, 0x1FFF8800)
+            am.call_at_hook(C.PRESENCE_GET_HOOK_VA)
+            return am.uc.reg_read(UC_ARM_REG_R0)
+
+        return step
+
+    def test_propped_up_stays_and_a_real_exit_leaves(self):
+        step = self.machine()
+        for _ in range(40):
+            self.assertEqual(step(4700, 0), 0)
+        for _ in range(5):
+            if step(8700, 720):
+                break
+        for _ in range(40):
+            self.assertEqual(step(8700, 720), 1)
+        for i in range(150):  # propped up on an elbow: 40% of the weight, no heartbeat score
+            self.assertEqual(step(6300, 100), 1, f"left at tick {i}")
+        for i in range(12):
+            if step(4900, 0) == 0:
+                break
+        else:
+            self.fail("a real exit takes longer than 12 ticks")
+        self.assertEqual(step(4700, 0), 0)
+        # the empty level of the stay is kept for the next one: lying down again works
+        for _ in range(5):
+            if step(8700, 720):
+                break
+        self.assertEqual(step(8700, 720), 1)
 
 
 if __name__ == "__main__":
