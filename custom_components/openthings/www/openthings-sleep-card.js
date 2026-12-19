@@ -1,6 +1,6 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.10.10";
-import "./openthings-onboarding-wizard.js?v=0.10.10";
-import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.10";
+import { OT_BRAND } from "./openthings-brand.js?v=0.10.11";
+import "./openthings-onboarding-wizard.js?v=0.10.11";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.11";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -605,7 +605,8 @@ export class OpenThingsSleepCard extends HTMLElement {
   _wifiProgressHtml(job) {
     const left = job.deadline_at ? Math.max(0, Math.round(job.deadline_at - Date.now() / 1000)) : 0;
     const clock = job.deadline_at ? ` (${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left)` : "";
-    return `${esc(job.label)}${clock}. Do not unplug the mat.`;
+    // While the hub waits for the mat's Bluetooth, unplugging it is the quick way, not a risk.
+    return job.stage === "waking" ? `${esc(job.label)}${clock}.` : `${esc(job.label)}${clock}. Do not unplug the mat.`;
   }
 
   // Update the progress line in place; a full render would reset the drawer's scroll position.
@@ -621,19 +622,32 @@ export class OpenThingsSleepCard extends HTMLElement {
     const dev = this._deviceList?.devices?.find((d) => d.mac === w.mac);
     if (!dev?.ble_mac || w.scanning) return;
     w.scanning = true;
+    w.scanStarted = Date.now();
     w.error = "";
     this._render();
+    // Tick the waiting line in place (a full render would reset the drawer's scroll position).
+    const tick = window.setInterval(() => {
+      const el = this.shadowRoot?.querySelector('[data-wifi="scan"]');
+      if (el) el.innerHTML = this._wifiScanHtml();
+    }, 1000);
     try {
-      const res = await this._hass.callWS({ type: `${OT_BRAND.domain}/ble_scan_wifi`, address: dev.ble_mac });
+      const res = await this._hass.callWS({ type: `${OT_BRAND.domain}/ble_scan_wifi`, address: dev.ble_mac, mac: w.mac });
       w.aps = Array.isArray(res?.networks) ? res.networks : [];
       w.current = String(res?.current_ssid || "");
       w.scanned = true;
     } catch (err) {
-      w.error = `Could not scan over Bluetooth: ${err?.message || err}. Keep the mat within a few metres of a Home Assistant Bluetooth adapter or proxy. If it is not found, press Enable BLE Mode (65s) and try again. You can also type the name below.`;
+      w.error = `Could not scan over Bluetooth: ${err?.message || err} You can also type the network name below.`;
     } finally {
+      window.clearInterval(tick);
       w.scanning = false;
       this._render();
     }
+  }
+
+  _wifiScanHtml() {
+    const s = Math.max(0, Math.round((Date.now() - (this._wifi.scanStarted || Date.now())) / 1000));
+    const clock = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    return `Waking the mat's Bluetooth (${clock}). It answers at its next check-in, usually within 4 minutes. To skip the wait, unplug the mat's power for 3 seconds and plug it back in.`;
   }
 
   async _wifiStart() {
@@ -685,7 +699,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         <div class="ot-muted-text">The mat only works on 2.4 GHz Wi-Fi. It sends its data to Home Assistant on your home network, not to the Withings cloud. Pick the network Home Assistant is on, so live data can reach it. The mat restarts, and OpenThings waits up to 3 minutes for it to check in again.</div>
         ${blocked ? `<div class="ot-alert-mini ot-err-txt" role="status">${esc(blocked)}</div>` : ""}
         ${w.aps.length ? `<div class="ot-field"><label for="ot-wifi-pick">Networks the mat can see</label><select id="ot-wifi-pick" class="ot-input"><option value="">Choose a network...</option>${options}</select></div>` : ""}
-        ${w.scanning ? `<div class="ot-muted-text" role="status">Scanning over Bluetooth (up to a minute)...</div>` : ""}
+        ${w.scanning ? `<div class="ot-muted-text" role="status" data-wifi="scan">${this._wifiScanHtml()}</div>` : ""}
         <div class="ot-field"><label for="ot-wifi-ssid">Wi-Fi name (2.4 GHz only)</label><input id="ot-wifi-ssid" class="ot-input" type="text" autocomplete="off" value="${esc(w.ssid)}" /></div>
         <div class="ot-field"><label for="ot-wifi-pass">Wi-Fi password</label><input id="ot-wifi-pass" class="ot-input" type="password" autocomplete="new-password" placeholder="Leave empty if there is no password" value="${esc(w.password)}" /></div>
         ${w.error ? `<div class="ot-alert-mini ot-err-txt" role="alert">${esc(w.error)}</div>` : ""}
@@ -5008,16 +5022,26 @@ export class OpenThingsSleepCard extends HTMLElement {
     root.querySelector('[data-action="calib-refresh"]')?.addEventListener("click", () => {
       this._fetchData(true);
     });
-    root.querySelector('[data-action="cmd-ble"]')?.addEventListener("click", async () => {
-      if (this._hass && this._selectedMac) {
-        await this._hass.callService(OT_BRAND.domain, "send_command", { mac: this._selectedMac, command: "ble" });
+    const sendCmd = async (btn, command, doneText) => {
+      if (!this._hass || !this._selectedMac || !btn) return;
+      const label = btn.textContent;
+      btn.disabled = true;
+      try {
+        await this._hass.callService(OT_BRAND.domain, "send_command", { mac: this._selectedMac, command });
+        btn.textContent = doneText;
+      } catch (err) {
+        btn.textContent = "Not sent";
+        btn.title = err?.message || String(err);
       }
-    });
-    root.querySelector('[data-action="cmd-reboot"]')?.addEventListener("click", async () => {
-      if (this._hass && this._selectedMac) {
-        await this._hass.callService(OT_BRAND.domain, "send_command", { mac: this._selectedMac, command: "reboot" });
-      }
-    });
+      window.setTimeout(() => {
+        btn.textContent = label;
+        btn.disabled = false;
+      }, 4000);
+    };
+    const bleBtn = root.querySelector('[data-action="cmd-ble"]');
+    bleBtn?.addEventListener("click", () => sendCmd(bleBtn, "ble", "Sent: at next check-in"));
+    const rebootBtn = root.querySelector('[data-action="cmd-reboot"]');
+    rebootBtn?.addEventListener("click", () => sendCmd(rebootBtn, "reboot", "Sent: at next check-in"));
     // Change Wi-Fi
     if (root.querySelector('[data-action="wifi-open"]') && !this._wifi.loaded && this._hass) {
       this._wifi.loaded = true;

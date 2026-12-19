@@ -25,6 +25,33 @@ from .onboarding import _format_owner_host, classify_onboarding_error
 _LOGGER = logging.getLogger(__name__)
 
 CHECKIN_WAIT_S = 180.0  # how long the mat gets to check in again from its new network
+# A set-up mat listens on Bluetooth only for about a minute after it powers on or after it
+# gets the `ble` command, which reaches it at its next check-in (every few minutes while the
+# bed is empty). So a Bluetooth step first queues `ble` and then waits this long for the mat.
+BLE_WAKE_WAIT_S = 300
+WAKE_LABEL = (
+    "Waking the mat's Bluetooth. It answers at its next check-in, usually within 4 minutes. "
+    "To skip the wait, unplug the mat's power for 3 seconds and plug it back in"
+)
+WAKE_HINT = (
+    "The mat did not turn on Bluetooth within 5 minutes. Unplug the mat's power for 3 seconds, "
+    "plug it back in and try again within a minute. Keep it within a few metres of a Home "
+    "Assistant Bluetooth adapter or proxy."
+)
+
+
+def wake_for_bluetooth(hub: Any, mac: str) -> None:
+    """Ask the mat to turn on Bluetooth at its next check-in."""
+    hub.queue_device_command(mac, "ble")
+
+
+def clear_wake(hub: Any, mac: str) -> None:
+    """Drop a `ble` request the mat no longer needs (it was reached another way)."""
+    norm = normalize_mac(mac)
+    if hub._pending_cmds.get(norm) == "ble":
+        hub._pending_cmds.pop(norm, None)
+
+
 CHECKIN_POLL_S = 1.0
 
 RUNNING, DONE, FAILED = "running", "done", "failed"
@@ -164,11 +191,10 @@ class WifiChangeManager:
         except RuntimeError as err:
             raise WifiChangeError("no_hub_address", str(err)) from err
 
-        job = WifiChangeJob(
-            mac=norm,
-            label="Connecting to the mat over Bluetooth and joining the new network (up to a minute)",
-        )
+        job = WifiChangeJob(mac=norm, stage="waking", label=WAKE_LABEL)
+        job.deadline_at = time.time() + BLE_WAKE_WAIT_S
         self._jobs[norm] = job
+        wake_for_bluetooth(hub, norm)
         _LOGGER.info("Wi-Fi change for mat %s started", norm)
         self._tasks[norm] = self.hass.async_create_task(
             self._run(job, hub, dev, ssid, password, preferred_source)
@@ -179,12 +205,16 @@ class WifiChangeManager:
         self, job: WifiChangeJob, hub: Any, dev: Any, ssid: str, password: str, preferred_source: str
     ) -> None:
         def guard() -> None:
+            clear_wake(hub, job.mac)
             if bed_occupied(hub, job.mac):
                 raise WifiChangeError(
                     "bed_occupied",
                     "Someone got into the bed while the mat was being reached. Nothing was changed.",
                     "Try again when the bed is empty.",
                 )
+            job.stage = "joining"
+            job.label = "Connected to the mat; joining the new network (up to a minute)"
+            job.deadline_at = None
 
         try:
             res = await async_change_wifi(
@@ -195,6 +225,7 @@ class WifiChangeManager:
                 password,
                 owner_host_for=lambda transport: _format_owner_host(hub, transport),
                 guard=guard,
+                wait_seconds=BLE_WAKE_WAIT_S,
                 preferred_source=preferred_source,
             )
             if not res.get("saved"):
@@ -233,10 +264,7 @@ class WifiChangeManager:
         except Exception as exc:  # noqa: BLE001
             code, message, _advice = classify_onboarding_error(exc, "changing the Wi-Fi")
             hint = {
-                "ble_timeout": (
-                    "Keep the mat powered and within a few metres of a Home Assistant Bluetooth adapter or proxy. "
-                    "If it is not found, press Enable BLE Mode (65 s) and try again within a minute."
-                ),
+                "ble_timeout": WAKE_HINT,
                 "auth_required": "Run the Setup Wizard for this mat again.",
                 "auth_rejected": "OpenThings does not hold this mat's current key. Run the Setup Wizard for this mat again.",
             }.get(code, "Try again. If it keeps failing, copy the report and open an issue.")

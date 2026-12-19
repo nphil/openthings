@@ -67,7 +67,14 @@ from .onboarding import (
     async_find_local_firmware,
 )
 from .support_report import NEW_ISSUE_URL, REPORT_LOG, build_support_report, install_report_log
-from .wifi_change import WifiChangeError, WifiChangeManager
+from .wifi_change import (
+    BLE_WAKE_WAIT_S,
+    WAKE_HINT,
+    WifiChangeError,
+    WifiChangeManager,
+    clear_wake,
+    wake_for_bluetooth,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -520,6 +527,7 @@ async def ws_ble_probe(
     {
         vol.Required("type"): f"{DOMAIN}/ble_scan_wifi",
         vol.Required("address"): str,
+        vol.Optional("mac", default=""): str,
         vol.Optional("kl_secret", default=""): str,
         vol.Optional("preferred_source", default=""): str,
     }
@@ -535,14 +543,25 @@ async def ws_ble_scan_wifi(
     if not kl:
         connection.send_error(msg["id"], "missing_kl_secret", "kl_secret is required for Wi-Fi scan")
         return
+    wait_seconds = 120
+    mac = normalize_mac(msg["mac"]) if msg["mac"] else ""
+    if mac and hub is not None and mac in hub.devices:
+        # A set-up mat only listens on Bluetooth after the `ble` command (or a power cycle).
+        wake_for_bluetooth(hub, mac)
+        wait_seconds = BLE_WAKE_WAIT_S
     try:
         res = await async_scan_wifi(
             hass,
             msg["address"],
             kl,
+            wait_seconds=wait_seconds,
             preferred_source=msg["preferred_source"],
         )
+        if mac and hub is not None:
+            clear_wake(hub, mac)
         connection.send_result(msg["id"], res)
+    except TimeoutError:
+        connection.send_error(msg["id"], "ble_timeout", WAKE_HINT)
     except Exception as exc:  # noqa: BLE001
         connection.send_error(msg["id"], "ble_failed", str(exc))
 

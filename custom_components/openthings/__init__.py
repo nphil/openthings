@@ -174,7 +174,15 @@ def _async_register_services(hass: HomeAssistant) -> None:
         mac = normalize_mac(call.data["mac"])
         if mac not in hub.devices:
             raise HomeAssistantError(f"Unknown OpenThings device: {mac}")
-        hub.queue_device_command(mac, str(call.data["command"]).strip())
+        cmd = str(call.data["command"]).strip()
+        if cmd == "reboot":
+            from .wifi_change import bed_occupied
+
+            if bed_occupied(hub, mac):
+                raise HomeAssistantError(
+                    "Someone is in this bed. A restart would cut the sleep tracking; try again when the bed is empty."
+                )
+        hub.queue_device_command(mac, cmd)
 
     async def handle_stage_wifi_ota(call: ServiceCall) -> None:
         hub = _get_hub(hass)
@@ -332,7 +340,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema(
             {
                 vol.Required("mac"): str,
-                vol.Required("command"): vol.In(["reboot", "maint", "ota", "ping"]),
+                vol.Required("command"): vol.In(["reboot", "ble", "live"]),
             }
         ),
     )

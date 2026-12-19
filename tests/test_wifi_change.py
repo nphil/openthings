@@ -454,3 +454,88 @@ def test_nothing_is_written_to_the_mat_when_the_guard_refuses(monkeypatch: pytes
             )
         )
     assert configured == []
+
+
+# --- waking the mat's Bluetooth ------------------------------------------------------------------
+
+
+def test_change_wakes_the_mat_and_waits_long_enough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A set-up mat listens on Bluetooth only after the `ble` command: the job asks for it at the
+    mat's next check-in, waits minutes rather than seconds, and drops the request once connected."""
+    hub = _hub(tmp_path)
+    seen: dict[str, Any] = {}
+
+    async def fake(_hass, _address, _kl, _ssid, _pw, *, owner_host_for, guard=None, wait_seconds=0, **_kw):
+        seen["pending_before"] = hub.get_pending_command(MAT_A)
+        seen["header"] = hub._cmd_headers(hub.devices[MAT_A]).get("X-Yow-Cmd")
+        hub.queue_device_command(MAT_A, "ble")  # the check-in consumed it; queue again to see it cleared
+        seen["wait"] = wait_seconds
+        seen["stage_before"] = mgr.status(MAT_A)["stage"]
+        guard()
+        seen["pending_after"] = hub.get_pending_command(MAT_A)
+        seen["stage_after"] = mgr.status(MAT_A)["stage"]
+        return {"ok": True, "saved": True, "ip": "192.0.2.50"}
+
+    monkeypatch.setattr(wifi_change, "async_change_wifi", fake)
+    monkeypatch.setattr(wifi_change, "CHECKIN_POLL_S", 0.01)
+    monkeypatch.setattr(wifi_change, "CHECKIN_WAIT_S", 0.05)
+    mgr = wifi_change.WifiChangeManager(_Hass(hub))
+
+    async def go() -> dict[str, Any]:
+        job = await mgr.async_start(hub, MAT_A, "Home", PASSWORD)
+        assert job["stage"] == "waking" and "unplug the mat's power" in job["label"]
+        assert job["deadline_at"] - time.time() > 250
+        return await _finish(mgr, MAT_A)
+
+    asyncio.run(go())
+    assert seen["pending_before"] == "ble" and seen["header"] == "ble"
+    assert seen["wait"] == wifi_change.BLE_WAKE_WAIT_S >= 240
+    assert seen["stage_before"] == "waking"
+    assert seen["pending_after"] is None and seen["stage_after"] == "joining"
+
+
+def test_a_mat_that_never_wakes_gets_the_power_cycle_advice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = _hub(tmp_path)
+
+    async def never(*_a, **_kw):
+        raise TimeoutError("No connectable BLE advertisement seen for AA:BB:CC:00:10:01")
+
+    monkeypatch.setattr(wifi_change, "async_change_wifi", never)
+    mgr = wifi_change.WifiChangeManager(_Hass(hub))
+
+    async def go() -> dict[str, Any]:
+        await mgr.async_start(hub, MAT_A, "Home", PASSWORD)
+        return await _finish(mgr, MAT_A)
+
+    status = asyncio.run(go())
+    assert status["state"] == "failed" and status["error_code"] == "ble_timeout"
+    assert "Unplug the mat's power for 3 seconds" in status["hint"]
+    assert "Enable BLE Mode" not in status["hint"]
+
+
+def test_scan_wakes_the_mat_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_components.openthings import websocket_api
+
+    hub = _hub(tmp_path)
+    seen: dict[str, Any] = {}
+
+    async def fake_scan(_hass, address, _kl, *, wait_seconds, preferred_source=""):
+        seen["pending"], seen["wait"], seen["address"] = hub.get_pending_command(MAT_A), wait_seconds, address
+        return {"ok": True, "current_ssid": "Old", "networks": [{"ssid": "Home", "rssi": -50}]}
+
+    monkeypatch.setattr(websocket_api, "async_scan_wifi", fake_scan)
+    conn = _Conn()
+    msg = {"id": 1, "type": "openthings/ble_scan_wifi", "address": BLE_A, "mac": MAT_A, "kl_secret": "", "preferred_source": ""}
+    asyncio.run(_unwrap(websocket_api.ws_ble_scan_wifi)(_Hass(hub), conn, msg))
+    assert conn.out[0][0] == "result" and conn.out[0][1]["networks"][0]["ssid"] == "Home"
+    assert seen == {"pending": "ble", "wait": wifi_change.BLE_WAKE_WAIT_S, "address": BLE_A}
+    assert hub.get_pending_command(MAT_A) is None  # reached: the request is dropped
+
+    async def never(*_a, **_kw):
+        raise TimeoutError("No connectable BLE advertisement seen")
+
+    monkeypatch.setattr(websocket_api, "async_scan_wifi", never)
+    conn = _Conn()
+    asyncio.run(_unwrap(websocket_api.ws_ble_scan_wifi)(_Hass(hub), conn, msg))
+    assert conn.out[0][0] == "error" and conn.out[0][1] == "ble_timeout"
+    assert "Unplug the mat's power for 3 seconds" in conn.out[0][2]
