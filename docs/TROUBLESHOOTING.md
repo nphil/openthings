@@ -34,7 +34,7 @@ The mat answered, but none of its Bluetooth services is one OpenThings can talk 
 
 Open **Settings > Firmware > Change Wi-Fi** on the card (admin only; the mat must have been set up through the wizard once, so OpenThings holds its Bluetooth address and key).
 
-1. Keep the mat within a few metres of a Home Assistant Bluetooth adapter or proxy. If the scan does not find it, press **Enable BLE Mode (65s)** and try again within a minute.
+1. Keep the mat within a few metres of a Home Assistant Bluetooth adapter or proxy. A set-up mat only turns on Bluetooth when asked: scanning and joining ask it, and it answers at its next check-in, usually within 4 minutes (the card shows a clock). To skip the wait, unplug the mat's power for 3 seconds and plug it back in; it answers within about 20 seconds. You can also skip the scan and type the network name.
 2. Pick the network from the list or type its name (2.4 GHz only), enter the password and click **Join network and restart mat**.
 3. The mat joins, restarts, and OpenThings waits up to 3 minutes for it to check in again. The card then shows the new address.
 
