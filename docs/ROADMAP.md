@@ -89,8 +89,11 @@ Biggest error sources in the newest build, in minutes of wrong state for both ma
 
 Replay (`--replay`) of the engine Home Assistant ran at the time (the commit before the B20 fix) agrees with Home Assistant on 100 % of the minutes inside the hub log window on both mats, and reproduces both B20 episodes; the same replay on `main` shows them gone. Remaining differences are restarts and stretches Home Assistant held with no rows. Re-run the scorecard after every change to presence or push handling and after every firmware change; update this table when it moves.
 
+`Bed state` sensor (unreleased, branch `bed-state-sensor`): one sensor per mat (`away`, `awake_in_bed`, `asleep`), 3 min confirm of the mat's own push. Replay against this baseline, both mats, newest four nights: 269 wrong minutes against 293 for the entities' code (314 live), asleep on within 10 min with a median of 1.8 min (right) and 3.6 min (left) against 5.3 and 10.6; since the push start 353 against 405. Presence is identical, waking up is not detected any sooner (0 of 4 within 5 min), false asleep is 11 min higher. Details and the sensitivity cases: [BED_STATE.md](BED_STATE.md#bed-state-sensor-results). Not yet seen live on a mat.
+
 Other open items:
 
+- **Check `Bed state` on live nights.** After release, export again and compare `Bed state` with the entities per night; the questions are whether the 180 s confirm keeps up with false starts (withdrawn pushes of 4 and 6 min exist) and how often a wake-up before leaving the bed shows as `asleep`. More non-entry pushes would also allow a still-awake-percentage fast confirm (7 pushes so far).
 - **Decode the mat's type 5 debug upload.** From 0.10.8 the hub keeps the last five per mat (`openthings_data/mat_reports/`; 3,152 B after the 108 update, 6,440 B after the 109 update). Their format is unknown; if a trap ever fires, the fault record is likely to arrive this way.
 - **Live heart/breathing view is unvalidated on a person.** Record 2 minutes with someone lying still and a pulse reference (`openthings/record_live_stream`), then tune or reject the estimator.
 - **Detailed night data needs a week of nights** before its numbers are trusted: one night showed snoring intensity on 51 minutes against a much lower snoring count from the normal report, and 33 limb movements per hour.

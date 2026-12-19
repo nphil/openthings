@@ -289,7 +289,9 @@ class HubModel:
         self.last_seen = {m: 0.0 for m in mats}
         self.push_start = push_start
         self.now = 0.0
-        self.timelines: dict[str, dict[str, list[tuple[float, str]]]] = {m: {"in_bed": [], "likely": [], "asleep": []} for m in mats}
+        self.timelines: dict[str, dict[str, list[tuple[float, str]]]] = {
+            m: {"in_bed": [], "likely": [], "asleep": [], "bed": []} for m in mats
+        }
 
     def partner(self, mat: str) -> str | None:
         others = [m for m in self.engines if m != mat]
@@ -345,12 +347,25 @@ class HubModel:
         onoff = lambda v: "on" if v else "off"  # noqa: E731
         return onoff(in_bed), onoff(likely), onoff(asleep)
 
+    def bed_state(self, mat: str) -> str | None:
+        """The Bed state sensor, or None when the replayed engine predates it."""
+        eng = self.engines[mat]
+        if not hasattr(eng, "bed_asleep"):
+            return None
+        if any(a <= self.now < b for a, b in self.silent[mat]):
+            return sc.UNAVAILABLE
+        return eng._bed_state_fields()["bed_state"]
+
     def record(self) -> None:
         for mat in self.engines:
             for key, value in zip(("in_bed", "likely", "asleep"), self.entity_states(mat)):
                 tl = self.timelines[mat][key]
                 if not tl or tl[-1][1] != value:
                     tl.append((self.now, value))
+            bed = self.bed_state(mat)
+            tl = self.timelines[mat]["bed"]
+            if bed is not None and (not tl or tl[-1][1] != bed):
+                tl.append((self.now, bed))
 
     def shown(self) -> dict[str, sc.Shown]:
         return {
@@ -358,13 +373,26 @@ class HubModel:
             for mat, t in self.timelines.items()
         }
 
+    def bed_shown(self) -> dict[str, sc.Shown] | None:
+        """The Bed state sensor in the scorer's terms: in bed = awake_in_bed or asleep."""
+        if not all(t["bed"] for t in self.timelines.values()):
+            return None
+        out: dict[str, sc.Shown] = {}
+        for mat, t in self.timelines.items():
+            unavailable = lambda v, on: sc.UNAVAILABLE if v == sc.UNAVAILABLE else ("on" if on else "off")  # noqa: E731
+            presence = [(ts, unavailable(v, v != "away")) for ts, v in t["bed"]]
+            asleep = [(ts, unavailable(v, v == "asleep")) for ts, v in t["bed"]]
+            out[mat] = sc.Shown(sc.Timeline(presence), sc.Timeline(), sc.Timeline(asleep))
+        return out
+
 
 def run_replay(
     engine: Engine,
     export: dict[str, Any],
     prefixes: dict[str, str],
     horizon: float,
-) -> tuple[dict[str, sc.Shown], dict[str, Any]]:
+) -> tuple[dict[str, sc.Shown], dict[str, Any], dict[str, sc.Shown] | None]:
+    """Replay the hub; returns the baseline entities, the info, and the Bed state sensor (None for an engine without it)."""
     nights = sc.load_nights(export)
     mats = list(prefixes)
     log = parse_hub_log(export)
@@ -405,7 +433,7 @@ def run_replay(
     push = {m: push_from(export, prefixes[m]) for m in mats}
     hub = HubModel(engine, mats, push, {m: silent_intervals(export, prefixes[m], horizon) for m in mats})
     if first_row is None:
-        return hub.shown(), info
+        return hub.shown(), info, hub.bed_shown()
     phase = (log.start or 0.0) % 60.0
     t_start = first_row - 600
     next_tick = t_start - t_start % 60 + phase
@@ -437,7 +465,7 @@ def run_replay(
             i += 1
         hub.record()
     info["start"] = t_start
-    return hub.shown(), info
+    return hub.shown(), info, hub.bed_shown()
 
 
 # =========================================================================================
@@ -537,7 +565,7 @@ def replay_report(
     since: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     engine = load_engine(engine_root)
-    rep_shown, info = run_replay(engine, export, prefixes, horizon)
+    rep_shown, info, bed_shown = run_replay(engine, export, prefixes, horizon)
     window = tuple(info["log_window"])
     scores, rep_truths = sc.run_score(export, notes, rep_shown, horizon)
     start = info.get("start", 0)
@@ -548,8 +576,15 @@ def replay_report(
     view = {m: (sc.since_view(s, since) if since else s) for m, s in scores.items()}
     out.append(sc.format_scorecard(view, rep_truths, off, title + (f", since {sc.local(since, off)}" if since else ""), full=False))
     out.append("")
-    out.append("== Replay agreement with Home Assistant (minute by minute, shown state) ==")
     result: dict[str, Any] = {"info": {k: v for k, v in info.items() if k != "log_window"}, "agreement": {}, "scores": {m: sc.mat_summary(s) for m, s in view.items()}}
+    if bed_shown:
+        # The Bed state sensor, scored like the entities: in bed = anything but "away", asleep = "asleep".
+        bed_scores, _ = sc.run_score(export, notes, bed_shown, horizon)
+        bed_view = {m: (sc.since_view(s, since) if since else s) for m, s in bed_scores.items()}
+        out.append(sc.format_scorecard(bed_view, rep_truths, off, "What the replayed Bed state sensor shows" + (f", since {sc.local(since, off)}" if since else ""), full=False, causes=False))
+        out.append("")
+        result["bed_scores"] = {m: sc.mat_summary(s) for m, s in bed_view.items()}
+    out.append("== Replay agreement with Home Assistant (minute by minute, shown state) ==")
     unavailable = {
         mat: [datetime.fromisoformat(t).timestamp() for t, s in export["ha_history"].get(f"binary_sensor.{prefixes[mat]}_in_bed", []) if s == sc.UNAVAILABLE]
         for mat in prefixes

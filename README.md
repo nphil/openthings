@@ -65,6 +65,7 @@
   - Standalone mats keep individual separate-bed placement (`single`).
 - **Sleep State, Health and Detail Sensors**:
   - **Instant sleep detection (firmware `v105`)**: `Likely asleep` changes the minute the mat decides you fell asleep or woke; `Asleep` confirms it after 10 minutes and is the one to use in automations. Older firmware reports sleep about 40 minutes late.
+  - **`Bed state`** (one sensor per mat): `away`, `awake in bed` or `asleep`, from that mat's own data only. It reads `asleep` 3 minutes after the mat says you fell asleep (`Asleep` waits 10), says `awake in bed` whenever the evidence is missing or the mat is reading your partner, and keeps the same presence as `In bed`. Prefer it over `In bed` plus `Asleep` when you need one answer per sleeper; the older entities stay as they were.
   - Heart rate, breathing rate, HRV, snoring, apnea-hypopnea index, AFib probability (a screening hint, not a diagnosis), Sleep and Recovery scores, and mat pressure in mmHg.
   - **Detailed night data** (optional switch per mat): the mat's own stage confidence, snoring intensity and limb movements.
   - **Experimental**: a live heart rate and breathing view (not yet checked against a pulse reading), and opt-in snoring clips (hub and card ready; the firmware recorder is still under test, see [Firmware Status](docs/ONBOARDING.md#firmware-status)).

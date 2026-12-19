@@ -47,6 +47,21 @@ def _ts_to_dt(ts: float | int | None) -> datetime | None:
     return datetime.fromtimestamp(float(ts), tz=timezone.utc)
 
 
+def _bed_state(dev: OpenThingsDevice, snap: dict[str, Any]) -> str | None:
+    """Bed state, unknown (not away) until the mat has been seen once."""
+    if dev.last_seen == 0 and not dev.engine.nights and dev.engine.last_presence_ts == 0:
+        return None
+    return snap.get("bed_state")
+
+
+def _bed_state_attrs(_dev: OpenThingsDevice, snap: dict[str, Any]) -> dict[str, Any]:
+    since = _ts_to_dt(snap.get("bed_state_since_ts"))
+    return {
+        "since": since.isoformat() if since else None,
+        "reason": snap.get("bed_state_reason"),
+    }
+
+
 WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
     OpenThingsSensorDescription(
         key="sleep_score",
@@ -83,6 +98,18 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         numeric=False,
         expires_when_stale=True,
         value_fn=lambda _d, s: s.get("sleep_stage"),
+    ),
+    OpenThingsSensorDescription(
+        key="bed_state",
+        name="Bed state",
+        device_class=SensorDeviceClass.ENUM,
+        options=["away", "awake_in_bed", "asleep"],
+        translation_key="bed_state",
+        icon="mdi:bed-clock",
+        numeric=False,
+        expires_when_stale=True,
+        value_fn=_bed_state,
+        attrs_fn=_bed_state_attrs,
     ),
     OpenThingsSensorDescription(
         key="total_sleep_time",

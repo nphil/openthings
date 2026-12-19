@@ -85,6 +85,9 @@ SLEEP_PUSH_MIN_FIRMWARE = 105
 ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
 AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
 BED_ENTRY_SETTLE_S = 120  # an asleep push this soon after getting into bed is ignored
+# Bed state sensor (see docs/ARCHITECTURE.md, "Bed state").
+BED_ASLEEP_CONFIRM_S = 180  # push must say asleep this long before "asleep"
+BED_ROWS = 5  # firmware without the push: this many newest minute rows in one state decide
 # An empty minute row this soon after an in-bed event does not end the stay: the
 # mat's own (Withings) presence agrees about 2 min after the fast in-bed event, and
 # the minutes in between are uploaded as empty.
