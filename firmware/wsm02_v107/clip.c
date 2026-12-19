@@ -105,6 +105,24 @@ typedef int (*parse_fn_t)(const void *, int32_t *);
 #define CALL_POST_BIN(t, r, cb, ctx) (((post_bin_fn_t)0x31a0du)((t), (r), (cb), (ctx)))
 #define CALL_PARSE(r, s) (((parse_fn_t)0x31505u)((r), (s)))
 
+#ifdef YOW_V112
+/* SipHash lives here (not in the extension) in the 112 image: the hole copy serves the extension too. */
+#define LIVE_NOINLINE static __attribute__((used, noinline))
+#include "v104_prim.h"
+#include "admin_v112.h"
+
+enum {
+    V112_REPORT_BYTES = 20,
+    V112_REPORT_TRIES = 3
+};
+
+typedef struct {
+    uint8_t body[V112_REPORT_BYTES];
+    uint32_t sent;
+    uint8_t resp[CLIP_RESP_BYTES];
+} v112_report_t;
+#endif
+
 static const int16_t step_tab[89] = {
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
     50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
@@ -422,6 +440,58 @@ CLIP_FN int yow_clip_body(uint8_t *dst, uint32_t max, void *ctx) {
     return (int)n;
 }
 
+#ifdef YOW_V112
+CLIP_FN int yow_v112_body(uint8_t *dst, uint32_t max, void *ctx) {
+    v112_report_t *r = (v112_report_t *)ctx;
+    uint32_t n = (uint32_t)V112_REPORT_BYTES - r->sent;
+    if (n > max) {
+        n = max;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        dst[i] = r->body[r->sent + i];
+    }
+    r->sent += n;
+    return (int)n;
+}
+
+/* Reports the outcome of a re-key to the hub as one small upload of the stock binary uploader (type 9, like
+ * a clip, but the magic is YRKS): 'YRKS', 1, outcome, 0, 0, u32 time of the proof taken, u64 SipHash-2-4 tag
+ * under the live key over the first 12 bytes. Tried at most V112_REPORT_TRIES times per outcome; the hub
+ * repeating the header starts a new outcome. */
+CLIP_FN static void v112_report(volatile yow_state_t *st) {
+    if (st->rk_rep == 0u || st->rk_tries >= V112_REPORT_TRIES || st->has_live_key == 0u) {
+        return;
+    }
+    v112_report_t *r = (v112_report_t *)CALL_MALLOC(sizeof(v112_report_t));
+    if (r == 0) {
+        return;
+    }
+    uint8_t key[16];
+    for (uint32_t i = 0; i < 16u; i++) {
+        key[i] = st->live_key[i];
+    }
+    r->body[0] = 'Y';
+    r->body[1] = 'R';
+    r->body[2] = 'K';
+    r->body[3] = 'S';
+    r->body[4] = 1u;
+    r->body[5] = st->rk_rep;
+    r->body[6] = 0u;
+    r->body[7] = 0u;
+    v104_wr_u32(r->body + 8, st->rk_ts);
+    v104_wr_u64(r->body + 12, v104_siphash24(key, r->body, 12u));
+    r->sent = 0u;
+    r->resp[0] = 0u;
+    st->rk_tries++;
+    int32_t status = -1;
+    int rc = CALL_POST_BIN(CLIP_UPLOAD_TYPE, r->resp, yow_v112_body, r);
+    if (rc == 0 && CALL_PARSE(r->resp, &status) == 0 && status == 0) {
+        st->rk_rep = 0u;
+    }
+    CALL_FREE(r);
+}
+#endif
+
 CLIP_FN void yow_clip_sync(void) {
     volatile yow_state_t *const st = YOW_STATE;
     if (st->magic != Y101_MAGIC) {
@@ -429,6 +499,9 @@ CLIP_FN void yow_clip_sync(void) {
     }
     clip_load_nv(st);
     yow_clip_flush();
+#ifdef YOW_V112
+    v112_report(st);
+#endif
     clip_t *c = (clip_t *)st->clip_buf;
     if (c == 0 || c->state != ST_READY) {
         return;

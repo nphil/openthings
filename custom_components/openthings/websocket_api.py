@@ -66,6 +66,7 @@ from .onboarding import (
     OpenThingsOnboardingManager,
     async_find_local_firmware,
 )
+from .rekey import RekeyError
 from .support_report import NEW_ISSUE_URL, REPORT_LOG, build_support_report, install_report_log
 from .wifi_change import (
     BLE_WAKE_WAIT_S,
@@ -639,6 +640,32 @@ async def ws_change_wifi(
         connection.send_error(msg["id"], err.code, " ".join(part for part in (err.message, err.hint) if part))
         return
     connection.send_result(msg["id"], job)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/rekey_bluetooth",
+        vol.Required("mac"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_rekey_bluetooth(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Change a mat's Bluetooth key over its next check-ins (firmware 112+). Never returns the key."""
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    try:
+        status = hub.rekey.request(msg["mac"], "admin_request")
+    except RekeyError as err:
+        connection.send_error(msg["id"], err.code, err.message)
+        return
+    connection.send_result(msg["id"], status)
 
 
 @websocket_api.require_admin
@@ -1615,6 +1642,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_ble_configure_wifi,
         ws_change_wifi,
         ws_change_wifi_status,
+        ws_rekey_bluetooth,
         ws_ble_configure_target,
         ws_ble_flash_firmware,
         ws_onboarding_discover,

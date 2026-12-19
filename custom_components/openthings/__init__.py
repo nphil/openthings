@@ -14,6 +14,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 
 from .ble_ota import (
@@ -50,6 +51,7 @@ from .importers import (
     async_import_from_ha_withings,
 )
 from .onboarding import OpenThingsFirmwareUploadView, async_find_local_firmware
+from .rekey import RekeyError
 from .websocket_api import ONBOARDING_MANAGER_KEY, async_register_websocket_api
 
 _LOGGER = logging.getLogger(__name__)
@@ -343,6 +345,21 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 vol.Required("command"): vol.In(["reboot", "ble", "live"]),
             }
         ),
+    )
+
+    async def handle_rekey_bluetooth(call: ServiceCall) -> None:
+        hub = _get_hub(hass)
+        try:
+            hub.rekey.request(call.data["mac"], "admin_request")
+        except RekeyError as err:
+            raise HomeAssistantError(err.message) from err
+
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "rekey_bluetooth",
+        handle_rekey_bluetooth,
+        schema=vol.Schema({vol.Required("mac"): str}),
     )
     hass.services.async_register(
         DOMAIN,

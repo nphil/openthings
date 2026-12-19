@@ -19,7 +19,8 @@ import time
 from typing import Any
 
 from .ble_ota import async_change_wifi
-from .const import MODEL_WSM02, normalize_mac
+from .calibration import OP_BLE_WAKE
+from .const import BLE_UDP_WAKE_MIN_FIRMWARE, MODEL_WSM02, normalize_mac
 from .onboarding import _format_owner_host, classify_onboarding_error
 
 _LOGGER = logging.getLogger(__name__)
@@ -28,10 +29,17 @@ CHECKIN_WAIT_S = 180.0  # how long the mat gets to check in again from its new n
 # A set-up mat listens on Bluetooth only for about a minute after it powers on or after it
 # gets the `ble` command, which reaches it at its next check-in (every few minutes while the
 # bed is empty). So a Bluetooth step first queues `ble` and then waits this long for the mat.
+# A mat on firmware 112 or newer also gets one signed UDP packet that starts the window within
+# seconds; `ble` stays queued as the fallback.
 BLE_WAKE_WAIT_S = 300
 WAKE_LABEL = (
     "Waking the mat's Bluetooth. It answers at its next check-in, usually within 4 minutes. "
     "To skip the wait, unplug the mat's power for 3 seconds and plug it back in"
+)
+WAKE_LABEL_INSTANT = (
+    "Waking the mat's Bluetooth. It usually answers within about 10 seconds. If it does not, it "
+    "answers at its next check-in, within 4 minutes. To skip the wait, unplug the mat's power for "
+    "3 seconds and plug it back in"
 )
 WAKE_HINT = (
     "The mat did not turn on Bluetooth within 5 minutes. Unplug the mat's power for 3 seconds, "
@@ -40,9 +48,31 @@ WAKE_HINT = (
 )
 
 
-def wake_for_bluetooth(hub: Any, mac: str) -> None:
-    """Ask the mat to turn on Bluetooth at its next check-in."""
+def can_wake_instantly(hub: Any, mac: str) -> bool:
+    """Whether a UDP wake would be sent: firmware 112+, a known address, and an empty bed."""
+    norm = normalize_mac(mac)
+    dev = hub.devices.get(norm)
+    return bool(
+        dev is not None
+        and dev.model == MODEL_WSM02
+        and dev.secret
+        and dev.last_ip
+        and (dev.firmware_version or 0) >= BLE_UDP_WAKE_MIN_FIRMWARE
+        and not bed_occupied(hub, norm)
+    )
+
+
+def wake_for_bluetooth(hub: Any, mac: str) -> bool:
+    """Turn the mat's Bluetooth on: now by UDP if it can, and at its next check-in as the fallback.
+
+    The `ble` command is always queued. Returns whether the UDP wake packet was sent (the
+    mat then answers within seconds; the card's waiting text depends on it).
+    """
     hub.queue_device_command(mac, "ble")
+    if not can_wake_instantly(hub, mac):
+        return False
+    _seq, sent = hub._send_udp_control(normalize_mac(mac), op=OP_BLE_WAKE)
+    return bool(sent)
 
 
 def clear_wake(hub: Any, mac: str) -> None:
@@ -194,7 +224,8 @@ class WifiChangeManager:
         job = WifiChangeJob(mac=norm, stage="waking", label=WAKE_LABEL)
         job.deadline_at = time.time() + BLE_WAKE_WAIT_S
         self._jobs[norm] = job
-        wake_for_bluetooth(hub, norm)
+        if wake_for_bluetooth(hub, norm):
+            job.label = WAKE_LABEL_INSTANT
         _LOGGER.info("Wi-Fi change for mat %s started", norm)
         self._tasks[norm] = self.hass.async_create_task(
             self._run(job, hub, dev, ssid, password, preferred_source)

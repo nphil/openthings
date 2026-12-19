@@ -647,7 +647,13 @@ export class OpenThingsSleepCard extends HTMLElement {
   _wifiScanHtml() {
     const s = Math.max(0, Math.round((Date.now() - (this._wifi.scanStarted || Date.now())) / 1000));
     const clock = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-    return `Waking the mat's Bluetooth (${clock}). It answers at its next check-in, usually within 4 minutes. To skip the wait, unplug the mat's power for 3 seconds and plug it back in.`;
+    // A mat on firmware 112+ with an empty bed gets a wake packet and answers within seconds.
+    const dev = this._deviceList?.devices?.find((d) => d.mac === this._wifi.mac);
+    const instant = Number(dev?.firmware_version ?? 0) >= 112 && !this._wifiBedOccupied(this._wifi.mac);
+    const answer = instant
+      ? "It usually answers within about 10 seconds. If it does not, it answers at its next check-in, within 4 minutes."
+      : "It answers at its next check-in, usually within 4 minutes.";
+    return `Waking the mat's Bluetooth (${clock}). ${answer} To skip the wait, unplug the mat's power for 3 seconds and plug it back in.`;
   }
 
   async _wifiStart() {

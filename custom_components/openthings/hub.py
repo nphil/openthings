@@ -88,6 +88,7 @@ from .sleep_engine import (
     _opt_int,
     compute_withings_score,
 )
+from .rekey import REPORT_MAGIC as REKEY_REPORT_MAGIC, RekeyManager
 from .storage import DebugStreamStore, MatReportStore, RedundantSleepStore, build_sleep_export
 from .snore_clips import (
     KEEP_SECONDS as CLIP_KEEP_SECONDS,
@@ -359,6 +360,10 @@ class OpenThingsHub:
         # One-shot `clips_on` / `clips_off` per mat; kept apart from `_pending_cmds` so it
         # never replaces (or is replaced by) reboot/ble/live. Delivered on the next response.
         self._pending_clips: dict[str, str] = {}
+        # Mats this run has already given the live key to; a Bluetooth key change is offered
+        # only after that, because the mat checks its proof under the live key.
+        self._live_key_sent: set[str] = set()
+        self.rekey = RekeyManager(self)
         self._wifi_ota: dict[str, dict[str, Any]] = {}
         # MACs whose hardware settings changed since their last session (in-memory only).
         self._settings_refresh: set[str] = set()
@@ -1615,10 +1620,16 @@ class OpenThingsHub:
         if cmd:
             headers["X-Yow-Cmd"] = cmd
             _LOGGER.info("Dispatched remote command mac=%s cmd=%s", dev.mac, cmd)
+        if dev.model == MODEL_WSM02 and dev.secret:
+            # Before this response's own live key: the mat verifies the proof under a key it holds.
+            kl = self.rekey.header_for(dev, dev.mac in self._live_key_sent)
+            if kl:
+                headers["X-Yow-Kl"] = kl
         if (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
             target_ip = self._resolve_target_ipv4(request)
             if target_ip:
                 headers["X-Yow-Live-Key"] = derive_live_key(dev.mac, dev.secret).hex()
+                self._live_key_sent.add(dev.mac)
                 headers["X-Yow-Live-Target"] = f"{target_ip}:{self.bound_udp_port}"
                 watch = self._live_watch.get(dev.mac)
                 if cmd == "live" and watch is not None:
@@ -2073,6 +2084,7 @@ class OpenThingsHub:
 
     async def async_start(self) -> None:
         await self.async_load_storage()
+        await self.rekey.async_load()
         await self._load_debug_rows()
         await self._load_mat_reports()
         await self._load_snore_clips()
@@ -2178,6 +2190,7 @@ class OpenThingsHub:
             self._udp_transport = None
             self._udp_protocol = None
         await self.async_save_storage()
+        await self.rekey.async_flush()
         if self._runner is not None:
             await self._runner.cleanup()
         self._runner = None
@@ -2495,6 +2508,8 @@ class OpenThingsHub:
         body = await request.read()
         if mtype == 9 and body[:4] == CLIP_MAGIC:
             await self._handle_clip_upload(dev, body)
+        elif mtype == 9 and body[:4] == REKEY_REPORT_MAGIC:
+            self.rekey.handle_report(dev, body)
         elif (
             mtype == 4
             and dev.hardware_settings.get("debug_streams", False)

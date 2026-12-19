@@ -20,6 +20,7 @@ from .const import (
     WPP_CHAR_UUIDS,
     normalize_mac,
 )
+from .rekey import note_auth_rejected
 
 try:
     from homeassistant.components import bluetooth
@@ -60,6 +61,25 @@ class BleAuthRequiredError(RuntimeError):
         self.source = source
         self.rssi = rssi
         super().__init__(f"Device {address} requires BLE pairing secret (kl_secret)")
+
+
+class BleAuthRejectedError(RuntimeError):
+    """The mat answered the WPP login with auth error -6: it holds a different Bluetooth key."""
+
+    def __init__(self, address: str, detail: str) -> None:
+        self.address = address
+        super().__init__(detail)
+
+
+# The mat's reply to a wrong key: WPP error 0x0100 whose payload ends with the login command
+# (0x0128) and the code -6 (0xfffffffa).
+_AUTH_REJECTED_TAIL = "0128fffffffa"
+
+
+def is_wpp_auth_rejected(err: BaseException) -> bool:
+    """Whether an error is the mat rejecting the Bluetooth key (WPP error -6 on the login)."""
+    text = str(err).replace(" ", "").lower()
+    return text.startswith("wpperror0x0100:") and text.endswith(_AUTH_REJECTED_TAIL)
 
 
 class BleChannelNotFoundError(RuntimeError):
@@ -1013,6 +1033,8 @@ async def _connect_and_auth(
             )
             return client, stream, adv_dict, probe_reply
         except Exception as err:  # noqa: BLE001
+            if is_wpp_auth_rejected(err):
+                err = BleAuthRejectedError(addr, str(err))
             last_err = err
             src = adv_dict.get("source")
             _LOGGER.warning(
@@ -1043,6 +1065,10 @@ async def _connect_and_auth(
                         await asyncio.wait_for(client.disconnect(), timeout=4.0)
                     except Exception:  # noqa: BLE001
                         pass
+            if isinstance(err, BleAuthRejectedError):
+                # A mat on firmware 112+ takes a new key over its check-in; queue that change.
+                note_auth_rejected(hass, addr, clean_secret)
+                raise err
             if isinstance(err, BleAuthRequiredError) or "mutual auth" in str(err).lower():
                 raise
             if attempt == 1:

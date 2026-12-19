@@ -5,7 +5,7 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, "108": 108, "109": 109, "110": 110, "111": 111}
+VERSIONS = {"v106": 106, "107t": 107, "108": 108, "109": 109, "110": 110, "111": 111, "112": 112}
 BOOTLOADER = 6
 
 APP_FILE = 0x84
@@ -129,9 +129,14 @@ STUB_BYTES = bytes.fromhex("00207047")  # movs r0,#0 ; bx lr  (handler stub: doe
 CM_SYNC_HOOK_VA = 0x1A8AC  # bl 0x1F3A0 (copy debug mask) right after the session started
 CM_SYNC_HOOK_STOCK = "04f078fd"
 CLIP_HEAP_MARGIN = 4096  # free heap kept on top of the sync reserve when a clip block is allocated (see clip.c)
-PRESENCE_V111 = ("111",)  # variants with the weight-based presence exit (presence_v111.h, linked into the holes with clip.c)
+PRESENCE_V111 = ("111", "112")  # variants with the weight-based presence exit (presence_v111.h, linked into the holes with clip.c)
 PRESENCE_V111_SYMBOLS = ("yow_v111_idle_track", "yow_v111_alive", "yow_v111_stay_begin", "yow_v111_stay_tick", "yow_v111_stay_end", "yow_v111_no_pulse")
-CLIP_SHIFTS = {"109": 8, "110": 5, "111": 5}  # per variant: right shift from 24-bit samples to 16-bit before ADPCM (8 was far too quiet for snoring)
+CLIP_SHIFTS = {"109": 8, "110": 5, "111": 5, "112": 5}  # per variant: right shift from 24-bit samples to 16-bit before ADPCM (8 was far too quiet for snoring)
+
+# v112: instant Bluetooth wake over UDP (op 6) and the re-key header, in admin_v112.h (linked into the holes with clip.c).
+V112 = ("112",)
+V112_SYMBOLS = ("yow_v112_header", "yow_v112_wake", "yow_v112_apply", "v104_siphash24")
+STATE_RESERVE_V112 = 0xD8  # the 112 state slot holds the staged re-key (see yow_state.h)
 
 PATCHES = {
     0x3630E: ("40f08180", "00bf00bf"),
@@ -157,6 +162,19 @@ PATCHES = {
     # Allow BLE SMP pairing during remote cmd=ble too (WPP 0x0128 kl_secret auth stays enforced)
     0x167E0: ("10b5f7f7", "00207047"),
 }
+
+
+def patches_for(variant):
+    """PATCHES with the four state-slot words sized for this variant (112 has a larger slot)."""
+    patches = dict(PATCHES)
+    if variant in V112:
+        end = YOW_STATE_ADDR + STATE_RESERVE_V112
+        word = lambda value: value.to_bytes(4, "little").hex()
+        patches[YOW_EBSS_PTR_VA] = (PATCHES[YOW_EBSS_PTR_VA][0], word(end - 4))
+        patches[YOW_HEAP_DESC_VA] = (PATCHES[YOW_HEAP_DESC_VA][0], word(end) + word(0x20000000 - end))
+        patches[YOW_DUMP_LOW1_VA] = (PATCHES[YOW_DUMP_LOW1_VA][0], word(end))
+        patches[YOW_DUMP_LOW2_VA] = (PATCHES[YOW_DUMP_LOW2_VA][0], word(end))
+    return patches
 
 SIGNATURE_SCHEMES = bytes.fromhex(
     "0403 0503 0603 0804 0805 0806 0809 080a 080b 0401 0501 0601 0807"

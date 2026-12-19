@@ -5,7 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef YOW_V112
+/* A new magic, so the first start after the update clears the larger slot instead of reading old heap bytes. */
+enum { Y101_MAGIC = 0x32313159u };       /* 'Y','1','1','2' */
+#else
 enum { Y101_MAGIC = 0x31303159u };       /* 'Y','1','0','1' */
+#endif
 enum { YOW_CALIB_MAGIC = 0x32414359u };  /* 'Y','C','A','2' */
 enum { YOW_CALIB_ITEM = 0x1F2u };
 enum { YOW_LIVE_UDP_PORT = 8446u };
@@ -112,6 +117,17 @@ typedef struct {
 #else
     union { uint16_t clip_pad; uint8_t partial_hi; };
 #endif
+#ifdef YOW_V112
+    /* v112: the Bluetooth key sent over the encrypted check-in, after its proof was verified, waits here until
+     * the sync is over (then yow_v112_apply writes it); rk_ts is the newest proof time accepted since boot;
+     * rk_rep is the outcome still to report to the hub (0 = nothing, else a V112_RK_* code). */
+    uint8_t rk_key[16];
+    uint32_t rk_ts;
+    uint8_t rk_dirty;
+    uint8_t rk_rep;
+    uint8_t rk_tries; /* uploads of the outcome report tried so far */
+    uint8_t rk_pad;
+#endif
 } yow_state_t;
 
 typedef struct {
@@ -126,10 +142,15 @@ typedef struct {
     uint32_t checksum;
 } yow_calib_nv_t;
 
+#ifdef YOW_V112
+_Static_assert(sizeof(yow_state_t) == 0xD8, "v112 uses the whole 216-byte slot");
+_Static_assert(offsetof(yow_state_t, rk_key) == 192, "v112 fields follow the v111 slot");
+#else
 _Static_assert(sizeof(yow_state_t) <= 0xC0, "yow_state_t exceeds 192-byte slot");
+_Static_assert(sizeof(yow_state_t) == 0xC0, "v107 uses the whole 192-byte slot");
+#endif
 _Static_assert(offsetof(yow_state_t, pending_cmd) == 35, "pending_cmd offset mismatch");
 _Static_assert(offsetof(yow_state_t, sleep_sent) == 166, "sleep_sent must replace the v104 reserved_pad low byte");
-_Static_assert(sizeof(yow_state_t) == 0xC0, "v107 uses the whole 192-byte slot");
 #ifdef YOW_CLIP
 _Static_assert(offsetof(yow_state_t, idle_last8) == 24, "idle_last8 replaces last_delta_p");
 _Static_assert(offsetof(yow_state_t, clip_dropped) == 190, "clip_dropped replaces clip_pad");

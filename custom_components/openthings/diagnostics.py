@@ -60,6 +60,7 @@ async def async_get_config_entry_diagnostics(
                     "bed_side": dev.bed_side,
                     "has_secret": bool(dev.secret),
                     "has_kl_secret": bool(dev.kl_secret),
+                    "bluetooth_key_change": hub.rekey.status(dev.mac),
                     "firmware_version": dev.firmware_version,
                     "last_seen": dev.last_seen,
                     "last_ip": dev.last_ip,

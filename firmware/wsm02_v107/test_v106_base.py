@@ -173,7 +173,15 @@ void host_reset(void) {
     host_reset_live();
 }
 
+uint8_t host_kl_item[34];
+int host_kl_item_valid = 0;
+int host_kl_set_calls = 0;
+int host_kl_set_rc = 0;
 int host_db_get(uint16_t id, void *buf, uint16_t len) {
+    if (id == 0x79 && host_kl_item_valid && len == 34) {
+        memcpy(buf, host_kl_item, 34);
+        return 0;
+    }
     if (id == 0x117 && len >= 1 && host_db_rc == 0) {
         *(uint8_t *)buf = host_db_sp;
         return 0;
@@ -186,6 +194,14 @@ int host_db_get(uint16_t id, void *buf, uint16_t len) {
 }
 
 int host_db_set(uint16_t id, const void *buf, uint16_t len) {
+    if (id == 0x79) {
+        host_kl_set_calls++;
+        if (host_kl_set_rc == 0 && len == 34) {
+            memcpy(host_kl_item, buf, 34);
+            host_kl_item_valid = 1;
+        }
+        return host_kl_set_rc;
+    }
     if (id == YOW_CALIB_ITEM && len == sizeof(host_nv_calib)) {
         memcpy(&host_nv_calib, buf, sizeof(host_nv_calib));
         host_nv_calib_valid = 1;
@@ -314,6 +330,8 @@ void host_event_post(const void *ev) {
     host_ev_count++;
 }
 uint32_t host_sync_tick(void) { return 0x77u; }
+uint32_t host_epoch_now = 1700000000u;
+uint32_t host_epoch(void) { return host_epoch_now; }
 void host_sync_push(uint32_t a, uint32_t t, uint32_t c) {
     if (a == 5 && t == 0x77u && c == 0xFFFFFFFFu) host_sync_count++;
 }
@@ -437,6 +455,26 @@ uint8_t sim_get_cal_enabled(void) { return host_yow_state.cal_enabled; }
 uint8_t sim_get_live_active(void) { return host_yow_state.live_active; }
 uint32_t sim_get_cal_empty_p_dc(void) { return (uint32_t)host_yow_state.cal_empty_p_dc; }
 void sim_flush_nv(void) { v104_nv_flush_if_dirty(); }
+#ifdef YOW_V112
+void sim_set_epoch(uint32_t t) { host_epoch_now = t; }
+void sim_set_live_key(const uint8_t *key) { memcpy(host_yow_state.live_key, key, 16); host_yow_state.has_live_key = 1; }
+void sim_v112_header(const char *s, uint32_t len) { yow_v112_header((const uint8_t *)s, len); }
+void sim_v112_apply(void) { yow_v112_apply(); }
+void sim_v112_wake(void) { yow_v112_wake(); }
+uint8_t sim_rk_dirty(void) { return host_yow_state.rk_dirty; }
+uint8_t sim_rk_rep(void) { return host_yow_state.rk_rep; }
+uint32_t sim_rk_ts(void) { return host_yow_state.rk_ts; }
+void sim_rk_key(uint8_t *out) { memcpy(out, host_yow_state.rk_key, 16); }
+void sim_kl_reset(int valid, const char *cur, int set_rc) {
+    host_kl_item_valid = valid;
+    host_kl_set_calls = 0;
+    host_kl_set_rc = set_rc;
+    memset(host_kl_item, 0, sizeof(host_kl_item));
+    if (valid) memcpy(host_kl_item, cur, 32);
+}
+int sim_kl_set_calls(void) { return host_kl_set_calls; }
+void sim_kl_item(uint8_t *out) { memcpy(out, host_kl_item, 34); }
+#endif
 void sim_apply_pending_key(void) { v104_apply_pending_key(); }
 """
 
@@ -592,6 +630,11 @@ class TestWsm02V101(unittest.TestCase):
     VARIANT = "v106"
     BODY_TAIL = ""  # extra keys an image variant appends to the asleep/awake body (v108: idle heap)
 
+    @property
+    def MAGIC(self):
+        """State magic of this image variant (112 has its own, see yow_state.h)."""
+        return 0x32313159 if self.VARIANT in C.V112 else 0x31303159
+
     @classmethod
     def setUpClass(cls):
         cls.stock = read_pinned(STOCK_PATH) if STOCK_PATH.is_file() else None
@@ -623,8 +666,9 @@ class TestWsm02V101(unittest.TestCase):
         heap_start, heap_size = struct.unpack_from("<II", self.image, C.app_offset(C.YOW_HEAP_DESC_VA))
         dump1 = struct.unpack_from("<I", self.image, C.app_offset(C.YOW_DUMP_LOW1_VA))[0]
         dump2 = struct.unpack_from("<I", self.image, C.app_offset(C.YOW_DUMP_LOW2_VA))[0]
-        self.assertEqual(ebss, 0x1FFF5D24)
-        self.assertEqual(heap_start, 0x1FFF5D28)
+        slot_end = C.YOW_STATE_ADDR + (C.STATE_RESERVE_V112 if self.VARIANT in C.V112 else C.YOW_STATE_RESERVE)
+        self.assertEqual(ebss, slot_end - 4)
+        self.assertEqual(heap_start, slot_end)
         self.assertEqual(heap_start + heap_size, 0x20000000)
         self.assertEqual(dump1, heap_start)
         self.assertEqual(dump2, heap_start)
@@ -1070,7 +1114,7 @@ class TestWsm02V101(unittest.TestCase):
         ):
             am4 = AppMachine(self.image)
             u4 = am4.uc
-            u4.mem_write(0x1FFF5C68, struct.pack("<I", 0x31303159))
+            u4.mem_write(0x1FFF5C68, struct.pack("<I", self.MAGIC))
             u4.mem_write(0x1FFF5C68 + 35, b"\x00")
             u4.mem_write(0x20003000, struct.pack("<I", 0x20003100))
             parsed_calls = []
@@ -1427,7 +1471,7 @@ class TestWsm02V101(unittest.TestCase):
         )
         am = AppMachine(self.image)
         u = am.uc
-        u.mem_write(0x1FFF5C68, struct.pack("<I", 0x31303159))
+        u.mem_write(0x1FFF5C68, struct.pack("<I", self.MAGIC))
         u.mem_write(0x20003000, struct.pack("<I", 0x20003100))
         def _ret(v):
             u.reg_write(UC_ARM_REG_R0, v & 0xFFFFFFFF)
@@ -1454,7 +1498,7 @@ class TestWsm02V101(unittest.TestCase):
         # 2. Verify compiled ARM Thumb v104_udp_init_cb -> v104_udp_recv_cb -> PBUF_TRANSPORT(0x54) -> SipHash
         am2 = AppMachine(self.image)
         u2 = am2.uc
-        u2.mem_write(0x1FFF5C68, struct.pack("<I", 0x31303159))
+        u2.mem_write(0x1FFF5C68, struct.pack("<I", self.MAGIC))
         u2.mem_write(0x1FFF5C68 + 132, bytes.fromhex(key_hex.decode()))
         u2.mem_write(0x1FFF5C68 + 125, b"\x01")  # has_live_key=1
         u2.mem_write(0x1FFF4694, b"\x04")        # WIFIM_STATE=4
@@ -1622,7 +1666,7 @@ class TestWsm02V101(unittest.TestCase):
         if self.image is None:
             self.skipTest("Set WSM02_STOCK_PATH to wsm02_6201_stock.bin to run binary image tests")
         am = AppMachine(self.image)
-        am.uc.mem_write(0x1FFF5C68, struct.pack("<I", 0x31303159) + bytes([1]))
+        am.uc.mem_write(0x1FFF5C68, struct.pack("<I", self.MAGIC) + bytes([1]))
         am.uc.mem_write(C.ASLEEP_PROBA_ADDR, struct.pack("<I", 0x12340000 | 744))
         am.uc.mem_write(C.WOKEUP_PROBA_ADDR, struct.pack("<I", 301))
         posts, pushes, logs = [], [], []
@@ -1729,7 +1773,7 @@ class TestWsm02V101(unittest.TestCase):
 
         def run(etype, word, mic=(0, 0)):
             am = AppMachine(self.image)
-            am.uc.mem_write(0x1FFF5C68, struct.pack("<I", 0x31303159))
+            am.uc.mem_write(0x1FFF5C68, struct.pack("<I", self.MAGIC))
             am.uc.mem_write(C.HEAP_FREE_ADDR, struct.pack("<I", 61234))
             am.uc.mem_write(C.HEAP_MIN_ADDR, struct.pack("<I", 40120))
             ev, buf = 0x1FFF9000, 0x1FFF9100

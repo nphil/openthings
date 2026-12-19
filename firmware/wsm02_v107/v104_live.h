@@ -28,91 +28,28 @@ enum {
     V104_OP_CAPTURE_BASELINE = 3u,
     V104_OP_SET_CALIB = 4u,
     V104_OP_RESET_CALIB = 5u,
+    V104_OP_BLE_WAKE = 6u, /* v112: start the Bluetooth window now (bed empty only), see admin_v112.h */
 };
+
+#ifdef YOW_V112
+/* v112 hole code (admin_v112.h; in the host test build the same file is included by v101_features.c). */
+extern void yow_v112_wake(void);
+extern void yow_v112_apply(void);
+extern void yow_v112_header(const uint8_t *s, uint32_t len);
+#endif
 
 enum {
     V104_CTRL_MAGIC = 0x314C544Fu, /* 'O','T','L','1' */
     V104_TELEM_MAGIC = 0x3154544Fu /* 'O','T','T','1' */
 };
 
-static inline uint32_t v104_rd_u32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static inline uint16_t v104_rd_u16(const uint8_t *p) {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static inline uint64_t v104_rd_u64(const uint8_t *p) {
-    return (uint64_t)v104_rd_u32(p) | ((uint64_t)v104_rd_u32(p + 4) << 32);
-}
-
-static inline void v104_wr_u16(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)(v >> 8);
-}
-
-static inline void v104_wr_u32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-
-static inline void v104_wr_u64(uint8_t *p, uint64_t v) {
-    v104_wr_u32(p, (uint32_t)(v & 0xFFFFFFFFu));
-    v104_wr_u32(p + 4, (uint32_t)(v >> 32));
-}
-
-static inline uint64_t v104_rotl64(uint64_t x, uint32_t b) {
-    return (x << b) | (x >> (64u - b));
-}
-
-LIVE_NOINLINE void v104_sipround(uint64_t *v0, uint64_t *v1, uint64_t *v2, uint64_t *v3) {
-    *v0 += *v1; *v1 = v104_rotl64(*v1, 13u); *v1 ^= *v0; *v0 = v104_rotl64(*v0, 32u);
-    *v2 += *v3; *v3 = v104_rotl64(*v3, 16u); *v3 ^= *v2;
-    *v0 += *v3; *v3 = v104_rotl64(*v3, 21u); *v3 ^= *v0;
-    *v2 += *v1; *v1 = v104_rotl64(*v1, 17u); *v1 ^= *v2; *v2 = v104_rotl64(*v2, 32u);
-}
-
-LIVE_NOINLINE uint64_t v104_siphash24(const uint8_t key[16], const uint8_t *msg, uint32_t len) {
-    uint64_t k0 = v104_rd_u64(key);
-    uint64_t k1 = v104_rd_u64(key + 8);
-    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
-    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
-    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
-    uint64_t v3 = 0x7465646279746573ULL ^ k1;
-    uint32_t blocks = len >> 3;
-    for (uint32_t i = 0; i < blocks; i++) {
-        uint64_t m = v104_rd_u64(msg + i * 8u);
-        v3 ^= m;
-        v104_sipround(&v0, &v1, &v2, &v3);
-        v104_sipround(&v0, &v1, &v2, &v3);
-        v0 ^= m;
-    }
-    uint64_t b = (uint64_t)len << 56;
-    const uint8_t *tail = msg + blocks * 8u;
-    switch (len & 7u) {
-        case 7: b |= (uint64_t)tail[6] << 48; /* fall through */
-        case 6: b |= (uint64_t)tail[5] << 40; /* fall through */
-        case 5: b |= (uint64_t)tail[4] << 32; /* fall through */
-        case 4: b |= (uint64_t)tail[3] << 24; /* fall through */
-        case 3: b |= (uint64_t)tail[2] << 16; /* fall through */
-        case 2: b |= (uint64_t)tail[1] << 8;  /* fall through */
-        case 1: b |= (uint64_t)tail[0];       /* fall through */
-        default: break;
-    }
-    v3 ^= b;
-    v104_sipround(&v0, &v1, &v2, &v3);
-    v104_sipround(&v0, &v1, &v2, &v3);
-    v0 ^= b;
-    v2 ^= 0xffULL;
-    v104_sipround(&v0, &v1, &v2, &v3);
-    v104_sipround(&v0, &v1, &v2, &v3);
-    v104_sipround(&v0, &v1, &v2, &v3);
-    v104_sipround(&v0, &v1, &v2, &v3);
-    return v0 ^ v1 ^ v2 ^ v3;
-}
+#if defined(YOW_V112) && !defined(HOST_TEST)
+#define V104_SIP_EXTERNAL
+#endif
+#include "v104_prim.h"
+#ifdef V104_SIP_EXTERNAL
+extern uint64_t v104_siphash24(const uint8_t key[16], const uint8_t *msg, uint32_t len);
+#endif
 
 LIVE_NOINLINE uint32_t v104_fnv32(const void *data, uint32_t len) {
     const uint8_t *p = (const uint8_t *)data;
@@ -263,6 +200,9 @@ LIVE_NOINLINE void v104_send_one_telemetry(void *pcb, uint32_t dst_ip, uint16_t 
         | (st->nv_dirty ? 0x10u : 0u)
         | (st->cal_anchor_active ? 0x20u : 0u)
         | (st->live_active ? 0x40u : 0u)
+#ifdef YOW_V112
+        | (st->pending_cmd == 2u ? 0x80u : 0u) /* a Bluetooth window is queued (the answer to op 6) */
+#endif
     );
     uint32_t tx_seq = st->tx_seq + 1u;
     st->tx_seq = tx_seq;
@@ -473,6 +413,11 @@ LIVE_CB void v104_udp_recv_cb(
         st->live_dst_ip = peer_ip;
         st->live_dst_port = peer_port;
         v104_send_one_telemetry(pcb, peer_ip, peer_port);
+#ifdef YOW_V112
+    } else if (op == V104_OP_BLE_WAKE) {
+        yow_v112_wake();
+        v104_send_one_telemetry(pcb, peer_ip, peer_port);
+#endif
     }
 }
 
