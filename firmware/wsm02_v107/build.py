@@ -180,7 +180,8 @@ def build(source, variant="109"):
     and neutralised console commands; "108": the "107t" image plus the idle-heap measurement
     (YOW_IDLE_HEAP), reporting version 108; "109": the 108 image's trap holes and idle-heap sampling
     with the snoring clip recorder (clip.c, YOW_CLIP, CLIP_SHIFT 8) linked into those holes; "110": the 109 image
-    with CLIP_SHIFT 5, reporting version 110.
+    with CLIP_SHIFT 5, reporting version 110; "111": the 110 image with the weight-based presence exit
+    (YOW_PRESENCE_V111), reporting version 111.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -197,15 +198,18 @@ def build(source, variant="109"):
     if variant == "108":
         clip_cflags = ["-DYOW_IDLE_HEAP"]
     if clip:
+        presence = ["-DYOW_PRESENCE_V111"] if variant in C.PRESENCE_V111 else []
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in C.HOLES],
-            cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFTS[variant]}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u"],
+            cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFTS[variant]}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u", *presence],
         )
         names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook", "yow_clip_idle")
+        if presence:
+            names += C.PRESENCE_V111_SYMBOLS
         require(set(names) <= clip_syms.keys(), "recorder symbols")
         clip_defs = [(n, clip_syms[n] | 1) for n in names]
-        clip_cflags = ["-DYOW_CLIP"]
+        clip_cflags = ["-DYOW_CLIP", *presence]
     owner, symbols = compile_c(HERE / "owner_target.c", ".text.owner")
     require({"owner_url_target", "owner_wpp_170"} <= symbols.keys(), "owner symbols")
 

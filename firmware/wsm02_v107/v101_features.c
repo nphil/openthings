@@ -177,6 +177,20 @@ static inline void v101_init_state_if_needed(void) {
     }
 }
 
+#ifdef YOW_PRESENCE_V111
+#ifdef HOST_TEST
+#include "presence_v111.h"
+#else
+/* Linked into the dead UART-shell holes together with the clip recorder (presence_v111.h, clip.c, build.py). */
+extern void yow_v111_idle_track(int32_t p_dc, int16_t p_forest);
+extern void yow_v111_stay_begin(int32_t base_p, int32_t p_dc);
+extern void yow_v111_alive(int32_t p_dc);
+extern uint8_t yow_v111_stay_tick(int32_t p_dc, int16_t p_forest);
+extern void yow_v111_stay_end(void);
+extern uint8_t yow_v111_no_pulse(void);
+#endif
+#endif
+
 V101_FN int yow_presence_hook(
     void *ctx,
     int32_t press_mmhg100,
@@ -337,15 +351,27 @@ V101_FN int yow_presence_hook(
                 enter = 1u;
             }
 
+#ifdef YOW_PRESENCE_V111
+            if (ret != 0 && enter == 0) {
+                yow_v111_idle_track(p_dc, p_forest);
+            }
+#endif
             if (enter != 0) {
                 st->fast_in_bed = 1u;
                 st->stock_seen_in_bed = stock_rising;
+#ifndef YOW_PRESENCE_V111
                 st->exit_ema = 1024u;
+#endif
                 st->empty_ticks = 0;
                 st->dead_ticks = 0;
+#ifdef YOW_PRESENCE_V111
+                /* Sets exit_ema, clears the entry counters and freezes the empty level of this stay. */
+                yow_v111_stay_begin(base_p, p_dc);
+#else
                 st->enter_high_cnt = 0;
                 st->enter_drop_cnt = 0;
                 st->forest_in_cnt = 0;
+#endif
             }
         }
     } else {
@@ -375,6 +401,14 @@ V101_FN int yow_presence_hook(
                 st->dead_ticks = 0;
                 uint32_t boost = (p_forest > 768) ? (uint32_t)p_forest : 768u;
                 st->exit_ema = (uint16_t)((st->exit_ema + boost) >> 1);
+#ifdef YOW_PRESENCE_V111
+                yow_v111_alive(p_dc);
+            } else if (yow_v111_stay_tick(p_dc, p_forest) != 0u) {
+                /* Weight on the mat, no heartbeat shown: in bed and awake. Nothing counts towards an exit. */
+                st->empty_ticks = 0;
+                st->dead_ticks = 0;
+                stock_falling = 0u;
+#endif
             } else if (
                 dc_min > 0
                 && dc_span >= 300
@@ -433,10 +467,15 @@ V101_FN int yow_presence_hook(
                 st->stock_seen_in_bed = 0;
                 st->empty_ticks = 0;
                 st->dead_ticks = 0;
+#ifdef YOW_PRESENCE_V111
+                /* Hands the empty level of the stay back to the out-of-bed tracker and clears the stay. */
+                yow_v111_stay_end();
+#else
                 st->exit_ema = 0;
                 st->enter_high_cnt = 0;
                 st->enter_drop_cnt = 0;
                 st->forest_in_cnt = 0;
+#endif
             }
         }
     }
@@ -690,6 +729,12 @@ V101_FN void yow_sleep_flag_hook(const char *fmt, uint32_t still_awake, uint32_t
         return;
     }
     uint8_t asleep = (uint8_t)((still_awake & 1u) == 0u);
+#ifdef YOW_PRESENCE_V111
+    /* Weight on the mat with no heartbeat for a while is awake, whatever the stock flag says. */
+    if (yow_v111_no_pulse() != 0u) {
+        asleep = 0u;
+    }
+#endif
     if (asleep == st->sleep_sent) {
         return;
     }

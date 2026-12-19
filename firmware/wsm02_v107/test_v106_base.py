@@ -390,6 +390,12 @@ int sim_get_mic_calls(void) { return host_mic_calls; }
 uint8_t sim_get_used_standby(void) { return host_yow_state.used_standby; }
 uint8_t sim_get_empty_ticks(void) { return host_yow_state.empty_ticks; }
 uint8_t sim_get_dead_ticks(void) { return host_yow_state.dead_ticks; }
+#ifdef YOW_PRESENCE_V111
+uint16_t sim_get_stay_ref(void) { return host_yow_state.stay_ref; }
+uint16_t sim_get_stay_lie(void) { return host_yow_state.stay_lie; }
+uint16_t sim_get_idle_ref(void) { return host_yow_state.idle_ref; }
+uint16_t sim_get_partial(void) { return (uint16_t)((host_yow_state.partial_hi << 8) | host_yow_state.partial_cnt); }
+#endif
 uint32_t sim_get_saved_sync_flags(void) { return yow_get_saved_sync_flags(); }
 void sim_reset_keep_nv(void) {
     v101_init_state_if_needed();
@@ -435,8 +441,8 @@ void sim_apply_pending_key(void) { v104_apply_pending_key(); }
 """
 
 
-def compile_host_sim():
-    """Compile v101_features.c + host harness into a temporary shared object."""
+def compile_host_sim(defines=()):
+    """Compile v101_features.c + host harness into a temporary shared object (defines: extra -D flags)."""
     td = tempfile.mkdtemp(prefix="v101-host-")
     c_path = Path(td) / "harness.c"
     so_path = Path(td) / "libv101sim.so"
@@ -451,6 +457,7 @@ def compile_host_sim():
             zig_bin,
             "cc",
             "-DHOST_TEST",
+            *defines,
             "-shared",
             "-fPIC",
             "-O2",
@@ -512,6 +519,9 @@ def compile_host_sim():
     lib.sim_get_used_standby.restype = ctypes.c_uint8
     lib.sim_get_empty_ticks.restype = ctypes.c_uint8
     lib.sim_get_dead_ticks.restype = ctypes.c_uint8
+    if "-DYOW_PRESENCE_V111" in defines:
+        for name in ("stay_ref", "stay_lie", "idle_ref", "partial"):
+            getattr(lib, f"sim_get_{name}").restype = ctypes.c_uint16
     lib.sim_get_saved_sync_flags.restype = ctypes.c_uint32
     lib.sim_siphash24.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32]
     lib.sim_siphash24.restype = ctypes.c_uint64
