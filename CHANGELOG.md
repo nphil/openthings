@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.11
+
+### Fixed
+- **Change Wi-Fi no longer hangs on "Scanning over Bluetooth"**: a set-up mat only turns on Bluetooth for about a minute after it powers on or after the hub asks it to, and the request reaches the mat at its next check-in. Scanning and joining now ask the mat first and wait up to 5 minutes, and the card shows a clock and the quick way: unplug the mat's power for 3 seconds and plug it back in.
+- **The Enable BLE Mode and Reboot Mat buttons work**: the `openthings.send_command` service only accepted commands the hub does not have, so both buttons were refused. It now takes `reboot`, `ble` and `live`, refuses `reboot` while anyone is in that mat's bed, and the buttons say whether the command was sent.
+
 ## 0.10.10
 
 ### New
