@@ -134,9 +134,26 @@ def test_the_waiting_text_is_honest_about_both_paths() -> None:
 # --- the key change -------------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _offer_every_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests look at one offer per response; pacing has its own test."""
+    monkeypatch.setattr(rekey, "OFFER_INTERVAL_S", 0)
+
+
+def _open_headers(hub: OpenThingsHub, mac: str = MAT, *, secure: bool = True):
+    nonce = "0123456789abcdef"
+    hub._nonces.append(nonce)
+    digest = hashlib.sha256(f"{mac}:{SECRET}:{nonce}".encode()).hexdigest()
+    opened = _Req(secure=secure)
+    opened.query = {"action": "new", "auth": mac, "hash": digest}
+    resp = asyncio.run(hub._handle_session(opened))  # type: ignore[arg-type]
+    assert "X-Yow-Live-Key" in resp.headers
+    return resp
+
+
 def _deliver_live_key(hub: OpenThingsHub, mac: str = MAT) -> None:
-    """Close the first TLS session so the mat can apply the live key sent when it opened."""
-    assert "X-Yow-Kl" not in _close_headers(hub, mac)
+    """The mat opens its session over TLS and gets the live key; the offer starts after that."""
+    assert "X-Yow-Kl" not in _open_headers(hub, mac).headers, "never in the response that brings the live key"
 
 
 def _proof_parts(value: str) -> tuple[int, str, int]:
@@ -177,15 +194,7 @@ def _close_headers(
 ):
     sid = "unknown-session"
     if valid:
-        nonce = "0123456789abcdef"
-        hub._nonces.append(nonce)
-        digest = hashlib.sha256(f"{mac}:{SECRET}:{nonce}".encode()).hexdigest()
-        opened = _Req(secure=open_secure)
-        opened.query = {"action": "new", "auth": mac, "hash": digest}
-        resp = asyncio.run(hub._handle_session(opened))  # type: ignore[arg-type]
-        assert "X-Yow-Live-Key" in resp.headers
-        assert "X-Yow-Kl" not in resp.headers, "the session must report its last outcome before another offer"
-        sid = json.loads(resp.body)["body"]["sessionid"]
+        sid = json.loads(_open_headers(hub, mac, secure=open_secure).body)["body"]["sessionid"]
     req = _Req(secure=secure)
     req.query = {"action": "delete", "sessionid": sid}
     return asyncio.run(hub._handle_session(req)).headers  # type: ignore[arg-type]
@@ -223,8 +232,7 @@ def test_nothing_is_offered_without_a_request_or_before_the_live_key(tmp_path: P
     status = hub.rekey.request(MAT, "admin_request")
     assert status["state"] == "pending" and "key" not in status
     _deliver_live_key(hub)
-    assert "X-Yow-Kl" not in _close_headers(hub, secure=False)
-    assert "X-Yow-Kl" not in _close_headers(hub, open_secure=False)
+    assert "X-Yow-Kl" not in _close_headers(hub, secure=False), "never over plain HTTP"
     assert "X-Yow-Kl" not in _close_headers(hub, valid=False)
     assert "X-Yow-Kl" in _close_headers(hub)
     assert "X-Yow-Kl" not in _close_headers(hub, PARTNER), "the partner mat has no request"
@@ -239,7 +247,7 @@ def test_the_proof_matches_what_the_firmware_checks_and_is_new_every_time(tmp_pa
     for _ in range(4):
         ts, key_hex, tag = _next_proof(hub)
         assert key_hex == _pending_key(hub) and key_hex != OLD_KEY
-        assert abs(ts - time.time()) < 5
+        assert abs(ts - time.time()) < 30, "offers within one second step the stamp forward by one"
         assert tag == siphash24(live, b"RKY1" + struct.pack("<I", ts) + bytes.fromhex(key_hex))
         seen.append(ts)
     assert seen == sorted(set(seen)), "a repeated time stamp would be ignored by the mat"
@@ -551,3 +559,38 @@ def test_websocket_command_starts_a_change_and_reports_refusals_without_a_key(tm
     conn = _Conn()
     asyncio.run(fn(hass_for(old), conn, {"id": 2, "type": f"{DOMAIN}/rekey_bluetooth", "mac": MAT}))
     assert conn.out[0][:2] == ("error", "firmware_too_old")
+
+
+def test_offer_rides_on_any_tls_response_of_a_session_that_stays_open(tmp_path: Path) -> None:
+    """The real mat keeps one session across many check-ins and rarely closes it."""
+    hub = _hub(tmp_path)
+    hub.rekey.request(MAT, "admin_request")
+    _deliver_live_key(hub)
+    resp = asyncio.run(hub._handle_binary_upload(_Req("sid", b"x" * 8), 0.0))  # type: ignore[arg-type]
+    assert "X-Yow-Kl" not in resp.headers, "an upload from an unknown session names no mat"
+    hub._sessions["sid"] = MAT
+    resp = asyncio.run(hub._handle_binary_upload(_Req("sid", b"x" * 8), 0.0))  # type: ignore[arg-type]
+    assert "X-Yow-Kl" in resp.headers
+    plain = asyncio.run(hub._handle_binary_upload(_Req("sid", b"x" * 8, secure=False), 0.0))  # type: ignore[arg-type]
+    assert "X-Yow-Kl" not in plain.headers
+
+
+def test_offers_are_paced_and_carry_the_same_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rekey, "OFFER_INTERVAL_S", 150)
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(rekey.time, "time", lambda: now[0])
+    hub = _hub(tmp_path)
+    hub.rekey.request(MAT, "admin_request")
+    _deliver_live_key(hub)
+    first = _open_headers(hub).headers
+    assert "X-Yow-Kl" in first, "the first TLS response after the live key carries the offer"
+    now[0] += 30
+    assert "X-Yow-Kl" not in _close_headers(hub), "not again within the same sync"
+    now[0] += 150
+    again = _open_headers(hub).headers
+    assert "X-Yow-Kl" in again
+    ts1, key1, _ = _proof_parts(first["X-Yow-Kl"])
+    ts2, key2, _ = _proof_parts(again["X-Yow-Kl"])
+    assert key1 == key2 and ts2 > ts1, "a repeated offer is the same key with a newer time stamp"
+    _upload(hub, _report(MAT, 1, ts1))
+    assert hub.devices[MAT].kl_secret == key1, "a report for the earlier offer still confirms"
