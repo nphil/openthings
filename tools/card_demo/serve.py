@@ -31,6 +31,15 @@ URL parameters, all optional and combinable:
         complete          setup done, with the old-Withings-history panel
     manual=1              with scenario: only open the wizard, do not click through it
     report=fail|slow      "Copy report for GitHub" answers with an error, or after 3 seconds
+    wifi=success|occupied|wrong_password
+                          with drawer=device: "Change Wi-Fi" in the settings drawer, run by the real
+                          backend (guard, job, plain errors) with the Bluetooth step faked:
+                          success joins in 3 s and the mat checks in 6 s later; occupied has someone in
+                          the bed (button disabled with the reason); wrong_password fails on the join
+    live=waiting|unreachable|ok
+                          open the live heart rate and breathing view: waiting (the mat has not checked
+                          in yet), unreachable (told to stream, no data after 15 s, the mat on another
+                          network than Home Assistant) or ok (data arrives)
 
 The wizard's WebSocket commands (discover, probe, start, status, resume, cancel) and
 openthings/support_report are answered here from fixed data; nothing touches a real mat.
@@ -60,12 +69,14 @@ sys.path.insert(0, str(ROOT))
 
 from homeassistant.const import __version__ as HA_VERSION  # noqa: E402
 
+from custom_components.openthings import wifi_change  # noqa: E402
 from custom_components.openthings.ble_ota import BleAuthRequiredError, BleChannelNotFoundError  # noqa: E402
 from custom_components.openthings.const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MODEL_WSM02  # noqa: E402
 from custom_components.openthings.firmware_images import FirmwareBuildError  # noqa: E402
 from custom_components.openthings.hub import OpenThingsHub  # noqa: E402
 from custom_components.openthings.onboarding import classify_onboarding_error  # noqa: E402
 from custom_components.openthings.support_report import NEW_ISSUE_URL, build_support_report  # noqa: E402
+from custom_components.openthings.wifi_change import WifiChangeError, WifiChangeManager  # noqa: E402
 from custom_components.openthings.websocket_api import (  # noqa: E402
     _enrich_beds_with_persons,
     _serialize_device_summary,
@@ -187,6 +198,7 @@ def build_hub(nights: int, seed: int = 32) -> OpenThingsHub:
         dev.firmware_version = 105
         dev.bootloader_version = 6
         dev.ble_mac = who["ble"]
+        dev.kl_secret = "ab" * 16
         dev.last_seen = now - 95 - 40 * n
         dev.last_ip = f"192.0.2.{21 + n}"  # documentation address range, not a real network
         dev.last_sync_latency_ms = 0.3
@@ -462,6 +474,61 @@ def _support_report(hub: OpenThingsHub, msg: dict[str, Any], scenario: str) -> d
     }
 
 
+# --- Change Wi-Fi ---------------------------------------------------------------------------------
+
+_WIFI_NETWORKS = [
+    {"ssid": "Home Wi-Fi", "rssi": -48},
+    {"ssid": "Home Wi-Fi Guest", "rssi": -61},
+    {"ssid": "Neighbour 2.4", "rssi": -80},
+]
+_WIFI: dict[str, WifiChangeManager] = {}  # one per scenario, so one scenario's result never shows in another
+_WIFI_JOIN_S = 3.0
+_WIFI_CHECKIN_S = 6.0
+
+
+def _wifi_manager(wifi: str) -> WifiChangeManager:
+    if wifi not in _WIFI:
+        _WIFI[wifi] = WifiChangeManager(SimpleNamespace(async_create_task=asyncio.get_running_loop().create_task))
+    return _WIFI[wifi]
+
+
+def _fake_change_wifi(hub: OpenThingsHub, wifi: str):
+    """Stands in for the Bluetooth step: no mat is contacted, the mat checks in after a short pause."""
+
+    async def run(_hass, address, _kl, _ssid, _password, *, guard=None, **_kw):
+        await asyncio.sleep(_WIFI_JOIN_S)
+        if guard is not None:
+            guard()
+        if wifi == "wrong_password":
+            return {"ok": True, "saved": False, "error_code": "wifi_bad_key"}
+        dev = next(d for d in hub.devices.values() if d.ble_mac == address)
+        saved_at = time.time()
+
+        async def check_in() -> None:
+            await asyncio.sleep(_WIFI_CHECKIN_S)
+            dev.last_ip = "192.0.2.77"
+            dev.last_seen = saved_at + _WIFI_CHECKIN_S
+
+        asyncio.get_running_loop().create_task(check_in())
+        return {"ok": True, "saved": True, "ip": "192.0.2.77"}
+
+    return run
+
+
+async def _wifi_answer(hub: OpenThingsHub, command: str, msg: dict[str, Any], wifi: str) -> Any:
+    if command == "ble_scan_wifi":
+        await asyncio.sleep(0.8)
+        return {"ok": True, "current_ssid": "Mat Network", "networks": _WIFI_NETWORKS}
+    mgr = _wifi_manager(wifi)
+    if command == "change_wifi_status":
+        return mgr.status(msg["mac"])
+    wifi_change.async_change_wifi = _fake_change_wifi(hub, wifi)
+    try:
+        return await mgr.async_start(hub, msg["mac"], msg["ssid"], msg["password"])
+    except WifiChangeError as err:
+        raise web.HTTPBadRequest(text=" ".join(p for p in (err.message, err.hint) if p)) from err
+
+
 class _Reply:
     result: Any = None
     error: tuple[str, str] | None = None
@@ -473,9 +540,17 @@ class _Reply:
         self.error = (code, message)
 
 
-async def _answer(hub: OpenThingsHub, msg: dict[str, Any], scenario: str = "", report: str = "") -> Any:
+async def _answer(
+    hub: OpenThingsHub, msg: dict[str, Any], scenario: str = "", report: str = "", wifi: str = ""
+) -> Any:
     """The card's WebSocket commands, answered from the demo hub."""
     command = str(msg.get("type", "")).split("/", 1)[-1]
+    for dev in hub.devices.values():
+        if dev.engine.in_bed != (wifi == "occupied"):
+            dev.engine.in_bed = wifi == "occupied"
+            dev.engine._rev += 1  # the hub caches snapshots by this revision
+    if command in ("ble_scan_wifi", "change_wifi", "change_wifi_status"):
+        return await _wifi_answer(hub, command, msg, wifi)
     if command == "get_sleep_data":
         # The real handler, given just enough of Home Assistant to find the hub.
         hass = SimpleNamespace(
@@ -513,7 +588,9 @@ async def _answer(hub: OpenThingsHub, msg: dict[str, Any], scenario: str = "", r
 def make_app(hub: OpenThingsHub) -> web.Application:
     async def ws(request: web.Request) -> web.Response:
         q = request.query
-        return web.json_response(await _answer(hub, await request.json(), q.get("scenario", ""), q.get("report", "")))
+        return web.json_response(
+            await _answer(hub, await request.json(), q.get("scenario", ""), q.get("report", ""), q.get("wifi", ""))
+        )
 
     async def index(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(HERE / "index.html")

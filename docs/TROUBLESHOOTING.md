@@ -30,6 +30,31 @@ The mat answered, but none of its Bluetooth services is one OpenThings can talk 
 - Confirm the selected SSID broadcasts on **2.4 GHz** (`802.11b/g/n`) with WPA2-PSK (or open). 5 GHz-only SSIDs and WPA3-only enterprise SSIDs are not supported by WSM02 hardware.
 - If onboarding already completed the BLE firmware flash, OpenThings preserves `flash_completed` internally and writes `kl_secret`/`setup_ok` **only after** Wi-Fi saves successfully, so you can fix the SSID/password and click **Try Wi-Fi again** immediately without re-flashing or resetting.
 
+## Moving a Mat to Another Wi-Fi Network
+
+Open **Settings > Firmware > Change Wi-Fi** on the card (admin only; the mat must have been set up through the wizard once, so OpenThings holds its Bluetooth address and key).
+
+1. Keep the mat within a few metres of a Home Assistant Bluetooth adapter or proxy. If the scan does not find it, press **Enable BLE Mode (65s)** and try again within a minute.
+2. Pick the network from the list or type its name (2.4 GHz only), enter the password and click **Join network and restart mat**.
+3. The mat joins, restarts, and OpenThings waits up to 3 minutes for it to check in again. The card then shows the new address.
+
+- **The button is greyed out, "Someone is in this bed"**: the mat restarts when it changes network, which would cut the sleep tracking. This covers the mat and its partner on the same bed. Try again with the bed empty.
+- **"The Wi-Fi password was not accepted" / "cannot see that Wi-Fi network"**: the mat tried the network before saving it and was not restarted, so it is still on its old network. Check the name, the password and that it is a 2.4 GHz network.
+- **"Cannot reach Home Assistant from there"**: the mat joined but could not reach this Home Assistant from the new network (often a guest or isolated network). Pick the network Home Assistant is on.
+- **"Has not checked in for 3 minutes"**: the mat joined the new network but did not report. It may still be starting up and checks in by itself. If it never appears, copy the report and open an issue; as a last resort run the Setup Wizard again.
+
+The Wi-Fi password is only sent to the mat over Bluetooth. It is not logged, stored or included in the report.
+
+## Live View Is Empty ("The Mat's Network Does Not Let It Send Live Data")
+
+The live view needs the mat to send data to Home Assistant on **UDP port 8446**. The command to start only reaches the mat when it next checks in (about every 2 minutes on an empty bed; not measured exactly), so the view first says "Waiting for the mat's next check-in". If the mat was told to stream and nothing arrives within 15 seconds, the view says the mat's network does not let it send live data and names both networks (for example "mat on 192.0.2.x, Home Assistant on 198.51.100.x").
+
+- **Different networks (a guest or IoT Wi-Fi, a separate VLAN)**: move the mat to Home Assistant's network with **Change Wi-Fi**, or allow UDP port 8446 from the mat to Home Assistant in the router or firewall.
+- **Same network**: something blocks that port, or the Wi-Fi keeps devices apart (client isolation or guest mode). Allow UDP 8446 or turn the isolation off for the mat.
+- **Mat powered off or not on Wi-Fi**: after the wait the view says the mat has not checked in; check that the mat has power and Wi-Fi.
+
+Normal sleep data uses the hub's HTTPS or HTTP port, which is why a mat on such a network still reports every night while only the live view stays empty.
+
 ## Stuck After Firmware Flash in `kl_secret` Mode
 
 When flashing a paired mat without a 5-second pinhole reset (`auth_mode == "kl_secret"`), the bootloader waits for a cold power cycle before loading the new slot. Unplug the mat's USB-C cable for 3 full seconds, plug it back in, wait 5 seconds for the BLE beacon, and click **I replugged it, continue**.
