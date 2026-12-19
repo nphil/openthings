@@ -85,6 +85,10 @@ SLEEP_PUSH_MIN_FIRMWARE = 105
 ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
 AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
 BED_ENTRY_SETTLE_S = 120  # an asleep push this soon after getting into bed is ignored
+# An empty minute row this soon after an in-bed event does not end the stay: the
+# mat's own (Withings) presence agrees about 2 min after the fast in-bed event, and
+# the minutes in between are uploaded as empty.
+ROW_EXIT_GRACE_S = 300
 
 MAX_STORED_NIGHTS = 365
 HA_STORAGE_MIRROR_NIGHTS = 30

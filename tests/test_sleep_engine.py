@@ -899,3 +899,56 @@ def test_overnight_split_merges_and_preserves_afternoon_naps() -> None:
 
 
 
+
+
+def _rows(eng: SleepEngine, rows: list[tuple[int, int, float, float, int]]) -> None:
+    eng.ingest_storewamhf(
+        [
+            {
+                "model": 63,
+                "types": [44, 11, 57, 66],
+                "dates": [r[0] for r in rows],
+                "vasistas": [[r[1], r[2], r[3], r[4]] for r in rows],
+            }
+        ]
+    )
+
+
+def test_back_into_bed_after_a_long_break_is_not_ended_by_lagging_empty_rows() -> None:
+    """Timings of a real morning: out of bed for 21 min, back in, then the mat uploads the
+    first minutes after getting back in as empty (its own presence agrees about 2 min after
+    the fast in-bed event). Those rows used to end the new stay 3 min after getting back in."""
+    eng = SleepEngine()
+    entry = 1797690644 - 7 * 3600  # 02:30:44, the night starts
+    eng.ingest_event(74, entry)
+    occupied_end = 1797689340  # 09:09:00, last occupied minute
+    _rows(eng, [(t, 1, 60.0, 15.0, 6880) for t in range(occupied_end - 600, occupied_end + 1, 60)])
+    eng.ingest_event(75, 1797689376)  # out of bed 09:09:36
+    _rows(eng, [(t, 15, 0.0, 0.0, 3010) for t in range(1797689400, 1797689640 + 1, 60)])
+    assert eng.in_bed is False
+
+    back_in = 1797690644  # 09:30:44, back into bed (more than 5 min after the last occupied row)
+    eng.ingest_event(74, back_in)
+    assert eng.in_bed is True
+    night = eng._latest_night()
+    # Minutes 09:31 and 09:32 still read empty, uploaded at the next sync.
+    _rows(eng, [(1797690660, 15, 0.0, 0.0, 6890), (1797690720, 15, 0.0, 0.0, 6895)])
+    assert eng.in_bed is True
+    assert eng._latest_night() is night  # the same night goes on
+    _rows(eng, [(1797690780, 1, 61.0, 16.0, 6900)])
+    assert eng.in_bed is True
+
+
+def test_empty_rows_still_end_a_stay_when_the_out_of_bed_event_is_lost() -> None:
+    eng = SleepEngine()
+    t0 = 1797660000
+    eng.ingest_event(74, t0)
+    _rows(eng, [(t0 + 60 * i, 1, 60.0, 15.0, 7000) for i in range(1, 30)])
+    back_in = t0 + 3600
+    eng.ingest_event(74, back_in)  # repeated in-bed event, no out-of-bed in between
+    # No occupied row after the event and no out-of-bed event: empty rows end the stay once
+    # they are past the grace period, not before.
+    _rows(eng, [(back_in + 120, 15, 0.0, 0.0, 3000)])
+    assert eng.in_bed is True
+    _rows(eng, [(back_in + 360, 15, 0.0, 0.0, 3000)])
+    assert eng.in_bed is False
