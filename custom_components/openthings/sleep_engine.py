@@ -14,7 +14,9 @@ from typing import Any
 from .const import (
     ASLEEP_CONFIRM_S,
     AWAKE_CONFIRM_S,
+    BED_ASLEEP_CONFIRM_S,
     BED_ENTRY_SETTLE_S,
+    BED_ROWS,
     EVENT_ASLEEP,
     EVENT_AWAKE,
     EVENT_IN_BED,
@@ -958,6 +960,11 @@ class SleepEngine:
         self.push_since: int = 0  # epoch the current push state started
         self.asleep_latch: bool = False  # confirmed asleep (debounced)
         self.bed_entry_ts: int = 0  # epoch of the in_bed event that started this stay
+        # Bed state sensor: asleep or awake while in bed (away is not being in bed).
+        self.bed_asleep: bool = False
+        self.bed_since: int = 0  # epoch the current awake/asleep state began
+        self.bed_reason: str = ""  # why: entry, push, rows, awake_push, awake_rows, partner
+        self.bed_partner_ts: int = 0  # newest minute that described the partner, not this sleeper
         # Shared-bed check that the mat really carries its own sleeper (see
         # dual_mat_fusion.live_partner_signal). Pressures are raw units (mmHg x 100).
         self._empty_press_recent: list[int] = []  # last empty-bed pressures seen
@@ -1243,35 +1250,117 @@ class SleepEngine:
         return True
 
     def tick(self, now: int) -> bool:
-        """Advance the confirmed-asleep latch; True when anything changed."""
-        if not self.push_supported:
-            return False
+        """Advance the confirmed-asleep latch and the Bed state; True when anything changed."""
         changed = False
-        if not self.in_bed:
-            if self.push_asleep is not None or self.asleep_latch:
-                self._clear_push_state()
-                changed = True
-        else:
-            changed = self._heal_push_from_samples()
-            if (
-                self.push_asleep is True
-                and not self.asleep_latch
-                and now - self.push_since >= ASLEEP_CONFIRM_S
-            ):
-                self.asleep_latch = True
-                changed = True
-            elif (
-                self.push_asleep is False
-                and self.asleep_latch
-                and now - self.push_since >= AWAKE_CONFIRM_S
-            ):
-                self.asleep_latch = False
-                changed = True
+        if self.push_supported:
+            if not self.in_bed:
+                if self.push_asleep is not None or self.asleep_latch:
+                    self._clear_push_state()
+                    changed = True
+            else:
+                changed = self._heal_push_from_samples()
+                if (
+                    self.push_asleep is True
+                    and not self.asleep_latch
+                    and now - self.push_since >= ASLEEP_CONFIRM_S
+                ):
+                    self.asleep_latch = True
+                    changed = True
+                elif (
+                    self.push_asleep is False
+                    and self.asleep_latch
+                    and now - self.push_since >= AWAKE_CONFIRM_S
+                ):
+                    self.asleep_latch = False
+                    changed = True
+        if self._advance_bed_state(now):
+            changed = True
         if changed:
             self._bump_rev()
         return changed
 
+    def _stay_rows(self) -> list[MinuteSample]:
+        """Occupied minute rows of this stay, oldest first."""
+        night = self._latest_night()
+        if night is None or not self.in_bed:
+            return []
+        start = self.bed_entry_ts - 60
+        return [s for t, s in sorted(night.samples.items()) if t >= start and s.stage != 15]
+
+    def _set_bed_state(self, asleep: bool, since: int, reason: str) -> bool:
+        if asleep == self.bed_asleep:
+            # Same state: only the reason may move (and only while awake).
+            if asleep or reason == self.bed_reason:
+                return False
+            self.bed_reason = reason
+            return True
+        self.bed_asleep, self.bed_since, self.bed_reason = asleep, since, reason
+        return True
+
+    def _advance_bed_state(self, now: int) -> bool:
+        """Move the Bed state between awake_in_bed and asleep; True when it changed.
+
+        Fail-safe: when the evidence is missing or the mat reads the partner, the
+        state is awake_in_bed, never asleep. Firmware with the push (>= 105) is
+        followed by its asleep and awake events; minute rows only heal a lost push
+        (``_heal_push_from_samples``) because they arrive 10 to 40 minutes late.
+        Firmware without the push has nothing but rows.
+        """
+        if not self.in_bed:
+            return False  # away: nothing to track, _end_stay reset the state
+        if self.partner_signal:
+            # The newest minutes describe the partner. Only newer ones may count later.
+            rows = self._stay_rows()
+            if rows:
+                self.bed_partner_ts = max(self.bed_partner_ts, rows[-1].t)
+            return self._set_bed_state(False, now, "partner")
+        if not self.push_supported:
+            return self._advance_bed_state_from_rows()
+        if self.bed_asleep:
+            if self.push_asleep is False:
+                # Withdrawn soon after it began: a false start, no debounce needed.
+                withdrawn = self.push_since - self.bed_since < ASLEEP_CONFIRM_S
+                if withdrawn or now - self.push_since >= AWAKE_CONFIRM_S:
+                    return self._set_bed_state(False, self.push_since, "awake_push")
+            return False
+        if self.push_asleep is True and now - self.push_since >= BED_ASLEEP_CONFIRM_S:
+            return self._set_bed_state(True, self.push_since, "push")
+        return False
+
+    def _advance_bed_state_from_rows(self) -> bool:
+        """Firmware without the push: BED_ROWS newest minutes in the same state decide."""
+        floor = max(self.bed_partner_ts, self.bed_entry_ts + BED_ENTRY_SETTLE_S - 1)
+        if self.bed_asleep:
+            floor = max(floor, self.bed_since)
+        tail = self._stay_rows()[-BED_ROWS:]
+        if len(tail) < BED_ROWS or tail[0].t <= floor:
+            return False
+        if self.bed_asleep:
+            if all(s.stage == 0 for s in tail):
+                return self._set_bed_state(False, tail[0].t, "rows")
+        elif all(s.stage in (1, 2, 3) and s.still_awake != 1 for s in tail):
+            return self._set_bed_state(True, tail[0].t, "rows")
+        return False
+
+    def _bed_state_fields(self) -> dict[str, Any]:
+        """bed_state / bed_state_since_ts / bed_state_reason for snapshots."""
+        if not self.in_bed:
+            return {
+                "bed_state": "away",
+                "bed_state_since_ts": self.last_presence_ts or None,
+                "bed_state_reason": "out_of_bed",
+            }
+        return {
+            "bed_state": "asleep" if self.bed_asleep else "awake_in_bed",
+            "bed_state_since_ts": self.bed_since or None,
+            "bed_state_reason": self.bed_reason or None,
+        }
+
     def _sleep_signal_fields(self, sample_asleep: bool) -> dict[str, Any]:
+        """Asleep signal fields plus the Bed state, for snapshots."""
+        return {**self._asleep_fields(sample_asleep), **self._bed_state_fields()}
+
+    def _asleep_fields(self, sample_asleep: bool) -> dict[str, Any]:
         """likely_asleep / asleep / asleep_since_ts / sleep_signal for snapshots."""
         if self.partner_signal and self.in_bed:
             return {
@@ -1312,6 +1401,7 @@ class SleepEngine:
         self.bed_entry_ts = ts
         self.stay_empty_press = min(self._empty_press_recent) if self._empty_press_recent else None
         self.partner_signal = False
+        self.bed_asleep, self.bed_since, self.bed_reason, self.bed_partner_ts = False, ts, "entry", 0
 
     def _end_stay(self) -> None:
         """Keep the full load of a long stay as a reference for later nights."""
@@ -1320,6 +1410,7 @@ class SleepEngine:
         if full is not None and full > 0:
             self.load_ref_hist = [*self.load_ref_hist[-6:], full]
         self.partner_signal = False
+        self.bed_asleep, self.bed_since, self.bed_reason, self.bed_partner_ts = False, 0, "", 0
 
     def stay_loads(self) -> list[tuple[int, int]]:
         """(minute, pressure above the empty bed) for occupied minutes of this stay."""
@@ -1831,6 +1922,7 @@ class SleepEngine:
                 "likely_asleep": False,
                 "asleep_since_ts": None,
                 "sleep_signal": "push" if self.push_supported else "samples",
+                **self._bed_state_fields(),
                 "afib_probability": None,
                 "afib_high_minutes": 0,
                 "snoring_active": False,
@@ -2160,6 +2252,10 @@ class SleepEngine:
             "push_ts": self.push_ts,
             "push_since": self.push_since,
             "asleep_latch": self.asleep_latch,
+            "bed_asleep": self.bed_asleep,
+            "bed_since": self.bed_since,
+            "bed_reason": self.bed_reason,
+            "bed_partner_ts": self.bed_partner_ts,
             "bed_entry_ts": self.bed_entry_ts,
             "empty_press_recent": list(self._empty_press_recent),
             "stay_empty_press": self.stay_empty_press,
@@ -2393,6 +2489,10 @@ class SleepEngine:
         eng.push_ts = int(raw.get("push_ts", 0) or 0)
         eng.push_since = int(raw.get("push_since", 0) or 0)
         eng.asleep_latch = bool(raw.get("asleep_latch", False))
+        eng.bed_asleep = bool(raw.get("bed_asleep", False)) and eng.in_bed
+        eng.bed_since = int(raw.get("bed_since", 0) or 0)
+        eng.bed_reason = str(raw.get("bed_reason") or "")
+        eng.bed_partner_ts = int(raw.get("bed_partner_ts", 0) or 0)
         eng.bed_entry_ts = int(raw.get("bed_entry_ts", 0) or 0)
         eng._empty_press_recent = [
             int(v) for v in raw.get("empty_press_recent") or [] if isinstance(v, (int, float))

@@ -33,6 +33,17 @@
       "reconfigure_successful": "OpenThings hub settings updated and reloaded."
     }
   },
+  "entity": {
+    "sensor": {
+      "bed_state": {
+        "state": {
+          "away": "Away",
+          "awake_in_bed": "Awake in bed",
+          "asleep": "Asleep"
+        }
+      }
+    }
+  },
   "options": {
     "step": {
       "init": {

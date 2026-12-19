@@ -268,3 +268,18 @@ def test_idle_rows_between_nights_are_rebuilt_from_unmatched_updates_only_outsid
 
 def test_push_epoch_is_the_minute_before_the_one_it_arrives_in() -> None:
     assert replay.push_epoch(at(10) + 1.6) == at(9)
+
+
+def test_bed_state_is_scored_as_presence_and_asleep() -> None:
+    from types import SimpleNamespace
+
+    from custom_components.openthings.sleep_engine import SleepEngine
+
+    hub = replay.HubModel(SimpleNamespace(SleepEngine=SleepEngine), ["right"], {"right": None}, {"right": []})
+    assert hub.bed_shown() is None  # nothing recorded yet
+    states = [(at(0), "away"), (at(10), "awake_in_bed"), (at(20), "asleep"), (at(30), sc.UNAVAILABLE)]
+    hub.timelines["right"]["bed"] = states
+    shown = hub.bed_shown()["right"]
+    minutes = (5, 15, 25, 35)
+    assert [shown.in_bed.at(at(m)) for m in minutes] == ["off", "on", "on", sc.UNAVAILABLE]
+    assert [shown.asleep.at(at(m)) for m in minutes] == ["off", "off", "on", sc.UNAVAILABLE]

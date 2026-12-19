@@ -838,7 +838,7 @@ class OpenThingsHub:
         return mat_is_stale(dev.last_seen, bool(dev.engine.in_bed), time.time())
 
     def _tick_sleep(self, dev: OpenThingsDevice) -> bool:
-        """Sync push capability from the firmware version and advance the asleep latch."""
+        """Sync push capability from the firmware version; advance the asleep latch and Bed state."""
         if dev.model != MODEL_WSM02:
             return False
         dev.engine.set_sleep_push_supported(
