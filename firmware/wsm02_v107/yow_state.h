@@ -19,11 +19,15 @@ typedef struct {
     uint8_t standby_retried;
     uint8_t sensitive_cached;
     uint8_t mic_tail_blocks;
-    uint8_t forest_in_cnt;
-    uint8_t empty_ticks;
-    uint16_t enter_high_cnt;
-    uint16_t enter_drop_cnt;
-    uint16_t exit_ema;
+    /* v111 reuses the fields the entry logic needs only out of bed, and the one the exit logic needs only in
+     * bed, so the layout stays exactly the same: in bed partial_cnt (low byte of the no-heartbeat tick count),
+     * stay_ref (this stay's empty level) and stay_lie (the weight on the mat while someone is alive on it);
+     * out of bed idle_hold (ticks the empty level has been off) and idle_ref (the empty level now). */
+    union { uint8_t forest_in_cnt; uint8_t partial_cnt; };
+    union { uint8_t empty_ticks; uint8_t idle_hold; };
+    union { uint16_t enter_high_cnt; uint16_t stay_ref; };
+    union { uint16_t enter_drop_cnt; uint16_t stay_lie; };
+    union { uint16_t exit_ema; uint16_t idle_ref; };
     uint16_t last_quiet_amp;
     uint32_t last_rms_sum;
 #ifdef YOW_CLIP
@@ -104,9 +108,9 @@ typedef struct {
     uint8_t clip_cmd; /* 1 = clips_on and 2 = clips_off received, not yet written to NVRAM */
 #ifdef YOW_CLIP
     uint8_t clip_dropped; /* v109: finished clips freed at sync start because too little heap was free (saturates at 255) */
-    uint8_t clip_pad;
+    union { uint8_t clip_pad; uint8_t partial_hi; }; /* v111: high byte of the in-bed no-heartbeat tick count */
 #else
-    uint16_t clip_pad;
+    union { uint16_t clip_pad; uint8_t partial_hi; };
 #endif
 } yow_state_t;
 

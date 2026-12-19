@@ -11,6 +11,9 @@
 - **Getting back into bed after a break no longer shows you away 3 minutes later**: after more than 5 minutes out of bed, the mat's first minutes back in are uploaded as empty (its own presence check lags about 2 minutes behind), and the hub took those as leaving the bed. It also made a mat look unavailable, because the hub then expected the frequent check-ins of an empty bed. Empty minutes now end a stay only after an occupied minute of that stay or 5 minutes after getting in.
 - The support report now also removes a Wi-Fi password written as `password: x`, `"password": "x"`, `psk=x` or `passphrase=x`, not only `password=x`.
 
+### Firmware (source in `firmware/`; nothing is flashed automatically)
+- **Test build `111`: a mat that sits up awake is no longer called out of bed.** On 2026-12-19 the right mat reported `out_of_bed` while its sleeper lay propped on an elbow on his phone (and an `asleep` push followed). Cause: the mat's fast presence code ended a stay after about 24 to 32 s without a strong heartbeat score, whatever weight was on the mat. `111` ends a stay only when the weight is gone: it learns the empty level of the mat while nobody is in bed and compares the load with it; weight without a heartbeat counts as in bed and awake (the asleep push is held back too). A real exit is expected to be reported about 1.5 to 2 min after standing up (the weight takes about 1 min to fall, then 24 to 32 s are counted; the old rule took about 70 s in total). If the weight never falls under the limit, the hold ends after 60 min. Emulator tests only, not on a mat yet; the recommended build is unchanged.
+
 ## 0.10.8
 
 ### New
