@@ -51,6 +51,7 @@ void host_log_printf(const char *fmt, uint32_t a, uint32_t b);
 uint32_t host_user_id(void);
 void host_event_post(const void *ev);
 uint32_t host_sync_tick(void);
+uint32_t host_epoch(void);
 void host_sync_push(uint32_t a, uint32_t tick, uint32_t c);
 
 #define WIFIM_STATE (host_wifim_state)
@@ -81,6 +82,7 @@ void host_sync_push(uint32_t a, uint32_t tick, uint32_t c);
 #define CALL_USER_ID() host_user_id()
 #define CALL_EVENT_POST(ev) host_event_post((ev))
 #define CALL_SYNC_TICK() host_sync_tick()
+#define CALL_EPOCH() host_epoch()
 #define CALL_SYNC_PUSH(a, t, c) host_sync_push((a), (t), (c))
 #define V101_FN static inline __attribute__((unused))
 #else
@@ -158,7 +160,7 @@ extern void yow_clip_flush(void);
 extern void yow_clip_idle(void);
 #endif
 
-#ifdef YOW_CLIP
+#if defined(YOW_CLIP) || defined(YOW_V112)
 #define YOW_ZERO_BYTES sizeof(yow_state_t)
 #else
 #define YOW_ZERO_BYTES 180u /* v106 state size: keeps the v106 and trap images byte-identical to v106 */
@@ -176,6 +178,10 @@ static inline void v101_init_state_if_needed(void) {
         YOW_STATE->magic = Y101_MAGIC;
     }
 }
+
+#if defined(YOW_V112) && defined(HOST_TEST)
+#include "admin_v112.h"
+#endif
 
 #ifdef YOW_PRESENCE_V111
 #ifdef HOST_TEST
@@ -545,6 +551,9 @@ V101_FN int yow_wifim_cleanup(int sync_rc) {
     v104_apply_pending_key();
 #ifdef YOW_CLIP
     yow_clip_flush();
+#endif
+#ifdef YOW_V112
+    yow_v112_apply();
 #endif
     volatile yow_state_t *const st = YOW_STATE;
 

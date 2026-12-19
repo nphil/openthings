@@ -252,6 +252,9 @@ def build_support_report(
         ]
         if dev.model == MODEL_WSM02:
             facts += [f"bed side {dev.bed_side}", f"{len(dev.engine.nights)} nights stored"]
+        rekey = hub.rekey.status(dev.mac)["state"] if hasattr(hub, "rekey") else "none"
+        if rekey != "none":
+            facts.append(f"Bluetooth key change {rekey}")
         reports = hub.mat_reports(dev.mac)
         if reports:
             newest = reports[-1]

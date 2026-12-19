@@ -20,6 +20,7 @@ OP_STOP = 2
 OP_CAPTURE_BASELINE = 3
 OP_SET_CALIB = 4
 OP_RESET_CALIB = 5
+OP_BLE_WAKE = 6  # firmware >= 112: start the Bluetooth window now (ignored while in bed)
 
 _MASK64 = 0xFFFFFFFFFFFFFFFF
 
@@ -81,6 +82,21 @@ def derive_live_key(mac: str, secret: str) -> bytes:
         return b""
     digest = hashlib.sha256(f"ot-live:{norm}:{sec}".encode("utf-8")).digest()
     return digest[:16]
+
+
+def rekey_proof(live_key: bytes, ts: int, kl_secret: str) -> str:
+    """The `X-Yow-Kl` header value (56 hex characters) that tells a mat to take a new Bluetooth key.
+
+    `ts` (u32 LE) + the 16 key bytes + SipHash-2-4 (u64 LE) over ``b"RKY1" + ts + key`` under the
+    mat's live key. The mat checks the proof, the clock (+-900 s) and that `ts` is newer than the
+    last one it took.
+    """
+    key = bytes.fromhex(kl_secret)
+    if len(key) != 16:
+        raise ValueError("a Bluetooth key is 32 hex characters")
+    stamp = struct.pack("<I", ts & 0xFFFFFFFF)
+    tag = siphash24(live_key, b"RKY1" + stamp + key)
+    return (stamp + key + struct.pack("<Q", tag)).hex()
 
 
 def encode_control_packet(
@@ -160,6 +176,7 @@ def decode_telemetry_packet(payload: bytes, key: bytes) -> dict[str, Any] | None
         "nv_dirty": bool(flags & 0x10),
         "cal_anchor_active": bool(flags & 0x20),
         "live_active": bool(flags & 0x40),
+        "ble_window_queued": bool(flags & 0x80),
         "calib_rev": int(calib_rev),
         "exit_empty_ticks": int(exit_empty_ticks),
         "tx_seq": int(tx_seq),

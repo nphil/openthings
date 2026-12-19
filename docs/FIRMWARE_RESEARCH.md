@@ -235,6 +235,27 @@ Propped on an elbow, the sleeper's heartbeat score stayed under 150 for long str
 
 **Tests.** 251 in `test_v107.py` across all builds, of which 13 are `PresenceExit111` (host simulation, plus the build 110 control) and 1 is `PresenceImage111` (the real image under Unicorn). A night on a mat must show: no `out_of_bed` while someone sits or lies awake; real exits still reported (time from standing up to the event); no `asleep` push while awake on the phone; heart rate coverage unchanged; no reboot.
 
+### v112: instant Bluetooth wake (op 6) and Bluetooth key change ([firmware/wsm02_v107/](../firmware/wsm02_v107/), `admin_v112.h`)
+
+**Answer first.** `wsm02_yow_112.bin` (923,576 B, SHA-256 `2dbe5aab0b2469105931d7acc2fc670c6934ac26733baffd3d75744e0cc7123f`, built and emulator-tested, **not flashed**) is `111` plus two admin features. B25: a signed UDP op 6 starts the mat's Bluetooth window within seconds. B24: a new key for the mat's Bluetooth login arrives over the encrypted check-in. `109`, `110` and `111` build byte-identical.
+
+**Op 6 (`V104_OP_BLE_WAKE`, UDP 8446, `v104_live.h`).** The packet is the usual 36-byte OTL1 control packet (28-byte header, then a u64 SipHash-2-4 tag under the live key); op 6 carries no secret and no payload. It is checked like every op (tag, then `seq` must be newer than the last one) and answered with one telemetry frame whose flag `0x80` means "Bluetooth window queued". Mechanism (`yow_v112_wake`, in the lwIP callback):
+1. Refused (reply with flag `0x80` clear) while `fast_in_bed != 0`, or while a reboot or live command is pending (`pending_cmd` 1 or 3).
+2. Otherwise `pending_cmd = 2` (the same state the `ble` remote command sets) and the stock sync request `SYNC_PUSH(5, SYNC_TICK(), 0xFFFFFFFF)` is posted (`0x9041`, a non-blocking queue send; queue handle `0x1FFF2D9C`, consumer: the processing task loop at `0x8D20`).
+3. A type 5 message runs `0x50D84(flags 0x20)`, which tail-calls the connection manager sync `0x1A4AC(2, flags)`. At the end of that sync `yow_wifim_cleanup` (hook `0x1A684`) sees command 2, releases Wi-Fi and returns 3, the stock path into the Bluetooth start at `0x1A5A4` (`CM_BLE_START_VA`). That start blocks, so it can only run in the task, never in the lwIP callback; this is why the op queues a sync instead of calling it.
+
+Expected latency a few seconds (the hub text says about 10 s). **Not proven in the simulator:** the whole stock processing task path (the unconditional run of a type 5 sync was read from the disassembly; a stock back-off at `0x8D90` / `0x8F40`, flag at state+0x1C and deadline at +0x20, might skip one), so the hub keeps the `ble` check-in command queued as the fallback. Op 6 works only while the mat's UDP listener is up (same as live).
+
+**`X-Yow-Kl` (TLS response header, `tls_http_read.c` `yow_v112_header`).** 56 hex characters: `ts` (u32 LE, 4 B), new key (16 B, the 32 hex characters as bytes), tag (u64 LE SipHash-2-4 under the live key `derive_live_key(mac, secret)` over `"RKY1" + ts + key`). The mat checks the tag, `|ts - epoch| <= 900 s`, epoch at least 1.6e9, and ignores `ts <= rk_ts` (replay). It stages the key; `yow_wifim_cleanup` applies it after the sync, so the sync itself is never disturbed. The hub sends the header only after it delivered the live key to that mat earlier in the run (`X-Yow-Live-Key`, applied at the end of a sync), because the proof is made under it.
+
+**Stock setter.** Item `0x79` is written with `DB_SET` (`0x1E501`) as 32 lowercase ASCII characters plus two NULs (34 bytes), exactly what the WPP `0x0134` handler (`0x10944`, TLV `0x0136`, copy with `pstrcpy` `0x53B62`) does; the write is skipped when the item already matches (idempotent retries). The item is read by the Bluetooth login at `0x19C56`, `0x19F68`, `0x2E046` and `0x1096E`. Other symbols: `DB_GET` `0x5308F`, `EPOCH` `0x553E1`, `WIFIM_STATE` `0x1FFF4694`, `CM_SYNC_HOOK_VA` `0x1A8AC`.
+
+**Outcome report.** At its next sync start the mat uploads 20 bytes (`YRKS`, `maint` type 9): `'YRKS'`, version 1, status (1 applied, 2 proof rejected, 3 write failed, 4 clock off, 5 bad format), two zero bytes, `rk_ts` (u32 LE), SipHash tag (u64) under the live key over the first 12 bytes; at most 3 tries per outcome. The key is never in any log, report or reply.
+
+**State and space.** The 112 state slot is 0xD8 bytes (magic `0x32313159`; the first start after the update zeroes it). The extension has 682 B free (it reuses the SipHash copy in the hole through defsyms).
+
+**Tests.** `AdminV112Host` (host simulation of op 6 gating and the header proof) and `AdminV112Image` (the real image under Unicorn: op 6 reply and queue, header accepted, forged / replayed / clock-off headers rejected, setter writes `0x79`, report contents) plus 4 `Recorder112` report tests, in `test_v107.py` (338 tests across all builds).
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column only; not in the live `storewamhf` row): collected and stored since the start; shown from integration `0.5.0`. In every CSV minute of the 15 nights stored on 2026-12-14 (both mats, all stages) it is `0`. The 75-99 values seen before `0.9.1` were HRV quality from the live row under the wrong type table. Only asleep minutes are counted.
@@ -279,6 +300,9 @@ python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 110 
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 111 --output wsm02_yow_111.bin
 # Expected output SHA-256: e7c48c2546608f5b8b79b73350b139dd16e133dca1e0ca460b2086027416bce2
 # (111 is 110 with the presence exit by weight, see "v111" above; 30 B of the extension left)
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 112 --output wsm02_yow_112.bin
+# Expected output SHA-256: 2dbe5aab0b2469105931d7acc2fc670c6934ac26733baffd3d75744e0cc7123f
+# (112 is 111 plus the Bluetooth wake op 6 and the Bluetooth key change, see "v112" above)
 # (--variant v106 rebuilds the exact v106 image)
 python3 firmware/wsm02_v107/test_v107.py
 

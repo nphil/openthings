@@ -181,7 +181,8 @@ def build(source, variant="109"):
     (YOW_IDLE_HEAP), reporting version 108; "109": the 108 image's trap holes and idle-heap sampling
     with the snoring clip recorder (clip.c, YOW_CLIP, CLIP_SHIFT 8) linked into those holes; "110": the 109 image
     with CLIP_SHIFT 5, reporting version 110; "111": the 110 image with the weight-based presence exit
-    (YOW_PRESENCE_V111), reporting version 111.
+    (YOW_PRESENCE_V111), reporting version 111; "112": the 111 image with the instant Bluetooth wake (OTL1 op 6)
+    and the re-key header (YOW_V112, admin_v112.h), reporting version 112, with a state slot of 0xD8 bytes.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -199,17 +200,20 @@ def build(source, variant="109"):
         clip_cflags = ["-DYOW_IDLE_HEAP"]
     if clip:
         presence = ["-DYOW_PRESENCE_V111"] if variant in C.PRESENCE_V111 else []
+        v112 = ["-DYOW_V112"] if variant in C.V112 else []
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in C.HOLES],
-            cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFTS[variant]}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u", *presence],
+            cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFTS[variant]}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u", *presence, *v112],
         )
         names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook", "yow_clip_idle")
         if presence:
             names += C.PRESENCE_V111_SYMBOLS
+        if v112:
+            names += C.V112_SYMBOLS
         require(set(names) <= clip_syms.keys(), "recorder symbols")
         clip_defs = [(n, clip_syms[n] | 1) for n in names]
-        clip_cflags = ["-DYOW_CLIP", *presence]
+        clip_cflags = ["-DYOW_CLIP", *presence, *v112]
     owner, symbols = compile_c(HERE / "owner_target.c", ".text.owner")
     require({"owner_url_target", "owner_wpp_170"} <= symbols.keys(), "owner symbols")
 
@@ -457,7 +461,8 @@ def build(source, variant="109"):
         thumb_bl(C.WIFIM_CLEANUP_HOOK_VA, wifim_cleanup_wrap) + bytes.fromhex("00bf00bf"),
     )
 
-    for va, (_, replacement) in C.PATCHES.items():
+    patches = C.patches_for(variant)
+    for va, (_, replacement) in patches.items():
         patch(va, bytes.fromhex(replacement))
 
     stub_va = None
@@ -524,7 +529,7 @@ def build(source, variant="109"):
         (0x364A8, 0x364C0, "b"),
         (0x3608E, 0x35CC6, "bhi.w"),
     ):
-        length = len(bytes.fromhex(C.PATCHES[va][1]))
+        length = len(bytes.fromhex(patches[va][1]))
         offset = C.app_offset(va)
         instruction(out[offset : offset + length], va, name, f"#{target:#x}")
 

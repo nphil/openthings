@@ -4,6 +4,9 @@
 #ifdef YOW_CLIP
 extern void yow_clip_cmd(const uint8_t *s, uint32_t len); /* v107 recorder, in a code hole */
 #endif
+#ifdef YOW_V112
+extern void yow_v112_header(const uint8_t *s, uint32_t len); /* v112 re-key header (admin_v112.h), in a code hole */
+#endif
 
 enum { STAGING_CAP = 0x1800 };
 
@@ -134,6 +137,10 @@ static inline void yow_scan_yow_headers(const uint8_t *buf, uint32_t len) {
                     st->fallback_dst_ip = ip;
                     st->fallback_dst_port = (uint16_t)port;
                 }
+#ifdef YOW_V112
+            } else {
+                yow_v112_header(ln + u, av - u); /* x-yow-kl: */
+#endif
             }
         }
         if (line_end >= len) break;

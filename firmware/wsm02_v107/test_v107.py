@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verification of WSM02 v107 to v109: the v106 suite on every image, the trap image, the idle-heap measurement and the clip recorder with its sync-cost measurement."""
 
+import ctypes
 import hashlib
 import math
 import os
@@ -21,7 +22,7 @@ sys.path.insert(0, str(HERE.parent / "tools"))
 from shell_closure import Closure  # noqa: E402
 from unicorn.arm_const import (  # noqa: E402
     UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4,
-    UC_ARM_REG_SP,
+    UC_ARM_REG_R5, UC_ARM_REG_R8, UC_ARM_REG_SP,
 )
 from unicorn import UC_HOOK_CODE  # noqa: E402
 
@@ -35,6 +36,7 @@ PINNED_IMAGES = {
     "109": "e9a5ebfd92807290b7e02d5ce6019c9cdcea93078691fac5822907abe46602e4",
     "110": "124b74f6b508f4ee506554932846eaf97890f47825d9880a345ba174234b31f8",
     "111": "e7c48c2546608f5b8b79b73350b139dd16e133dca1e0ca460b2086027416bce2",
+    "112": "2dbe5aab0b2469105931d7acc2fc670c6934ac26733baffd3d75744e0cc7123f",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -51,6 +53,31 @@ BLOCK, WIRE_BLOCK, MAX_BLOCKS, MIN_BLOCKS = 1200, 604, 56, 8
 CLIP_FIXED = 270 + 16  # clip_t before the wire bytes (12 fields, 2 more, 256 reply buffer) plus the YSNC header
 MALLOC_HEADER, RESERVE_MIN = 8, 11264
 CLIP_BYTES = CLIP_FIXED + MAX_BLOCKS * WIRE_BLOCK
+
+
+def magic(variant):
+    """State magic of an image variant (112 has its own, see yow_state.h)."""
+    return 0x32313159 if variant in C.V112 else MAGIC
+
+
+SIP = B.TestWsm02V101._py_siphash24
+LIVE_KEY = bytes(range(16))
+NEW_KEY = bytes.fromhex("00112233445566778899aabbccddeeff")
+EPOCH_NOW = 1_700_000_000
+# state slot offsets of build 112 (yow_state.h): pending_cmd, has_live_key, live_key, then the re-key fields
+OFF_PENDING, OFF_HAS_KEY, OFF_LIVE_KEY, OFF_RK_KEY, OFF_RK_TS, OFF_RK_DIRTY, OFF_RK_REP, OFF_RK_TRIES = 35, 125, 132, 192, 208, 212, 213, 214
+
+
+def kl_value(ts=EPOCH_NOW, key=NEW_KEY, live=LIVE_KEY, flip=False):
+    """Body of the X-Yow-Kl header: hex of ts, key, SipHash tag over "RKY1" + ts + key."""
+    body = struct.pack("<I", ts) + key
+    tag = SIP(live, b"RKY1" + body) ^ (1 if flip else 0)
+    return (body + struct.pack("<Q", tag)).hex()
+
+
+def ctrl_packet(key, op, seq):
+    hdr = struct.pack("<4sBBBBIHHBBH8s", b"OTL1", op, 5, 10, 1, seq, 0, 0, 0, 0, 0, b"\x00" * 8)
+    return hdr + struct.pack("<Q", SIP(key, hdr))
 
 
 def alloc_for(blocks):
@@ -138,6 +165,10 @@ class RecorderImage111(RecorderImage):
     VARIANT = "111"
 
 
+class RecorderImage112(RecorderImage):
+    VARIANT = "112"
+
+
 class IdleHeapImage(B.TestWsm02V101):
     VARIANT = "108"
     BODY_TAIL = ',"fi":0,"mi":0'
@@ -151,7 +182,7 @@ class Images(unittest.TestCase):
         cls.stock = B.read_pinned(B.STOCK_PATH)
         cls.img = {}
         cls.meta = {}
-        for v in ("v106", "107t", "108", "109", "110", "111"):
+        for v in ("v106", "107t", "108", "109", "110", "111", "112"):
             cls.img[v], cls.meta[v] = B.build(cls.stock, v)
         cls.base = {v: cls.img[v] for v in cls.img}
 
@@ -196,7 +227,7 @@ class Images(unittest.TestCase):
         self.assertTrue(all(i < 0x100 or i in words or i >= len(t) - 16 for i in outside), outside)
 
     def test_console_table_points_nowhere_into_holes_and_keeps_core_commands(self):
-        for variant in ("107t", "108", "109", "110", "111"):
+        for variant in ("107t", "108", "109", "110", "111", "112"):
             img = self.img[variant]
             stub = self.meta[variant]["consoleStubVa"]
             self.assertEqual(img[C.app_offset(stub) : C.app_offset(stub) + 4], C.STUB_BYTES)
@@ -286,7 +317,7 @@ class Recorder(unittest.TestCase):
         am.stubs[0x31A0C] = self._post
         am.stubs[LOOP] = self._loop
         self.heap_used = False
-        self.w8(STATE, struct.pack("<I", MAGIC))
+        self.w8(STATE, struct.pack("<I", magic(self.VARIANT)))
         self.set_state(clip_optin=1, clip_flags=6, fast_in_bed=1)
         self.u.mem_write(HEAP_FREE, struct.pack("<I", 100000))
 
@@ -900,7 +931,7 @@ class Recorder(unittest.TestCase):
         resp = b"HTTP/1.1 200 OK\r\nX-Yow-Cmd: clips_on\r\n\r\n{\"status\":0}"
         am = B.AppMachine(self.image)
         u = am.uc
-        u.mem_write(STATE, struct.pack("<I", MAGIC))
+        u.mem_write(STATE, struct.pack("<I", magic(self.VARIANT)))
         u.mem_write(0x20003000, struct.pack("<I", 0x20003100))
 
         def ret(v):
@@ -960,6 +991,70 @@ class Recorder111(Recorder):
     """Build 111 carries the build 110 recorder unchanged next to the presence exit code in the holes."""
 
     VARIANT = "111"
+
+
+class Recorder112(Recorder):
+    """Build 112 carries the build 111 recorder unchanged next to the wake and re-key code in the holes.
+
+    The re-key outcome report (YRKS) is one small upload at the start of a sync."""
+
+    VARIANT = "112"
+
+    def arm_report(self, rep=1, tries=0, ts=EPOCH_NOW, live=True):
+        self.w8(STATE + OFF_HAS_KEY, bytes([1 if live else 0]))
+        self.w8(STATE + OFF_LIVE_KEY, LIVE_KEY)
+        self.w8(STATE + OFF_RK_TS, struct.pack("<I", ts))
+        self.w8(STATE + OFF_RK_REP, bytes([rep]))
+        self.w8(STATE + OFF_RK_TRIES, bytes([tries]))
+
+    def rd_state(self, off, n=1):
+        return bytes(self.u.mem_read(STATE + off, n))
+
+    def test_the_outcome_is_reported_once_in_a_signed_upload_and_then_cleared(self):
+        self.arm_report(rep=1)
+        self.set_heap(60_000)
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.posts[0][0], 9, "the stock binary upload type the clip upload uses")
+        body = b"".join(self.body_chunks)
+        self.assertEqual(len(body), 20)
+        self.assertEqual(body[:8], b"YRKS\x01\x01\x00\x00")
+        self.assertEqual(struct.unpack_from("<I", body, 8)[0], EPOCH_NOW)
+        self.assertEqual(struct.unpack_from("<Q", body, 12)[0], SIP(LIVE_KEY, body[:12]))
+        self.assertEqual(self.rd_state(OFF_RK_REP), b"\x00")
+        self.assertEqual(self.free_calls, [ARENA], "the report block is freed")
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(len(self.posts), 1, "reported once")
+
+    def test_the_report_never_contains_the_key_and_failures_are_reported_too(self):
+        self.arm_report(rep=2)
+        self.w8(STATE + OFF_RK_KEY, NEW_KEY)
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        body = b"".join(self.body_chunks)
+        self.assertEqual(body[5], 2)
+        self.assertNotIn(NEW_KEY, body)
+        self.assertNotIn(NEW_KEY.hex().encode(), body)
+
+    def test_a_failed_upload_is_retried_at_most_three_times_per_outcome(self):
+        self.arm_report(rep=1)
+        self.post_rc = -1
+        for _ in range(5):
+            self.heap_used = False
+            self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(len(self.posts), 3)
+        self.assertEqual((self.rd_state(OFF_RK_REP), self.rd_state(OFF_RK_TRIES)), (b"\x01", b"\x03"))
+        self.post_rc, self.post_status = 0, 5  # the hub answered with a non-zero status: not confirmed
+        self.arm_report(rep=1, tries=2)
+        self.heap_used = False
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(self.rd_state(OFF_RK_REP), b"\x01")
+
+    def test_nothing_is_reported_without_an_outcome_or_without_a_live_key(self):
+        self.arm_report(rep=0)
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.arm_report(rep=1, live=False)
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(self.posts, [])
 
 
 class MicBench(unittest.TestCase):
@@ -1053,7 +1148,7 @@ class IdleHeap(MicBench):
     def test_state_is_the_two_recorder_words_and_starts_empty(self):
         self.assertEqual(self.state_size, 192)
         self.mic()
-        self.assertEqual(self.u32(STATE), MAGIC)  # state initialised by the first block
+        self.assertEqual(self.u32(STATE), magic(self.VARIANT))  # state initialised by the first block
         self.assertEqual(self.idle(), (0, 0))
         self.mic(wifim=0)
         self.assertEqual(self.idle(), (50000, 50000))
@@ -1181,7 +1276,7 @@ class SyncCost(MicBench):
     def test_state_starts_empty_and_the_first_sample_never_counts_the_boot_dip(self):
         self.assertEqual(self.state_size, 192)
         self.mic()
-        self.assertEqual((self.u32(STATE), self.idle()), (MAGIC, (0, 0)))
+        self.assertEqual((self.u32(STATE), self.idle()), (magic(self.VARIANT), (0, 0)))
         # the allocator's boot-time low-water mark (13,184 B on the left mat) is not a sync cost
         self.set_heap(24_152, 13_184)
         self.mic(wifim=0)
@@ -1285,6 +1380,12 @@ class SyncCost111(SyncCost):
     """Build 111 measures exactly like 110."""
 
     VARIANT = "111"
+
+
+class SyncCost112(SyncCost):
+    """Build 112 measures exactly like 111."""
+
+    VARIANT = "112"
 
 
 class PresenceExit111(unittest.TestCase):
@@ -1547,6 +1648,451 @@ class PresenceImage111(unittest.TestCase):
             if step(8700, 720):
                 break
         self.assertEqual(step(8700, 720), 1)
+
+
+class AdminV112Host(unittest.TestCase):
+    """Op 6 (instant Bluetooth wake) and the re-key header of build 112, compiled for the host (admin_v112.h, v104_live.h)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir, cls.sim = B.compile_host_sim(("-DYOW_V112", "-DYOW_PRESENCE_V111"))
+        s = cls.sim
+        s.sim_set_epoch.argtypes = [ctypes.c_uint32]
+        s.sim_set_live_key.argtypes = [ctypes.c_char_p]
+        s.sim_v112_header.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
+        s.sim_rk_dirty.restype = ctypes.c_uint8
+        s.sim_rk_rep.restype = ctypes.c_uint8
+        s.sim_rk_ts.restype = ctypes.c_uint32
+        s.sim_rk_key.argtypes = [ctypes.c_char_p]
+        s.sim_kl_reset.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        s.sim_kl_set_calls.restype = ctypes.c_int
+        s.sim_kl_item.argtypes = [ctypes.c_char_p]
+        s.sim_udp_inject.argtypes = [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint16]
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in Path(cls.dir).iterdir():
+            p.unlink(missing_ok=True)
+        Path(cls.dir).rmdir()
+
+    def start(self, in_bed=0, with_key=True):
+        s = self.sim
+        s.host_reset()
+        s.sim_sleep_reset(in_bed)
+        s.sim_set_epoch(EPOCH_NOW)
+        s.sim_kl_reset(0, b"", 0)
+        if with_key:
+            s.sim_set_live_key(LIVE_KEY)
+        self.seq = 100
+
+    def wake(self, key=LIVE_KEY, seq=None):
+        if seq is None:
+            self.seq += 1
+            seq = self.seq
+        s = self.sim
+        before = s.sim_get_tx_count()
+        s.sim_udp_inject(ctrl_packet(key, 6, seq), 36, 0x0100A8C0, 8446)
+        return s.sim_get_tx_count() - before
+
+    def tx(self):
+        buf = (ctypes.c_uint8 * 64)()
+        self.sim.sim_get_tx_pkt(buf)
+        return bytes(buf)
+
+    # ---- op 6 ---------------------------------------------------------
+    def test_wake_with_the_bed_empty_queues_the_ble_command_and_one_sync_and_acks_once(self):
+        self.start(in_bed=0)
+        self.assertEqual(self.wake(), 1)
+        self.assertEqual(self.sim.sim_get_pending_cmd(), 2, "the same pending command the `ble` remote command sets")
+        self.assertEqual(self.sim.sim_sync_count(), 1, "one stock sync request (SYNC_PUSH 5, tick, all flags)")
+        pkt = self.tx()
+        self.assertEqual(pkt[:4], b"OTT1")
+        self.assertEqual(pkt[5] & 0x80, 0x80, "telemetry says a Bluetooth window is queued")
+        self.assertEqual(struct.unpack_from("<Q", pkt, 56)[0], SIP(LIVE_KEY, pkt[:56]))
+        self.assertEqual(self.sim.sim_get_pbuf_outstanding(), 0)
+        # a second wake before the window opened does not add another command, it does ask for a sync again
+        self.assertEqual(self.wake(), 1)
+        self.assertEqual(self.sim.sim_get_pending_cmd(), 2)
+
+    def test_the_sync_after_a_wake_ends_in_the_stock_ble_return_code(self):
+        self.start(in_bed=0)
+        self.sim.sim_set_wifim_state(4)
+        self.wake()
+        self.assertEqual(self.sim.sim_wifim_cleanup(0), 3, "yow_wifim_cleanup(cmd 2) releases Wi-Fi and returns 3 (stock Bluetooth start)")
+        self.assertEqual(self.sim.sim_get_pending_cmd(), 0)
+        self.assertEqual(self.sim.sim_get_deinit_calls(), 1)
+
+    def test_wake_is_ignored_in_bed_but_still_acked_without_the_queued_flag(self):
+        self.start(in_bed=1)
+        self.assertEqual(self.wake(), 1)
+        self.assertEqual(self.sim.sim_get_pending_cmd(), 0)
+        self.assertEqual(self.sim.sim_sync_count(), 0)
+        self.assertEqual(self.tx()[5] & 0x80, 0)
+
+    def test_wake_with_a_wrong_mac_or_a_replayed_or_old_seq_does_nothing(self):
+        self.start(in_bed=0)
+        self.assertEqual(self.wake(key=b"\xff" * 16), 0)
+        self.assertEqual((self.sim.sim_get_pending_cmd(), self.sim.sim_sync_count()), (0, 0))
+        self.assertEqual(self.wake(seq=500), 1)
+        self.sim.sim_set_pending_cmd(0)
+        for seq in (500, 499, 1):
+            self.assertEqual(self.wake(seq=seq), 0, seq)
+        self.assertEqual((self.sim.sim_get_pending_cmd(), self.sim.sim_sync_count()), (0, 1))
+        self.assertEqual(self.wake(seq=501), 1)
+
+    def test_wake_with_no_live_key_does_nothing(self):
+        self.start(in_bed=0, with_key=False)
+        self.assertEqual(self.wake(), 0)
+        self.assertEqual(self.sim.sim_get_pending_cmd(), 0)
+
+    def test_wake_never_replaces_a_waiting_reboot_or_live_request(self):
+        for pending in (1, 3):
+            self.start(in_bed=0)
+            self.sim.sim_set_pending_cmd(pending)
+            self.assertEqual(self.wake(), 1)
+            self.assertEqual((self.sim.sim_get_pending_cmd(), self.sim.sim_sync_count()), (pending, 0))
+            self.assertEqual(self.tx()[5] & 0x80, 0)
+
+    # ---- re-key header --------------------------------------------------
+    def header(self, value, name=b"kl: "):
+        if isinstance(value, str):
+            value = value.encode()
+        self.sim.sim_v112_header(name + value, len(name) + len(value))
+
+    def stored_key(self):
+        out = ctypes.create_string_buffer(16)
+        self.sim.sim_rk_key(out)
+        return out.raw
+
+    def item(self):
+        out = ctypes.create_string_buffer(34)
+        self.sim.sim_kl_item(out)
+        return out.raw
+
+    def test_a_valid_proof_stages_then_the_end_of_sync_writes_the_stock_item_and_reports_success(self):
+        self.start()
+        self.header(kl_value())
+        s = self.sim
+        self.assertEqual((s.sim_rk_dirty(), s.sim_rk_ts(), self.stored_key()), (1, EPOCH_NOW, NEW_KEY))
+        self.assertEqual(s.sim_kl_set_calls(), 0, "nothing is written while the check-in is still running")
+        s.sim_wifim_cleanup(0)
+        self.assertEqual(s.sim_kl_set_calls(), 1)
+        self.assertEqual(self.item(), NEW_KEY.hex().encode() + b"\0\0", "the stock item 0x79: 32 characters and two NULs")
+        self.assertEqual((s.sim_rk_dirty(), s.sim_rk_rep(), self.stored_key()), (0, 1, bytes(16)), "key wiped after the write")
+
+    def test_the_same_proof_repeated_in_one_check_in_is_applied_once(self):
+        self.start()
+        for _ in range(3):
+            self.header(kl_value())
+        self.sim.sim_wifim_cleanup(0)
+        for _ in range(2):
+            self.header(kl_value())
+        self.sim.sim_wifim_cleanup(0)
+        self.assertEqual((self.sim.sim_kl_set_calls(), self.sim.sim_rk_rep()), (1, 1))
+
+    def test_a_key_that_is_already_set_is_not_written_again_but_is_still_reported(self):
+        self.start()
+        self.sim.sim_kl_reset(1, NEW_KEY.hex().encode(), 0)
+        self.header(kl_value())
+        self.sim.sim_wifim_cleanup(0)
+        self.assertEqual((self.sim.sim_kl_set_calls(), self.sim.sim_rk_rep()), (0, 1))
+
+    def test_a_newer_proof_replaces_the_key_and_an_older_one_is_ignored(self):
+        self.start()
+        self.header(kl_value())
+        self.sim.sim_wifim_cleanup(0)
+        newer = bytes(reversed(NEW_KEY))
+        self.header(kl_value(ts=EPOCH_NOW + 60, key=newer))
+        self.header(kl_value(ts=EPOCH_NOW - 60, key=bytes(16)))
+        self.assertEqual((self.sim.sim_rk_ts(), self.stored_key()), (EPOCH_NOW + 60, newer))
+        self.sim.sim_wifim_cleanup(0)
+        self.assertEqual(self.item(), newer.hex().encode() + b"\0\0")
+
+    def test_the_header_name_matches_any_case(self):
+        self.start()
+        self.header(kl_value(), name=b"KL:")
+        self.assertEqual(self.sim.sim_rk_dirty(), 1)
+
+    def test_a_bad_proof_is_rejected_with_no_write_and_the_outcome_is_proof(self):
+        self.start()
+        for bad in (kl_value(flip=True), kl_value(live=bytes(16)), kl_value(key=NEW_KEY).replace(NEW_KEY.hex(), bytes(16).hex())):
+            self.sim.sim_kl_reset(0, b"", 0)
+            self.header(bad)
+            self.assertEqual((self.sim.sim_rk_dirty(), self.stored_key()), (0, bytes(16)), bad)
+            self.sim.sim_wifim_cleanup(0)
+            self.assertEqual(self.sim.sim_kl_set_calls(), 0, bad)
+        self.assertEqual(self.sim.sim_rk_rep(), 2)
+
+    def test_no_live_key_means_no_proof_check_and_no_write(self):
+        self.start(with_key=False)
+        self.header(kl_value())
+        self.sim.sim_wifim_cleanup(0)
+        self.assertEqual((self.sim.sim_rk_dirty(), self.sim.sim_kl_set_calls(), self.sim.sim_rk_rep()), (0, 0, 2))
+
+    def test_malformed_or_wrong_length_headers_are_rejected_with_no_write(self):
+        self.start()
+        good = kl_value()
+        for bad in (good[:-1], good + "0", good[:-2], "", "zz" + good[2:], good[:10] + "g" + good[11:], good + good):
+            self.sim.sim_wifim_cleanup(0)
+            self.sim.sim_kl_reset(0, b"", 0)
+            self.header(bad)
+            self.assertEqual(self.sim.sim_rk_dirty(), 0, bad)
+            self.sim.sim_wifim_cleanup(0)
+            self.assertEqual(self.sim.sim_kl_set_calls(), 0, bad)
+        self.assertEqual(self.sim.sim_rk_rep(), 5)
+        self.header(good, name=b"kx: ")  # not the re-key header: ignored entirely
+        self.assertEqual(self.sim.sim_rk_dirty(), 0)
+
+    def test_a_proof_far_from_the_mats_clock_or_with_no_clock_is_refused(self):
+        self.start()
+        for ts in (EPOCH_NOW + 901, EPOCH_NOW - 901):
+            self.header(kl_value(ts=ts))
+            self.assertEqual(self.sim.sim_rk_dirty(), 0, ts)
+        self.assertEqual(self.sim.sim_rk_rep(), 4)
+        self.start()
+        self.sim.sim_set_epoch(0)
+        self.header(kl_value(ts=0x10))
+        self.header(kl_value(ts=1))
+        self.assertEqual((self.sim.sim_rk_dirty(), self.sim.sim_rk_rep()), (0, 4))
+        self.start()
+        self.header(kl_value(ts=EPOCH_NOW + 899))
+        self.assertEqual(self.sim.sim_rk_dirty(), 1)
+
+    def test_a_failing_stock_setter_reports_write_and_never_keeps_the_key(self):
+        self.start()
+        self.sim.sim_kl_reset(0, b"", -1)
+        self.header(kl_value())
+        self.sim.sim_wifim_cleanup(0)
+        self.assertEqual((self.sim.sim_kl_set_calls(), self.sim.sim_rk_rep(), self.stored_key()), (1, 3, bytes(16)))
+        # the hub repeats the header with a new time: it is tried again
+        self.sim.sim_kl_reset(0, b"", 0)
+        self.header(kl_value(ts=EPOCH_NOW + 5))
+        self.sim.sim_wifim_cleanup(0)
+        self.assertEqual((self.sim.sim_kl_set_calls(), self.sim.sim_rk_rep()), (1, 1))
+
+    def test_a_later_failure_does_not_hide_a_success_that_is_still_to_be_reported(self):
+        self.start()
+        self.header(kl_value())
+        self.sim.sim_wifim_cleanup(0)
+        self.header(kl_value(flip=True))
+        self.assertEqual(self.sim.sim_rk_rep(), 1)
+
+    def test_nothing_is_logged_and_the_state_slot_keeps_no_key_after_the_write(self):
+        self.start()
+        self.header(kl_value())
+        self.sim.sim_wifim_cleanup(0)
+        self.assertEqual(self.sim.sim_log_count(), 0)
+
+    def test_an_uninitialised_slot_ignores_wake_and_header(self):
+        self.start()
+        self.sim.sim_set_magic(0)
+        self.header(kl_value())
+        self.assertEqual(self.sim.sim_rk_dirty(), 0)
+        self.sim.sim_v112_wake()
+        self.assertEqual(self.sim.sim_get_pending_cmd(), 0)
+
+
+class AdminV112Image(unittest.TestCase):
+    """The same two features through the built 112 image: extension hooks, the code linked into the holes and the stock return paths."""
+
+    S = STATE
+
+    @classmethod
+    def setUpClass(cls):
+        if not B.STOCK_PATH.is_file():
+            raise unittest.SkipTest("set WSM02_STOCK_PATH")
+        cls.image, cls.meta = B.build(B.read_pinned(B.STOCK_PATH), "112")
+        cls.o_bed = state_offsets()[0]
+
+    def machine(self, in_bed=0, live=True, epoch=EPOCH_NOW):
+        am = B.AppMachine(self.image)
+        u = am.uc
+        u.mem_write(self.S, struct.pack("<I", magic("112")))
+        u.mem_write(self.S + self.o_bed, bytes([in_bed]))
+        if live:
+            u.mem_write(self.S + OFF_LIVE_KEY, LIVE_KEY)
+            u.mem_write(self.S + OFF_HAS_KEY, b"\x01")
+        u.mem_write(WIFIM, b"\x04")
+        self.pushes, self.db_sets, self.db = [], [], {}
+        am.stub_return(0x553E0, lambda uc: epoch)
+        am.stub_return(0x374B0, lambda uc: 7)
+        am.stub_return(0x9040, lambda uc: self.pushes.append(tuple(uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))))
+
+        def db_get(uc):
+            item, buf, ln = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+            if item not in self.db:
+                return 1
+            uc.mem_write(buf, self.db[item][:ln])
+            return 0
+
+        def db_set(uc):
+            item, buf, ln = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+            self.db_sets.append((item, bytes(uc.mem_read(buf, ln))))
+            self.db[item] = self.db_sets[-1][1]
+            return 0
+
+        am.stub_return(0x5308E, db_get)
+        am.stub_return(0x1E500, db_set)
+        return am
+
+    def rd(self, am, off, n=1):
+        return bytes(am.uc.mem_read(self.S + off, n))
+
+    # ---- op 6 through the real receive callback ---------------------------
+    def udp(self, am, packets):
+        u = am.uc
+        sent, allocs, rx = [], [], []
+        pbuf_tx = 0x20005000
+        u.mem_write(pbuf_tx + 4, struct.pack("<I", 0x20005020))
+
+        def ret(v):
+            u.reg_write(UC_ARM_REG_R0, v & 0xFFFFFFFF)
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+
+        am.stubs.update({
+            0x58AAA: lambda _u: ret(0x20004800),
+            0x43EA0: lambda _u: ret(0),
+            0x44228: lambda uc: (rx.append(uc.reg_read(UC_ARM_REG_R1)) or ret(0)),
+            0x3FE20: lambda uc: (allocs.append(1) or ret(pbuf_tx)),
+            0x3FD74: lambda uc: ret(1),
+            0x44108: lambda uc: (sent.append(bytes(uc.mem_read(0x20005020, 64))) or ret(0)),
+            0x58BE0: lambda _u: ret(5000),
+            0x43B5C: lambda uc: ret(0),
+        })
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        u.reg_write(UC_ARM_REG_R0, 0)
+        am.stop_addrs = {B.STOP}
+        u.emu_start(self.meta["v101_symbols"]["v104_udp_init_cb"] | 1, B.STOP, count=50000)
+        self.assertEqual(len(rx), 1)
+        counts = []
+        for pkt in packets:
+            before = len(sent)
+            pbuf_rx = 0x20006000
+            u.mem_write(pbuf_rx + 4, struct.pack("<I", 0x20006020))
+            u.mem_write(pbuf_rx + 8, struct.pack("<HH", 36, 36))
+            u.mem_write(0x20006020, pkt)
+            u.mem_write(0x20006100, bytes([192, 0, 2, 7]))
+            u.reg_write(UC_ARM_REG_SP, B.STACK - 4)
+            u.mem_write(B.STACK - 4, struct.pack("<I", 55123))
+            u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+            u.reg_write(UC_ARM_REG_R0, 0)
+            u.reg_write(UC_ARM_REG_R1, 0x20004800)
+            u.reg_write(UC_ARM_REG_R2, pbuf_rx)
+            u.reg_write(UC_ARM_REG_R3, 0x20006100)
+            u.emu_start(rx[0], B.STOP, count=200000)
+            self.assertEqual(u.reg_read(UC_ARM_REG_SP), B.STACK - 4)
+            counts.append(len(sent) - before)
+        return counts, sent
+
+    def test_op6_with_the_bed_empty_reaches_the_stock_sync_request_and_acks(self):
+        am = self.machine(in_bed=0)
+        counts, sent = self.udp(am, [ctrl_packet(LIVE_KEY, 6, 10)])
+        self.assertEqual(counts, [1])
+        self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
+        self.assertEqual(self.rd(am, OFF_PENDING), b"\x02")
+        self.assertEqual(sent[0][:4], b"OTT1")
+        self.assertEqual(sent[0][5] & 0x80, 0x80)
+        self.assertEqual(struct.unpack_from("<Q", sent[0], 56)[0], SIP(LIVE_KEY, sent[0][:56]))
+
+    def test_op6_in_bed_is_ignored_and_bad_mac_or_replay_is_rejected(self):
+        am = self.machine(in_bed=1)
+        counts, sent = self.udp(am, [ctrl_packet(LIVE_KEY, 6, 10)])
+        self.assertEqual((counts, self.pushes, self.rd(am, OFF_PENDING)), ([1], [], b"\x00"))
+        self.assertEqual(sent[0][5] & 0x80, 0)
+        am = self.machine(in_bed=0)
+        counts, _ = self.udp(am, [ctrl_packet(b"\xaa" * 16, 6, 10), ctrl_packet(LIVE_KEY, 6, 20), ctrl_packet(LIVE_KEY, 6, 20), ctrl_packet(LIVE_KEY, 6, 19)])
+        self.assertEqual(counts, [0, 1, 0, 0])
+        self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
+
+    def test_the_sync_after_op6_leaves_through_the_stock_bluetooth_start(self):
+        am = self.machine(in_bed=0)
+        self.udp(am, [ctrl_packet(LIVE_KEY, 6, 10)])
+        u = am.uc
+        am.stub_return(0x2C75C, lambda _uc: 0)
+        am.stub_return(0x2BECC, lambda _uc: 0)
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_R4, 0)
+        u.reg_write(UC_ARM_REG_R8, 0)
+        am.stop_addrs = {C.CM_BLE_START_VA}
+        u.emu_start(C.WIFIM_CLEANUP_HOOK_VA | 1, C.CM_BLE_START_VA, count=20000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_PC), C.CM_BLE_START_VA)
+        self.assertEqual(self.rd(am, OFF_PENDING), b"\x00")
+
+    # ---- re-key header through the real response scanner ------------------
+    def response(self, am, *headers):
+        resp = b"HTTP/1.1 200 OK\r\n" + b"".join(h + b"\r\n" for h in headers) + b"\r\n{\"status\":0}"
+        u = am.uc
+        u.mem_write(0x20003000, struct.pack("<I", 0x20003100))
+
+        def ret(v):
+            u.reg_write(UC_ARM_REG_R0, v & 0xFFFFFFFF)
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+
+        am.stubs.update({
+            C.MALLOC & ~1: lambda _u: ret(0x20004000),
+            C.FREE & ~1: lambda _u: ret(0),
+            C.TLS_READ & ~1: lambda uc: (uc.mem_write(uc.reg_read(UC_ARM_REG_R0), resp) or ret(len(resp))),
+            C.HTTP_PARSE & ~1: lambda _u: ret(0),
+        })
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        u.reg_write(UC_ARM_REG_R0, 0x20003000)
+        am.stop_addrs = {B.STOP}
+        u.emu_start(self.meta["helper_va"] | 1, B.STOP, count=200000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_SP), B.STACK)
+
+    def cleanup(self, am):
+        """The end of a sync through the patched hook (pending command 0: the normal standby return)."""
+        u = am.uc
+        am.stub_return(0x2C75C, lambda _uc: 0)
+        am.stub_return(0x2BECC, lambda _uc: 0)
+        am.stub_return(0x3C3C8, lambda _uc: 0)  # the tcpip callback the UDP listener is (re)started through
+        am.stub_return(0x58BE0, lambda _uc: 5000)
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_R4, 0)
+        u.reg_write(UC_ARM_REG_R5, 0)
+        u.reg_write(UC_ARM_REG_R8, 0)
+        am.stop_addrs = {0x1A688}
+        u.emu_start(C.WIFIM_CLEANUP_HOOK_VA | 1, 0x1A688, count=50000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_SP), B.STACK)
+
+    def test_a_valid_header_is_staged_by_the_scanner_and_written_at_the_end_of_the_sync(self):
+        am = self.machine()
+        self.response(am, b"X-Yow-Kl: " + kl_value().encode())
+        self.assertEqual((self.rd(am, OFF_RK_DIRTY), self.rd(am, OFF_RK_KEY, 16)), (b"\x01", NEW_KEY))
+        self.assertEqual(struct.unpack("<I", self.rd(am, OFF_RK_TS, 4))[0], EPOCH_NOW)
+        self.assertEqual(self.db_sets, [], "no write inside the response")
+        self.cleanup(am)
+        self.assertEqual(self.db_sets, [(0x79, NEW_KEY.hex().encode() + b"\0\0")])
+        self.assertEqual((self.rd(am, OFF_RK_DIRTY), self.rd(am, OFF_RK_REP), self.rd(am, OFF_RK_KEY, 16)), (b"\x00", b"\x01", bytes(16)))
+
+    def test_bad_proofs_and_malformed_headers_never_reach_the_setter(self):
+        good = kl_value()
+        for bad in (kl_value(flip=True), good[:-2], good + "00", "x" * 56):
+            am = self.machine()
+            self.response(am, b"X-Yow-Kl: " + bad.encode())
+            self.cleanup(am)
+            self.assertEqual(self.db_sets, [], bad)
+            self.assertEqual(self.rd(am, OFF_RK_KEY, 16), bytes(16), bad)
+        am = self.machine(live=False)
+        self.response(am, b"X-Yow-Kl: " + good.encode())
+        self.cleanup(am)
+        self.assertEqual(self.db_sets, [])
+
+    def test_other_x_yow_headers_still_work_next_to_the_rekey_header(self):
+        am = self.machine()
+        self.response(am, b"X-Yow-Cmd: ble", b"X-Yow-Kl: " + kl_value().encode())
+        self.assertEqual((self.rd(am, OFF_PENDING), self.rd(am, OFF_RK_DIRTY)), (b"\x02", b"\x01"))
+        am = self.machine()
+        self.response(am, b"X-Yow-Kl: " + kl_value().encode(), b"X-Yow-Cmd: reboot")
+        self.assertEqual((self.rd(am, OFF_PENDING), self.rd(am, OFF_RK_DIRTY)), (b"\x01", b"\x01"))
+
+    def test_the_rekey_code_lives_in_holes_and_the_wake_code_too(self):
+        syms = self.meta["clipSymbols"]
+        for name in C.V112_SYMBOLS:
+            self.assertTrue(any(s <= syms[name] < e for _, s, e, _ in C.HOLES), name)
+        self.assertGreaterEqual(self.meta["extensionFreeBeforeTail"], 200)
 
 
 if __name__ == "__main__":
