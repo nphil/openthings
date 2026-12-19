@@ -1715,6 +1715,56 @@ async def configure_wifi_on_stream(
     return res
 
 
+async def async_change_wifi(
+    hass: HomeAssistant,
+    address: str,
+    kl_secret: str,
+    ssid: str,
+    password: str,
+    *,
+    owner_host_for: Callable[[str], str],
+    guard: Callable[[], None] | None = None,
+    wait_seconds: int = 120,
+    preferred_source: str = "",
+) -> dict[str, Any]:
+    """Move a set-up mat to another Wi-Fi network over BLE and restart it.
+
+    The mat keeps the transport it already reports to (read from the mat; HTTPS when it
+    cannot be read) and is pointed at ``owner_host_for(transport)`` again, so it keeps
+    syncing to this hub from the new network. ``guard`` runs once the mat is connected and
+    before anything is written; it raises to stop the change (someone got into the bed).
+    The mat restarts only when the network was joined and saved.
+    """
+    addr = address.strip().upper()
+    async with _get_ble_lock(addr):
+        client = None
+        try:
+            client, stream, adv, probe = await _connect_and_auth(
+                hass, addr, kl_secret.strip(), wait_seconds, preferred_source
+            )
+            if guard is not None:
+                guard()
+            try:
+                transport = str((await _read_owner_target(stream)).get("transport") or "https")
+            except Exception:  # noqa: BLE001 - an old or odd owner slot: use the recommended transport
+                transport = "https"
+            res = await configure_wifi_on_stream(
+                stream,
+                ssid,
+                password,
+                owner_host=owner_host_for(transport),
+                owner_transport=transport,
+                reboot_after=True,
+                client=client,
+            )
+            res["address"] = addr
+            res["source"] = adv.get("source")
+            res["mac"] = normalize_mac(probe.get("mac") or "")
+            return res
+        finally:
+            await async_safe_teardown(client)
+
+
 async def async_provision_v103_on_ble(
     hass: HomeAssistant,
     address: str,

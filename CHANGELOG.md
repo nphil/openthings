@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+### New
+- **Change Wi-Fi for a mat that is already set up**: Settings > Firmware > **Change Wi-Fi** scans the networks the mat can see over Bluetooth (or you type the name), asks for the password, joins the mat to the new network, restarts it and waits up to 3 minutes for it to check in again. The mat keeps reporting to this Home Assistant. It is refused, in the card and again in the hub (`openthings/change_wifi`), while anyone is in that mat's bed or its partner's, because the mat restarts. A wrong password or an unreachable network leaves the mat as it was and says so in plain words, with the usual **Copy report for GitHub** below. The Wi-Fi password is never logged, stored or put in the support report.
+- **The live view says why it is empty**: when a mat was told to send live data and nothing arrives within 15 seconds, the live view now says that the mat's network does not let it send live data to Home Assistant (UDP port 8446), shows which network each is on (for example "192.0.2.x" and "198.51.100.x"), and offers the two fixes: move the mat with Change Wi-Fi, or allow that port. Before the mat has been told, it shows "waiting for the mat's next check-in" instead of a blank view.
+
 ### Fixed
 - **Getting back into bed after a break no longer shows you away 3 minutes later**: after more than 5 minutes out of bed, the mat's first minutes back in are uploaded as empty (its own presence check lags about 2 minutes behind), and the hub took those as leaving the bed. It also made a mat look unavailable, because the hub then expected the frequent check-ins of an empty bed. Empty minutes now end a stay only after an occupied minute of that stay or 5 minutes after getting in.
+- The support report now also removes a Wi-Fi password written as `password: x`, `"password": "x"`, `psk=x` or `passphrase=x`, not only `password=x`.
 
 ## 0.10.8
 

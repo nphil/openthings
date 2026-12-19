@@ -70,6 +70,11 @@ _KEYED = re.compile(
     r"=('[^']*'|\"[^\"]*\"|[^\s,;)]+)",
     re.IGNORECASE,
 )
+# A Wi-Fi password written as `password: x`, `"password": "x"` (a dict or JSON in an error text) or `psk=x`.
+_PASSWORD = re.compile(
+    r"""(?P<key>["']?\b(?:password|passwd|pwd|psk|passphrase)\b["']?\s*[:=]\s*)(?P<value>'[^']*'|"[^"]*"|[^\s,;)}\]]+)""",
+    re.IGNORECASE,
+)
 # Routine log lines that say when someone got into or out of bed, fell asleep or woke up.
 # They are left out of the report; a warning or an error is always kept.
 _LIFE_LINES = ("Event ingested", "Activity ingested", "Partner signal")
@@ -118,6 +123,7 @@ class Redactor:
         return self._address(text) if len(text) == 12 else f"[{len(text)} hex characters]"
 
     def __call__(self, text: str) -> str:
+        text = _PASSWORD.sub(lambda m: f"{m.group('key')}[removed]", text)
         text = _KEYED.sub(lambda m: f"{m.group(1)}=[removed]", text)
         if self._name_re is not None:
             text = self._name_re.sub(lambda m: self._names[m.group(0).lower()], text)

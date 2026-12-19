@@ -412,6 +412,9 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._clipBusy = false;
     this._drawerOpen = false;
     this._drawerTab = "bed"; // "bed" | "placement" | "import" | "device"
+    // Change Wi-Fi (Firmware tab). The password lives here only until the change is started.
+    this._wifi = this._newWifiState("");
+    this._wifiPoll = null;
     this._calendarOpen = false;
     this._calendarWeekStart = null;
     this._calendarAnchor = null;
@@ -466,6 +469,8 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._liveStatus = "idle"; // "idle" | "connecting" | "running" | "stopped"
     this._liveStopNote = "";
     this._liveError = "";
+    this._liveLink = null; // why frames are (not) arriving, as the hub reports it
+    this._liveStartedAt = 0;
     this._liveToken = 0;
     this._liveUnsub = null;
     this._liveEndsAt = 0;
@@ -540,9 +545,157 @@ export class OpenThingsSleepCard extends HTMLElement {
       document.removeEventListener("keydown", this._onKeydownBound);
     }
     this._stopCalibTimer();
+    this._stopWifiPoll();
     this._closeStudio(true);
     this._closeLive(true);
     this._stopClip(false);
+  }
+
+  // ---- Change Wi-Fi (settings drawer, Firmware tab) ----------------------------------------
+
+  _newWifiState(mac) {
+    return { mac, open: false, loaded: false, scanning: false, scanned: false, aps: [], current: "", ssid: "", password: "", busy: false, error: "", job: null };
+  }
+
+  _stopWifiPoll() {
+    if (this._wifiPoll) {
+      window.clearInterval(this._wifiPoll);
+      this._wifiPoll = null;
+    }
+  }
+
+  // Someone in this mat's bed, or in its partner's: the mat restarts, which would cut sleep tracking.
+  _wifiBedOccupied(mac) {
+    const all = [...(this._data?.devices || []), ...(this._deviceList?.devices || [])];
+    const me = all.find((d) => d.mac === mac);
+    const bed = me?.bed_id || "";
+    return all.some((d) => d.in_bed === true && (d.mac === mac || (bed && d.bed_id === bed)));
+  }
+
+  _wifiBlockedReason(dev) {
+    if (!dev.ble_mac) return "Needs the mat's Bluetooth address. Run the Setup Wizard for this mat once.";
+    if (this._wifiBedOccupied(dev.mac)) return "Someone is in this bed. The mat restarts when it changes Wi-Fi, which would cut sleep tracking. Try again when the bed is empty.";
+    return "";
+  }
+
+  async _wifiLoadStatus(mac) {
+    try {
+      let job = await this._hass.callWS({ type: `${OT_BRAND.domain}/change_wifi_status`, mac });
+      // A finished change from long ago is not news; a running one always is.
+      if (job && job.state !== "running" && Date.now() / 1000 - job.started_at > 900) job = null;
+      if (this._wifi.mac !== mac) return;
+      const was = this._wifi.job?.state || "";
+      this._wifi.loaded = true;
+      this._wifi.job = job;
+      if (job) this._wifi.open = true;
+      if (job?.state === "running") {
+        if (!this._wifiPoll) this._wifiPoll = window.setInterval(() => this._wifiLoadStatus(mac), 2000);
+      } else {
+        this._stopWifiPoll();
+        if (was === "running" && job?.state === "done") this._fetchDevicesAndAreas();
+      }
+      if (!job && !was) return;
+      if (job?.state === "running" && was === "running" && this._paintWifi()) return;
+      if (this._drawerOpen && this._drawerTab === "device") this._render();
+    } catch (_e) {
+      this._stopWifiPoll();
+    }
+  }
+
+  _wifiProgressHtml(job) {
+    const left = job.deadline_at ? Math.max(0, Math.round(job.deadline_at - Date.now() / 1000)) : 0;
+    const clock = job.deadline_at ? ` (${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left)` : "";
+    return `${esc(job.label)}${clock}. Do not unplug the mat.`;
+  }
+
+  // Update the progress line in place; a full render would reset the drawer's scroll position.
+  _paintWifi() {
+    const el = this.shadowRoot?.querySelector('[data-wifi="progress"]');
+    if (!el || !this._wifi.job) return false;
+    el.innerHTML = this._wifiProgressHtml(this._wifi.job);
+    return true;
+  }
+
+  async _wifiScan() {
+    const w = this._wifi;
+    const dev = this._deviceList?.devices?.find((d) => d.mac === w.mac);
+    if (!dev?.ble_mac || w.scanning) return;
+    w.scanning = true;
+    w.error = "";
+    this._render();
+    try {
+      const res = await this._hass.callWS({ type: `${OT_BRAND.domain}/ble_scan_wifi`, address: dev.ble_mac });
+      w.aps = Array.isArray(res?.networks) ? res.networks : [];
+      w.current = String(res?.current_ssid || "");
+      w.scanned = true;
+    } catch (err) {
+      w.error = `Could not scan over Bluetooth: ${err?.message || err}. Keep the mat within a few metres of a Home Assistant Bluetooth adapter or proxy. If it is not found, press Enable BLE Mode (65s) and try again. You can also type the name below.`;
+    } finally {
+      w.scanning = false;
+      this._render();
+    }
+  }
+
+  async _wifiStart() {
+    const w = this._wifi;
+    if (w.busy || !w.ssid.trim()) return;
+    w.busy = true;
+    w.error = "";
+    this._render();
+    try {
+      w.job = await this._hass.callWS({ type: `${OT_BRAND.domain}/change_wifi`, mac: w.mac, ssid: w.ssid.trim(), password: w.password });
+      w.password = "";
+      if (!this._wifiPoll) this._wifiPoll = window.setInterval(() => this._wifiLoadStatus(w.mac), 2000);
+    } catch (err) {
+      w.error = err?.message || String(err);
+    } finally {
+      w.busy = false;
+      this._render();
+    }
+  }
+
+  _renderWifiPanel(dev) {
+    const w = this._wifi;
+    if (!w.open) return "";
+    const job = w.job;
+    const blocked = this._wifiBlockedReason(dev);
+    let inner;
+    if (job?.state === "running") {
+      inner = `
+        <div class="ot-alert-mini" role="status" data-wifi="progress">${this._wifiProgressHtml(job)}</div>
+        <div class="ot-muted-text">The mat joins the new network, restarts, and checks in again by itself. This can take up to 3 minutes.</div>`;
+    } else if (job?.state === "done") {
+      inner = `
+        <div class="ot-alert-mini ot-ok-txt" role="status">The mat checked in again from its new network${job.ip ? ` (${esc(job.ip)})` : ""}.</div>
+        <div class="ot-foot"><button class="ot-btn ot-btn-primary" data-action="wifi-close">Done</button></div>`;
+    } else if (job?.state === "failed") {
+      inner = `
+        <div class="ot-alert-mini ot-err-txt" role="alert">${esc(job.error)}${job.hint ? ` ${esc(job.hint)}` : ""}</div>
+        <div class="ot-muted-text">If it keeps failing, use Copy report for GitHub below.</div>
+        <div class="ot-foot">
+          <button class="ot-btn ot-btn-soft" data-action="wifi-close">Close</button>
+          <button class="ot-btn ot-btn-primary" data-action="wifi-retry">Try again</button>
+        </div>`;
+    } else {
+      const options = w.aps
+        .map((ap) => `<option value="${esc(ap.ssid)}" ${ap.ssid === w.ssid ? "selected" : ""}>${esc(ap.ssid)}${ap.ssid === w.current ? " (current)" : ""} (${esc(ap.rssi)} dBm)</option>`)
+        .join("");
+      const canStart = !blocked && !w.busy && !w.scanning && w.ssid.trim();
+      inner = `
+        <div class="ot-muted-text">The mat only works on 2.4 GHz Wi-Fi. It sends its data to Home Assistant on your home network, not to the Withings cloud. Pick the network Home Assistant is on, so live data can reach it. The mat restarts, and OpenThings waits up to 3 minutes for it to check in again.</div>
+        ${blocked ? `<div class="ot-alert-mini ot-err-txt" role="status">${esc(blocked)}</div>` : ""}
+        ${w.aps.length ? `<div class="ot-field"><label for="ot-wifi-pick">Networks the mat can see</label><select id="ot-wifi-pick" class="ot-input"><option value="">Choose a network...</option>${options}</select></div>` : ""}
+        ${w.scanning ? `<div class="ot-muted-text" role="status">Scanning over Bluetooth (up to a minute)...</div>` : ""}
+        <div class="ot-field"><label for="ot-wifi-ssid">Wi-Fi name (2.4 GHz only)</label><input id="ot-wifi-ssid" class="ot-input" type="text" autocomplete="off" value="${esc(w.ssid)}" /></div>
+        <div class="ot-field"><label for="ot-wifi-pass">Wi-Fi password</label><input id="ot-wifi-pass" class="ot-input" type="password" autocomplete="new-password" placeholder="Leave empty if there is no password" value="${esc(w.password)}" /></div>
+        ${w.error ? `<div class="ot-alert-mini ot-err-txt" role="alert">${esc(w.error)}</div>` : ""}
+        <div class="ot-foot">
+          <button class="ot-btn ot-btn-soft" data-action="wifi-close">Cancel</button>
+          <button class="ot-btn ot-btn-soft" data-action="wifi-scan" ${w.scanning || !dev.ble_mac ? "disabled" : ""}>${w.scanned ? "Scan again" : "Scan networks"}</button>
+          <button class="ot-btn ot-btn-primary" data-action="wifi-start" ${canStart ? "" : "disabled"}>${w.busy ? "Starting..." : "Join network and restart mat"}</button>
+        </div>`;
+    }
+    return `<div class="ot-panel" id="ot-wifi-panel"><h4>Change Wi-Fi</h4>${inner}</div>`;
   }
 
   _readCachedWeekStart() {
@@ -821,7 +974,9 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._liveAmp = { wave: LIVE_AMP_FLOOR.wave * 2, pulse: LIVE_AMP_FLOOR.pulse * 2 };
     this._liveError = "";
     this._liveStopNote = "";
+    this._liveLink = null;
     const now = Date.now();
+    this._liveStartedAt = now;
     this._liveFrameAt = now;
     this._liveEndsAt = now + LIVE_MAX_MS;
     this._liveStatus = "connecting";
@@ -913,6 +1068,10 @@ export class OpenThingsSleepCard extends HTMLElement {
         return;
       }
       this._liveStatus = "running";
+      if (ev.link) this._liveLink = ev.link;
+      this._scheduleLivePaint();
+    } else if (ev.event === "link") {
+      this._liveLink = ev;
       this._scheduleLivePaint();
     } else if (ev.event === "ended") {
       this._stopLive(
@@ -975,6 +1134,40 @@ export class OpenThingsSleepCard extends HTMLElement {
     return none("Measuring...");
   }
 
+  // The hub tells why nothing is arriving; say it in words. Returns { html, tone } or null.
+  _liveLinkView() {
+    const l = this._liveLink;
+    if (!l || !this._liveActive() || Date.now() - this._liveFrameAt <= LIVE_STALE_MS) return null;
+    if (l.state === "waiting_checkin") {
+      const mins = Math.max(1, Math.round((l.checkin_max_s || 120) / 60));
+      const waited = Date.now() - this._liveStartedAt > (l.checkin_max_s || 120) * 1000;
+      return {
+        tone: "",
+        html: waited
+          ? `Still waiting for the mat. It has not checked in with Home Assistant yet. It normally does within ${mins} minutes, so check that the mat is powered and on Wi-Fi.`
+          : `Waiting for the mat's next check-in (up to ${mins} minutes). It starts the live data when it checks in.`,
+      };
+    }
+    if (l.state === "armed") return { tone: "", html: "The mat has been told to send live data. Waiting for the first data." };
+    if (l.state === "stalled") return { tone: "", html: "The mat stopped sending live data. It restarts at its next check-in." };
+    if (l.state !== "unreachable") return null;
+    const port = esc(l.udp_port || 8446);
+    const nets = l.mat_network && l.hub_network
+      ? ` The mat is on ${esc(l.mat_network)}, Home Assistant is on ${esc(l.hub_network)}.`
+      : "";
+    const cause = l.different_network
+      ? `The mat's network does not let it send live data to Home Assistant (UDP port ${port}).${nets}`
+      : `The mat was told to send live data but none arrives. Something between the mat and Home Assistant may be blocking UDP port ${port} (a firewall, or Wi-Fi that keeps devices apart).${nets}`;
+    const fix = l.different_network
+      ? `Move the mat to Home Assistant's network with <strong>Change Wi-Fi</strong>, or allow UDP port ${port} from the mat to Home Assistant.`
+      : `Allow UDP port ${port} from the mat to Home Assistant, or move the mat to Home Assistant's network with <strong>Change Wi-Fi</strong>.`;
+    return {
+      tone: "ot-err-txt",
+      // The settings drawer shows the selected mat, so the shortcut only fits that mat.
+      html: `${cause}<br>${fix}${this._liveMac === this._data?.device?.mac ? `<br><button type="button" class="ot-btn ot-btn-soft" data-action="live-wifi">Open Change Wi-Fi</button>` : ""}`,
+    };
+  }
+
   _liveCountText() {
     if (!this._liveActive()) return "Not running";
     const left = Math.max(0, Math.ceil((this._liveEndsAt - Date.now()) / 1000));
@@ -1009,6 +1202,14 @@ export class OpenThingsSleepCard extends HTMLElement {
       if (bar && bar.style.width !== w) bar.style.width = w;
     }
     setText("count", this._liveCountText());
+    const linkEl = root.querySelector('[data-live="link"]');
+    if (linkEl) {
+      const view = this._liveLinkView();
+      const html = view ? view.html : "";
+      if (linkEl.innerHTML !== html) linkEl.innerHTML = html;
+      linkEl.hidden = !view;
+      linkEl.classList.toggle("ot-err-txt", Boolean(view?.tone));
+    }
     const reduced = this._liveReduced();
     const head = this._liveHeadTime(reduced);
     const hr = this._liveSignal("hr");
@@ -4035,6 +4236,11 @@ export class OpenThingsSleepCard extends HTMLElement {
       `;
     } else {
       this._reportMac = curFull.mac || "";
+      if (this._wifi.mac !== curFull.mac) {
+        this._stopWifiPoll();
+        this._wifi = this._newWifiState(curFull.mac || "");
+      }
+      const wifiBlocked = this._wifiBlockedReason(curFull);
       body = `
         <div class="ot-panel num">
           <h4>Hardware & Firmware</h4>
@@ -4054,9 +4260,12 @@ export class OpenThingsSleepCard extends HTMLElement {
           <div class="ot-foot">
             <button class="ot-btn ot-btn-soft" data-action="cmd-ble">Enable BLE Mode (65s)</button>
             <button class="ot-btn ot-btn-soft" data-action="cmd-reboot">Reboot Mat</button>
+            <button class="ot-btn ot-btn-soft" data-action="wifi-open" ${wifiBlocked && !this._wifi.open ? "disabled" : ""} ${wifiBlocked ? `title="${esc(wifiBlocked)}"` : ""}>Change Wi-Fi</button>
             <button class="ot-btn ot-btn-primary" data-action="open-wizard">Re-run Setup Wizard</button>
           </div>
+          ${wifiBlocked && !this._wifi.open ? `<div class="ot-muted-text">${esc(wifiBlocked)}</div>` : ""}
         </div>
+        ${this._renderWifiPanel(curFull)}
         <div class="ot-report-row">
           <span>Report a problem</span>
           <button class="ot-btn ot-btn-soft" data-action="report-open">Copy report for GitHub</button>
@@ -4145,6 +4354,7 @@ export class OpenThingsSleepCard extends HTMLElement {
               ${tile("hr", "Heart rate", "bpm")}
               ${tile("rr", "Breathing", "breaths/min")}
             </div>
+            <div class="ot-alert-mini ot-live-link" data-live="link" role="status" hidden></div>
             ${this._liveError ? `<div class="ot-alert-mini ot-err-txt">${esc(this._liveError)}</div>` : ""}
             ${!active && this._liveStopNote ? `<div class="ot-alert-mini">${esc(this._liveStopNote)}</div>` : ""}
             <div class="ot-live-run">
@@ -4449,6 +4659,14 @@ export class OpenThingsSleepCard extends HTMLElement {
     });
     root.querySelector('[data-action="live-close"]')?.addEventListener("click", () => {
       this._closeLive();
+    });
+    root.querySelector('[data-live="link"]')?.addEventListener("click", (ev) => {
+      if (!ev.target.closest?.('[data-action="live-wifi"]')) return;
+      const mac = this._liveMac;
+      this._closeLive(true);
+      if (this._wifi.mac !== mac) this._wifi = this._newWifiState(mac);
+      this._wifi.open = true;
+      this._openDrawer("device");
     });
     root.querySelector('[data-action="live-stop"]')?.addEventListener("click", () => {
       this._stopLive("Stopped.");
@@ -4799,6 +5017,42 @@ export class OpenThingsSleepCard extends HTMLElement {
       if (this._hass && this._selectedMac) {
         await this._hass.callService(OT_BRAND.domain, "send_command", { mac: this._selectedMac, command: "reboot" });
       }
+    });
+    // Change Wi-Fi
+    if (root.querySelector('[data-action="wifi-open"]') && !this._wifi.loaded && this._hass) {
+      this._wifi.loaded = true;
+      this._wifiLoadStatus(this._wifi.mac);
+    }
+    root.querySelector('[data-action="wifi-open"]')?.addEventListener("click", () => {
+      this._wifi.open = true;
+      this._render();
+      if (!this._wifi.scanned) this._wifiScan();
+    });
+    root.querySelectorAll('[data-action="wifi-close"]').forEach((el) =>
+      el.addEventListener("click", () => {
+        this._wifi = this._newWifiState(this._wifi.mac);
+        this._wifi.loaded = true;
+        this._render();
+      })
+    );
+    root.querySelector('[data-action="wifi-retry"]')?.addEventListener("click", () => {
+      this._wifi.job = null;
+      this._wifi.error = "";
+      this._render();
+    });
+    root.querySelector('[data-action="wifi-scan"]')?.addEventListener("click", () => this._wifiScan());
+    root.querySelector('[data-action="wifi-start"]')?.addEventListener("click", () => this._wifiStart());
+    root.querySelector("#ot-wifi-pick")?.addEventListener("change", (ev) => {
+      this._wifi.ssid = ev.target.value;
+      this._render();
+    });
+    root.querySelector("#ot-wifi-ssid")?.addEventListener("input", (ev) => {
+      this._wifi.ssid = ev.target.value;
+      const start = root.querySelector('[data-action="wifi-start"]');
+      if (start) start.disabled = !this._wifi.ssid.trim() || this._wifi.busy || this._wifi.scanning || Boolean(this._wifiBlockedReason(this._deviceList?.devices?.find((d) => d.mac === this._wifi.mac) || {}));
+    });
+    root.querySelector("#ot-wifi-pass")?.addEventListener("input", (ev) => {
+      this._wifi.password = ev.target.value;
     });
   }
 
