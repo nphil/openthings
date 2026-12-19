@@ -53,7 +53,43 @@
         callService: async () => ({}),
         fetchWithAuth: (url, init) => fetch(url, init),
         connection: {
-          subscribeMessage: async () => () => {},
+          // ?live=waiting|unreachable|ok steers the made-up live view (see the serve.py docstring).
+          subscribeMessage: async (cb, msg) => {
+            const mode = params.get("live");
+            if (!mode || !String(msg?.type).endsWith("subscribe_calibration")) return () => {};
+            const timers = [];
+            const at = (ms, fn) => timers.push(setTimeout(fn, ms));
+            const status = (link) => ({ event: "status", supports_live_calibration: true, link });
+            const waiting = { state: "waiting_checkin", checkin_max_s: 120 };
+            const armed = { state: "armed" };
+            if (mode === "waiting") {
+              at(50, () => cb(status(waiting)));
+            } else if (mode === "unreachable") {
+              at(50, () => cb(status(armed)));
+              at(7000, () => cb({
+                event: "link", state: "unreachable", udp_port: 8446,
+                mat_network: "192.0.2.x", hub_network: "198.51.100.x", different_network: true,
+              }));
+            } else {
+              at(50, () => cb(status(armed)));
+              let idx = 0;
+              const tick = setInterval(() => {
+                const wave = [], pulse = [];
+                for (let k = 0; k < 100; k += 1) {
+                  const t = (idx + k) * 0.1;
+                  wave.push(Math.sin(t * 2 * Math.PI * 0.24));
+                  pulse.push(0.1 * Math.sin(t * 2 * Math.PI * 0.9) + 0.03 * Math.sin(t * 2 * Math.PI * 1.8));
+                }
+                idx += 10;
+                cb({ event: "frame", frame: { vitals: {
+                  state: "ok", hr_bpm: 55, rr_bpm: 14, hr_confidence: 82, rr_confidence: 77,
+                  wave_end_idx: idx + 99, wave, pulse,
+                } } });
+              }, 1000);
+              timers.push(tick);
+            }
+            return () => timers.forEach((t) => { clearTimeout(t); clearInterval(t); });
+          },
           subscribeEvents: async () => () => {},
         },
       };
@@ -86,6 +122,10 @@
             (await waitFor(q('[data-action="start-setup"]')))?.click();
           }
         }
+      }
+      if (params.get("live")) {
+        await waitFor(() => card._data);
+        card._openLive();
       }
       if (params.get("drawer")) {
         await waitFor(() => card._data);

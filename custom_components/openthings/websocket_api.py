@@ -67,11 +67,14 @@ from .onboarding import (
     async_find_local_firmware,
 )
 from .support_report import NEW_ISSUE_URL, REPORT_LOG, build_support_report, install_report_log
+from .wifi_change import WifiChangeError, WifiChangeManager
 
 _LOGGER = logging.getLogger(__name__)
 
 WS_REGISTERED_KEY = f"{DOMAIN}_ws_registered"
 ONBOARDING_MANAGER_KEY = f"{DOMAIN}_onboarding_manager"
+WIFI_CHANGE_MANAGER_KEY = f"{DOMAIN}_wifi_change_manager"
+LIVE_LINK_POLL_S = 1.0  # how often a live subscription checks whether its link state changed
 LIVE_VITALS_MAX_S = 300  # longest a live heart/breathing view may keep the mat streaming
 
 
@@ -88,6 +91,14 @@ def _get_onboarding_manager(hass: HomeAssistant) -> OpenThingsOnboardingManager:
     if mgr is None:
         mgr = OpenThingsOnboardingManager(hass)
         hass.data[ONBOARDING_MANAGER_KEY] = mgr
+    return mgr
+
+
+def _get_wifi_change_manager(hass: HomeAssistant) -> WifiChangeManager:
+    mgr = hass.data.get(WIFI_CHANGE_MANAGER_KEY)
+    if mgr is None:
+        mgr = WifiChangeManager(hass)
+        hass.data[WIFI_CHANGE_MANAGER_KEY] = mgr
     return mgr
 
 
@@ -574,6 +585,58 @@ async def ws_ble_configure_wifi(
         connection.send_result(msg["id"], res)
     except Exception as exc:  # noqa: BLE001
         connection.send_error(msg["id"], "ble_failed", str(exc))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/change_wifi",
+        vol.Required("mac"): str,
+        vol.Required("ssid"): str,
+        vol.Optional("password", default=""): str,
+        vol.Optional("preferred_source", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_change_wifi(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Move a set-up mat to another Wi-Fi network. Refused while anyone is in its bed."""
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    try:
+        job = await _get_wifi_change_manager(hass).async_start(
+            hub,
+            msg["mac"],
+            msg["ssid"],
+            msg["password"],
+            preferred_source=msg["preferred_source"],
+        )
+    except WifiChangeError as err:
+        connection.send_error(msg["id"], err.code, " ".join(part for part in (err.message, err.hint) if part))
+        return
+    connection.send_result(msg["id"], job)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/change_wifi_status",
+        vol.Required("mac"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_change_wifi_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Progress or outcome of the newest Wi-Fi change of a mat (`null` when none ran)."""
+    connection.send_result(msg["id"], _get_wifi_change_manager(hass).status(msg["mac"]))
 
 
 @websocket_api.require_admin
@@ -1359,10 +1422,26 @@ async def ws_subscribe_calibration(
         norm_mac, _on_frame, rate_hz=msg["rate_hz"], vitals=want_vitals
     )
     timer: asyncio.TimerHandle | None = None
+    loop = asyncio.get_running_loop()
+
+    async def _watch_link() -> None:
+        # Tell the card why no frames are arriving, as soon as the answer changes.
+        last = hub.get_live_link(norm_mac)
+        while True:
+            await asyncio.sleep(LIVE_LINK_POLL_S)
+            link = hub.get_live_link(norm_mac)
+            if link != last:
+                last = link
+                connection.send_message(
+                    websocket_api.event_message(msg_id, {"event": "link", **link})
+                )
+
+    link_task = loop.create_task(_watch_link())
 
     def _unsub() -> None:
         if timer is not None:
             timer.cancel()
+        link_task.cancel()
         hub.unsubscribe_calibration(norm_mac, sub_id)
 
     connection.subscriptions[msg_id] = _unsub
@@ -1371,6 +1450,7 @@ async def ws_subscribe_calibration(
         def _expire() -> None:
             if connection.subscriptions.pop(msg_id, None) is None:
                 return
+            link_task.cancel()
             hub.unsubscribe_calibration(norm_mac, sub_id)
             connection.send_message(
                 websocket_api.event_message(
@@ -1378,10 +1458,11 @@ async def ws_subscribe_calibration(
                 )
             )
 
-        timer = asyncio.get_running_loop().call_later(msg["max_s"], _expire)
+        timer = loop.call_later(msg["max_s"], _expire)
     status = {
         **hub.get_calibration_status(norm_mac),
         "subscription_id": sub_id,
+        "link": hub.get_live_link(norm_mac),
         **({"vitals": hub.get_live_vitals(norm_mac)} if want_vitals else {}),
     }
     connection.send_result(msg_id, status)
@@ -1513,6 +1594,8 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_ble_probe,
         ws_ble_scan_wifi,
         ws_ble_configure_wifi,
+        ws_change_wifi,
+        ws_change_wifi_status,
         ws_ble_configure_target,
         ws_ble_flash_firmware,
         ws_onboarding_discover,

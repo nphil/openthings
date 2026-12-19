@@ -111,6 +111,12 @@ _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 WIFI_OTA_TTL_S = 7200
 STALE_CHECK_INTERVAL = timedelta(seconds=60)
+# Live view: a mat told to stream (header dispatched) that sends nothing for this long
+# cannot reach the hub's UDP port from where it is.
+LIVE_NO_FRAMES_S = 15.0
+# How long a mat normally takes to pick up the live command at its next check-in.
+LIVE_CHECKIN_MAX_S = 120
+
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 DEFAULT_HW_SETTINGS: dict[str, bool] = {
     "microphone_snoring": True,
@@ -120,6 +126,19 @@ DEFAULT_HW_SETTINGS: dict[str, bool] = {
     "debug_streams": False,
     "snore_clips": False,
 }
+
+
+def _subnet24(ip: str) -> str:
+    """`192.0.2.x` for an IPv4 address (first three numbers), else an empty string."""
+    try:
+        addr = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return ""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return ""
+    return ".".join(str(addr).split(".")[:3]) + ".x"
 
 
 def _clean_bed_side(raw: Any) -> str:
@@ -358,6 +377,10 @@ class OpenThingsHub:
         self._calib_tx_seq: dict[str, int] = {}
         self._calib_sent_ts: dict[tuple[str, int], float] = {}
         self._calib_rx_meta: dict[str, dict[str, Any]] = {}
+        # Per mat while a live subscription exists: when it began, when the live command
+        # went out with the mat's reply to /session (None until then) and where the mat
+        # was told to send to. Feeds `get_live_link`.
+        self._live_watch: dict[str, dict[str, Any]] = {}
         self._calib_ack_waiters: dict[tuple[str, int], Any] = {}
         self._calib_next_sub_id: int = 1
         # Live heart/breathing estimators: exist only while a card asks for them.
@@ -1113,6 +1136,8 @@ class OpenThingsHub:
         rate = max(1, min(10, int(rate_hz)))
         sub_id = self._calib_next_sub_id
         self._calib_next_sub_id += 1
+        if not self._calib_subs.get(norm):
+            self._live_watch[norm] = {"since": time.monotonic(), "armed_at": None, "target": ""}
         subs = self._calib_subs.setdefault(norm, {})
         subs[sub_id] = (cb, rate)
         if vitals:
@@ -1131,6 +1156,43 @@ class OpenThingsHub:
             except RuntimeError:
                 pass
         return sub_id
+
+    def get_live_link(self, mac: str, now: float | None = None) -> dict[str, Any]:
+        """Why a live subscription shows (or does not show) frames, in terms a card can word.
+
+        ``state``: ``idle`` (nobody watching), ``waiting_checkin`` (the live command goes
+        to the mat only in the reply to its next check-in), ``armed`` (sent, first frame
+        not due yet), ``streaming``, ``stalled`` (frames came, then stopped) or
+        ``unreachable`` (sent, and not one frame in ``LIVE_NO_FRAMES_S``: the mat cannot
+        reach the hub's UDP port from its network).
+        """
+        norm = normalize_mac(mac)
+        watch = self._live_watch.get(norm)
+        if not self._calib_subs.get(norm) or watch is None:
+            return {"state": "idle"}
+        now = time.monotonic() if now is None else now
+        dev = self.devices.get(norm)
+        last_rx = float((self._calib_rx_meta.get(norm) or {}).get("last_rx_monotonic") or 0.0)
+        got_frames = last_rx > 0 and last_rx >= watch["since"]
+        armed_at = watch["armed_at"]
+        if got_frames and now - last_rx <= LIVE_NO_FRAMES_S:
+            return {"state": "streaming"}
+        if got_frames:
+            return {"state": "stalled"}
+        if armed_at is None:
+            return {"state": "waiting_checkin", "checkin_max_s": LIVE_CHECKIN_MAX_S}
+        if now - armed_at <= LIVE_NO_FRAMES_S:
+            return {"state": "armed"}
+        mat_ip = dev.last_ip if dev else ""
+        hub_ip = str(watch["target"] or "")
+        mat_net, hub_net = _subnet24(mat_ip), _subnet24(hub_ip)
+        return {
+            "state": "unreachable",
+            "udp_port": self.bound_udp_port,
+            "mat_network": mat_net,
+            "hub_network": hub_net,
+            "different_network": bool(mat_net and hub_net and mat_net != hub_net),
+        }
 
     def get_live_vitals(self, mac: str) -> dict[str, Any] | None:
         """Newest heart/breathing result while a card is watching, else None."""
@@ -1222,6 +1284,7 @@ class OpenThingsHub:
                 self._calib_vitals.pop(norm, None)
         if not subs:
             self._calib_subs.pop(norm, None)
+            self._live_watch.pop(norm, None)
             task = self._calib_keepalive_tasks.pop(norm, None)
             if task is not None and not task.done():
                 task.cancel()
@@ -1557,6 +1620,11 @@ class OpenThingsHub:
             if target_ip:
                 headers["X-Yow-Live-Key"] = derive_live_key(dev.mac, dev.secret).hex()
                 headers["X-Yow-Live-Target"] = f"{target_ip}:{self.bound_udp_port}"
+                watch = self._live_watch.get(dev.mac)
+                if cmd == "live" and watch is not None:
+                    if watch["armed_at"] is None:
+                        watch["armed_at"] = time.monotonic()
+                    watch["target"] = target_ip
         return headers or None
 
     def _schedule_save(self) -> None:
@@ -2095,6 +2163,7 @@ class OpenThingsHub:
         for mac in list(self._calib_subs):
             self._send_udp_control(mac, op=OP_STOP, rate_hz=0, ttl_s=0)
         self._calib_subs.clear()
+        self._live_watch.clear()
         self._calib_vitals.clear()
         self._calib_vitals_subs.clear()
         for key in list(self._calib_ack_waiters):
