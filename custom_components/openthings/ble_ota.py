@@ -1066,7 +1066,7 @@ async def _connect_and_auth(
                     except Exception:  # noqa: BLE001
                         pass
             if isinstance(err, BleAuthRejectedError):
-                # A mat on firmware 112+ takes a new key over its check-in; queue that change.
+                # Eligible mats can take a new key over their encrypted check-in.
                 note_auth_rejected(hass, addr, clean_secret)
                 raise err
             if isinstance(err, BleAuthRequiredError) or "mutual auth" in str(err).lower():

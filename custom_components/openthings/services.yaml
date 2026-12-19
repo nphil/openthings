@@ -21,7 +21,7 @@ send_command:
 rekey_bluetooth:
   name: Change Bluetooth Key
   description: >-
-    Give a mat on firmware 112 or newer a new random Bluetooth key over its encrypted check-in.
+    Give a mat on firmware 113 or newer a new random Bluetooth key over its encrypted check-in.
     The hub keeps using the old key until the mat reports it took the new one. Use it when
     Bluetooth login fails with WPP error -6. Administrators only.
   fields:

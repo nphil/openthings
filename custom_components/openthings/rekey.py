@@ -1,20 +1,21 @@
-"""Change the Bluetooth key of a mat over its encrypted check-in (firmware 112 and newer).
+"""Change the Bluetooth key of a mat over its encrypted check-in (firmware 113 and newer).
 
 Why: some mats keep a Bluetooth key the hub does not hold (for example the original account
-pairing), so every Bluetooth login fails with WPP error -6. A mat on firmware 112 takes a new key
-from the hub, delivered in the TLS response header ``X-Yow-Kl`` with a SipHash proof under the
-mat's live key, writes it with the same stock setter the Bluetooth command uses, and reports the
-outcome at its next check-in as a small signed upload (``YRKS``).
+pairing), so every Bluetooth login fails with WPP error -6. A mat on firmware 113 takes a new key
+from the authenticated TLS session's last reply in ``X-Yow-Kl`` with a SipHash proof under its
+live key. It writes both stock key records and verifies them before reporting the outcome in
+a signed upload (``YRKS``) at the next check-in.
 
 Flow, per mat:
 
 1. ``request`` makes a random key and keeps it as *pending*; the hub's own record
    (``kl_secret``) is not touched yet.
-2. Every response to the mat carries ``X-Yow-Kl`` (fresh time stamp, so the mat never sees the
-   same proof twice) once the hub has delivered the live key at least once in this run.
+2. The session close response carries ``X-Yow-Kl`` with a fresh timestamp once the hub sent
+   the live key over TLS. This gives the mat time to report a terminal failure before another offer.
 3. The mat's signed report says applied: only then the hub switches ``kl_secret`` (and the
    configuration entry) to the new key and drops the pending one. Any other outcome keeps the
-   old key and retries, up to ``MAX_FAILURE_REPORTS`` reports.
+   old key. Account selection and readback failures stop immediately, other failures retry up to
+   ``MAX_FAILURE_REPORTS`` reports.
 
 The key never appears in a log line, an error text, the support report, diagnostics or any
 status this module returns. It is stored only in this module's private Home Assistant file and
@@ -53,6 +54,8 @@ REPORT_MAGIC = b"YRKS"
 REPORT_LEN = 20
 MAX_SENT_STAMPS = 32  # proofs sent per pending key that a report may still refer to
 MAX_FAILURE_REPORTS = 5  # failed outcomes the mat may report before the hub stops trying
+AUTO_COOLDOWN_S = 3600
+_AUTO_REQUESTS_KEY = f"{DOMAIN}.rekey_auto_requests"
 
 # Outcome byte of the mat's report (firmware `admin_v112.h`).
 OUTCOMES = {
@@ -61,8 +64,16 @@ OUTCOMES = {
     3: "write_failed",
     4: "clock_off",
     5: "bad_format",
+    6: "account_not_found",
+    7: "account_ambiguous",
+    8: "readback_mismatch",
 }
 APPLIED = 1
+_TERMINAL_MESSAGES = {
+    "account_not_found": "The mat has no Bluetooth login account to update.",
+    "account_ambiguous": "The mat has more than one Bluetooth login account. No key was changed.",
+    "readback_mismatch": "The mat could not verify the stored Bluetooth key. OpenThings kept its current key.",
+}
 
 NONE, PENDING, FAILED, CONFIRMED = "none", "pending", "failed", "confirmed"
 
@@ -96,7 +107,7 @@ class RekeyManager:
             if (getattr(hub, "hass", None) is not None and Store is not None)
             else None
         )
-        # mac -> {"key", "started", "reason", "sent": [ts], "failures", "last", "state"}
+        # mac -> pending key, offer timestamps and last outcome
         self._pending: dict[str, dict[str, Any]] = {}
         # mac -> time of the last confirmed change
         self._confirmed: dict[str, float] = {}
@@ -116,11 +127,16 @@ class RekeyManager:
                 dev = self._hub.devices[mac]
                 if dev.kl_secret == key:
                     continue  # the hub switched, but the file was not cleaned before a restart
+                sent = [int(t) for t in rec.get("sent") or []][-MAX_SENT_STAMPS:]
+                # A report for a 112 offer cannot confirm a login key change, even after upgrade.
+                current = rec.get("offer_fw") == REKEY_MIN_FIRMWARE
                 self._pending[mac] = {
                     "key": key,
                     "started": float(rec.get("started") or 0),
                     "reason": str(rec.get("reason") or ""),
-                    "sent": [int(t) for t in rec.get("sent") or []][-MAX_SENT_STAMPS:],
+                    "sent": sent if current else [],
+                    "last_ts": max(int(rec.get("last_ts") or 0), sent[-1] if sent else 0),
+                    "offer_fw": REKEY_MIN_FIRMWARE,
                     "failures": int(rec.get("failures") or 0),
                     "last": str(rec.get("last") or ""),
                     "state": FAILED if rec.get("state") == FAILED else PENDING,
@@ -168,31 +184,45 @@ class RekeyManager:
                 "started": time.time(),
                 "reason": reason,
                 "sent": [],
+                "last_ts": 0,
+                "offer_fw": REKEY_MIN_FIRMWARE,
                 "failures": 0,
                 "last": "",
                 "state": PENDING,
             }
             self._pending[norm] = rec
-            self._confirmed.pop(norm, None)
             _LOGGER.info("Bluetooth key change queued mac=%s reason=%s", norm, reason)
         elif rec["state"] == FAILED:
-            rec.update(state=PENDING, failures=0, reason=reason)
+            rec.update(state=PENDING, failures=0, reason=reason, last="", sent=[])
             _LOGGER.info("Bluetooth key change restarted mac=%s reason=%s", norm, reason)
         self._save()
         return self.status(norm)
+
+    def _request_after_rejection(self, dev: Any, auto_requests: set[str]) -> None:
+        mac = dev.mac
+        confirmed = self._confirmed.get(mac)
+        if mac in auto_requests or mac in self._pending:
+            return
+        if confirmed is not None and time.time() - confirmed < AUTO_COOLDOWN_S:
+            return
+        self.request(mac, "bluetooth_login_rejected")
+        auto_requests.add(mac)
 
     def status(self, mac: str) -> dict[str, Any]:
         """What the card and the support report may show. Never holds the key."""
         norm = normalize_mac(mac)
         rec = self._pending.get(norm)
         if rec is not None:
-            return {
+            status = {
                 "state": rec["state"],
                 "reason": rec["reason"],
                 "started_at": rec["started"],
                 "failures": rec["failures"],
                 "last_outcome": rec["last"],
             }
+            if message := _TERMINAL_MESSAGES.get(rec["last"]):
+                status["message"] = message
+            return status
         if norm in self._confirmed:
             return {"state": CONFIRMED, "confirmed_at": self._confirmed[norm]}
         return {"state": NONE}
@@ -202,7 +232,7 @@ class RekeyManager:
     def header_for(self, dev: Any, live_key_delivered: bool) -> str | None:
         """The `X-Yow-Kl` value for the next response to this mat, or None.
 
-        Sent only on firmware 112 or newer, while a change is pending, and only after the mat has
+        Sent only on firmware 113 or newer, while a change is pending, and only after the mat has
         been given the live key (the proof is checked under it).
         """
         rec = self._pending.get(dev.mac)
@@ -212,7 +242,8 @@ class RekeyManager:
         if not live:
             return None
         # A newer time stamp every time: the mat ignores a proof that is not newer than the last.
-        ts = max(int(time.time()), (rec["sent"][-1] + 1) if rec["sent"] else 0)
+        ts = max(int(time.time()), rec["last_ts"] + 1)
+        rec["last_ts"] = ts
         rec["sent"] = (rec["sent"] + [ts])[-MAX_SENT_STAMPS:]
         self._save()
         return rekey_proof(live, ts, rec["key"])
@@ -232,7 +263,7 @@ class RekeyManager:
         outcome = body[5]
         ts = struct.unpack_from("<I", body, 8)[0]
         rec = self._pending.get(dev.mac)
-        if rec is None:
+        if rec is None or rec["state"] != PENDING or not _eligible(dev):
             return
         name = OUTCOMES.get(outcome, f"unknown_{outcome}")
         if outcome == APPLIED:
@@ -241,9 +272,12 @@ class RekeyManager:
                 return
             self._confirm(dev, rec)
             return
+        terminal = name in _TERMINAL_MESSAGES
+        if terminal and ts not in rec["sent"]:
+            return
         rec["failures"] += 1
         rec["last"] = name
-        if rec["failures"] >= MAX_FAILURE_REPORTS:
+        if terminal or rec["failures"] >= MAX_FAILURE_REPORTS:
             rec["state"] = FAILED
         _LOGGER.warning(
             "Bluetooth key change mat=%s not applied outcome=%s failures=%d state=%s",
@@ -289,7 +323,7 @@ def _valid_key(key: str) -> bool:
 def note_auth_rejected(hass: Any, address: str, used_secret: str) -> None:
     """A Bluetooth login was rejected with WPP error -6: queue a key change for that mat.
 
-    Does nothing (quietly) when no mat matches, the mat is older than firmware 112, or the key
+    Does nothing (quietly) when no mat matches, the mat is older than firmware 113, or the key
     that failed was one the person typed rather than the one the hub holds.
     """
     try:
@@ -302,7 +336,8 @@ def note_auth_rejected(hass: Any, address: str, used_secret: str) -> None:
             for dev in hub.devices.values():
                 if norm in (normalize_mac(dev.ble_mac), normalize_mac(dev.mac)) and dev.kl_secret == used_secret:
                     if _eligible(dev):
-                        manager.request(dev.mac, "bluetooth_login_rejected")
+                        # Hass data survives config entry reloads, including a reload after confirmation.
+                        manager._request_after_rejection(dev, hass.data.setdefault(_AUTO_REQUESTS_KEY, set()))
                     return
     except Exception:  # noqa: BLE001 - a failed login must still report its own error
         _LOGGER.debug("Could not queue a Bluetooth key change", exc_info=False)

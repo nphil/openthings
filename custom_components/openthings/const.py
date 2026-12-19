@@ -82,10 +82,9 @@ EVENT_OUT_OF_BED = 75  # WSM02 firmware 0x4b ({"enddate": epoch})
 EVENT_ASLEEP = 76
 EVENT_AWAKE = 77
 SLEEP_PUSH_MIN_FIRMWARE = 105
-# Firmware >= 112: the mat starts its Bluetooth window on one signed UDP packet (OTL1 op 6),
-# and takes a new Bluetooth key over the encrypted check-in (`X-Yow-Kl`).
+# Firmware >= 112: the mat starts its Bluetooth window on one signed UDP packet (OTL1 op 6).
 BLE_UDP_WAKE_MIN_FIRMWARE = 112
-REKEY_MIN_FIRMWARE = 112
+REKEY_MIN_FIRMWARE = 113  # 112 only writes the Bluetooth discovery key, not the account key
 ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
 AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
 BED_ENTRY_SETTLE_S = 120  # an asleep push this soon after getting into bed is ignored

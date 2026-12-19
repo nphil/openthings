@@ -188,7 +188,8 @@ def link_into_holes(path, holes, defsyms=(), cflags=(), entry_symbol="yow_clip_f
                 items.append((s.name, int(s["sh_size"]), max(int(s["sh_addralign"]), 1)))
         placed, cursor = pack_sections(items, holes)
         lines = ["SECTIONS {"]
-        for index, (name, _size, _align) in enumerate(items):
+        # Address order keeps the ELF load segments monotonic when functions span multiple holes.
+        for index, (name, _size, _align) in enumerate(sorted(items, key=lambda item: placed[item[0]])):
             lines.append(f"  .h{index} {placed[name]:#x} : {{ KEEP(*({name})) }}")
         lines += ["  /DISCARD/ : { *(.ARM.*) *(.comment) }", "}"]
         ld.write_text("\n".join(lines) + "\n")
