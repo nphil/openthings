@@ -61,6 +61,7 @@ Open bugs (tracked here; give a new one the next number, and move a fixed one to
 | B14 | Score formulas: extra light sleep past 7.5 h lowers the Sleep Score; efficiency can read 100 % at about 80 %; Recovery scores well on missing data | 2026-12-13 | Misleading scores | Hub (`sleep_engine.py`) | Deferred by the owner; review due 2026-12-27 |
 | B15 | The hub setting behind the session flag `livezcr` does nothing (no reader in the firmware) | 2026-12-13 | A switch with no effect | Hub | Open, low |
 | B16 | The `Stage confidence` line wraps in the narrow score box | 2026-12-13 | Cosmetic | Card | Open; the owner asked for no card changes for now |
+| B17 | Sitting up awake in bed is reported as out of bed: the mat itself sent `out_of_bed`, then `in_bed` about 2 min later (right mat, 2026-12-19 09:11 to 09:13, its sleeper awake and propped up after the partner had left). The hub has no fresh pressure at that moment to contradict it, because per-minute rows arrive 10 to 30 min late | 2026-12-19 | `Anyone in bed` went off, so the noise machine switched off with someone still in bed; a false bed exit also ends the stay early | Firmware (stock presence threshold); possibly the hub | Open. Next: when the rows for 09:00 to 09:15 arrive, compare the load during the sit-up with the empty-bed pressure; if the mat really reads near empty there, the only firmware fix is a lower exit threshold or a hold time, and both need a recipe build and a night |
 
 Other open items:
 
