@@ -901,6 +901,172 @@ def test_overnight_split_merges_and_preserves_afternoon_naps() -> None:
 
 
 
+def test_live_only_minutes_are_pending_not_valid_until_the_csv_arrives() -> None:
+    """B6: a live minute has no gain column; coverage counts only CSV-delivered minutes."""
+    eng = SleepEngine()
+    base = 1797100000
+    # 100 asleep minutes reach the hub live; heart rate reads 60 in all of them.
+    _rows(eng, [(base + i * 60, 1, 60.0, 14.0, 4000) for i in range(100)])
+    detail = eng.get_night_detail()
+    cov = detail["vitals_coverage"]
+    assert cov["asleep_min"] == 100 and cov["pending_min"] == 100 and cov["confirmed_min"] == 0
+    assert cov["hr_valid_pct"] is None  # nothing confirmed yet, not "100 %"
+    assert detail["series"]["pending"] == [1] * 100
+    # The values stay on the card and in the live heart rate until the CSV judges them.
+    assert detail["series"]["hr"][-1] == 60.0
+    assert eng.current_snapshot()["heart_rate"] == 60.0
+
+    # The CSV covers the first 60 minutes; 15 of them have no signal (gain 0).
+    rows = [
+        _sample_row(base + i * 60, 1, 60.0, 14.0, g=0 if 10 <= i < 25 else 255)
+        for i in range(60)
+    ]
+    eng.ingest_maint_csv(HEADER + "\n" + "\n".join(rows))
+    detail = eng.get_night_detail()
+    cov = detail["vitals_coverage"]
+    assert (cov["confirmed_min"], cov["pending_min"]) == (60, 40)
+    assert (cov["hr_valid_min"], cov["hr_valid_pct"]) == (45, 75.0)
+    assert (cov["rr_valid_min"], cov["rr_valid_pct"]) == (45, 75.0)
+    assert detail["series"]["pending"] == [0] * 60 + [1] * 40
+    assert detail["series"]["hr"][12] is None  # judged invalid by the CSV
+    assert detail["series"]["hr"][-1] == 60.0  # the tail is still shown
+
+    # The flag survives a restart, and the next CSV settles the tail.
+    again = SleepEngine.from_storage_dict(eng.to_storage_dict())
+    assert again.get_night_detail()["vitals_coverage"]["pending_min"] == 40
+    rest = [_sample_row(base + i * 60, 1, 60.0, 14.0) for i in range(60, 100)]
+    again.ingest_maint_csv(HEADER + "\n" + "\n".join(rest))
+    cov = again.get_night_detail()["vitals_coverage"]
+    assert (cov["pending_min"], cov["confirmed_min"], cov["hr_valid_pct"]) == (0, 100, 85.0)
+
+
+def _csv_run(start: int, stages: list[int]) -> list[str]:
+    """One CSV row per minute; stage 15 is an empty bed."""
+    return [
+        _sample_row(start + i * 60, st, 0.0 if st == 15 else 58.0, 0.0 if st == 15 else 14.0)
+        for i, st in enumerate(stages)
+    ]
+
+
+def _feed(eng: SleepEngine, rows: list[str], batch: int = 30) -> None:
+    """Upload rows the way a mat in bed does: a batch of minutes every half hour."""
+    for i in range(0, len(rows), batch):
+        eng.ingest_maint_csv(HEADER + "\n" + "\n".join(rows[i : i + batch]))
+
+
+def _morning_nap_rows(start: int, break_min: int, nap_sleep_min: int) -> tuple[list[str], int, int]:
+    """A 7 h night (10 awake, 5 h 50 sleep, awake 20), an empty bed, then a nap.
+
+    Returns the rows, the start of the break and the start of the nap.
+    """
+    night = [0] * 10 + [1] * 200 + [2] * 90 + [3] * 60 + [0] * 20
+    nap = [0] * 5 + [1] * nap_sleep_min + [0] * 5 + [15] * 6
+    rows = _csv_run(start, night)
+    break_ts = start + len(night) * 60
+    rows += _csv_run(break_ts, [15] * break_min)
+    nap_ts = break_ts + break_min * 60
+    rows += _csv_run(nap_ts, nap)
+    return rows, break_ts, nap_ts
+
+
+def _sleep_min(night) -> int:
+    return sum(1 for s in night.samples.values() if s.stage in (1, 2, 3))
+
+
+def test_nap_after_a_short_break_is_its_own_session_and_not_last_night() -> None:
+    """B21: out of bed 37 min after the morning wake, then a nap: not part of the night."""
+    eng = SleepEngine()
+    start = 1797000000
+    rows, break_ts, nap_ts = _morning_nap_rows(start, 37, 118)
+    _feed(eng, rows)
+
+    ids = eng._ordered_night_ids()
+    assert len(ids) == 2
+    night, nap = eng.nights[ids[0]], eng.nights[ids[1]]
+    assert _sleep_min(night) == 350 and _sleep_min(nap) == 118
+    assert night.end_ts < break_ts and nap.start_ts >= nap_ts - 300
+    assert night.completed and not night.in_progress
+    # Last night's totals and score are the night's, not the nap's.
+    assert eng._latest_night() is night
+    assert eng.current_snapshot()["sleep_score"] == night.withings_score["score"]
+    assert night.withings_score["metrics"]["total_sleep_s"] == 350 * 60
+    # Stored and loaded again, the sessions stay as they are.
+    again = SleepEngine.from_storage_dict(eng.to_storage_dict())
+    assert [_sleep_min(again.nights[i]) for i in again._ordered_night_ids()] == [350, 118]
+    assert again._latest_night() is again.nights[again._ordered_night_ids()[0]]
+
+
+def test_a_night_stored_with_its_nap_merged_is_repaired_on_load() -> None:
+    eng = SleepEngine()
+    start = 1797000000
+    rows, _, _ = _morning_nap_rows(start, 37, 118)
+    eng.ingest_maint_csv(HEADER + "\n" + "\n".join(rows))
+    stored = eng.to_storage_dict()
+    # Rebuild the old state: one night holding every minute.
+    first, second = stored["nights"]
+    merged = SleepEngine()
+    merged.nights.clear()
+    from custom_components.openthings.sleep_engine import NightSession
+
+    night = NightSession.from_dict(first)
+    night.samples.update(NightSession.from_dict(second).samples)
+    night.end_ts = max(night.samples)
+    merged.nights[night.night_id] = night
+    assert len(merged.nights) == 1 and _sleep_min(night) == 468
+
+    healed = SleepEngine.from_storage_dict(merged.to_storage_dict())
+    assert [_sleep_min(healed.nights[i]) for i in healed._ordered_night_ids()] == [350, 118]
+
+
+def test_breaks_that_are_not_a_nap_leave_the_night_whole() -> None:
+    start = 1797000000
+    # Under 30 min out of bed: a trip, not the morning wake.
+    eng = SleepEngine()
+    rows, _, _ = _morning_nap_rows(start, 25, 118)
+    _feed(eng, rows)
+    assert len(eng._ordered_night_ids()) == 1
+
+    # A few minutes on the mat after getting up is not a nap.
+    eng = SleepEngine()
+    rows, _, _ = _morning_nap_rows(start, 37, 10)
+    _feed(eng, rows)
+    assert len(eng._ordered_night_ids()) == 1
+
+    # A 40 min break in the small hours of a short stay stays inside the night.
+    eng = SleepEngine()
+    first = _csv_run(start, [0] * 5 + [1] * 200 + [2] * 40 + [0] * 5)
+    gap = _csv_run(start + 250 * 60, [15] * 40)
+    second = _csv_run(start + 290 * 60, [0] * 5 + [1] * 150 + [0] * 5)
+    _feed(eng, first + gap + second)
+    ids = eng._ordered_night_ids()
+    assert len(ids) == 1
+    assert _sleep_min(eng.nights[ids[0]]) == 390
+
+
+def test_nap_in_progress_becomes_the_live_session() -> None:
+    """The nap is split off as soon as it holds sleep, and then it is what is live."""
+    from custom_components.openthings.sleep_engine import EVENT_IN_BED
+
+    eng = SleepEngine()
+    start = 1797000000
+    rows, break_ts, nap_ts = _morning_nap_rows(start, 37, 118)
+    night_rows = rows[: 380 + 37]
+    _feed(eng, night_rows)
+    assert len(eng._ordered_night_ids()) == 1
+    eng.ingest_event(EVENT_IN_BED, nap_ts + 10)
+    assert eng.in_bed
+    nap_rows = rows[380 + 37 :]
+    _feed(eng, nap_rows[:40])
+    ids = eng._ordered_night_ids()
+    assert len(ids) == 2
+    assert eng._active_night_id == ids[1]
+    assert eng._latest_night() is eng.nights[ids[1]]
+    assert eng.nights[ids[1]].in_progress and eng.nights[ids[0]].completed
+    # The rest of the nap lands in the nap, not in the night.
+    _feed(eng, nap_rows[40:])
+    assert [_sleep_min(eng.nights[i]) for i in eng._ordered_night_ids()] == [350, 118]
+
+
 def _rows(eng: SleepEngine, rows: list[tuple[int, int, float, float, int]]) -> None:
     eng.ingest_storewamhf(
         [
@@ -952,3 +1118,112 @@ def test_empty_rows_still_end_a_stay_when_the_out_of_bed_event_is_lost() -> None
     assert eng.in_bed is True
     _rows(eng, [(back_in + 360, 15, 0.0, 0.0, 3000)])
     assert eng.in_bed is False
+
+
+def _push_engine_asleep(t0: int) -> SleepEngine:
+    """A mat on firmware with the sleep push, one hour into a night, confirmed asleep."""
+    from custom_components.openthings.const import ASLEEP_CONFIRM_S
+
+    eng = SleepEngine()
+    eng.set_sleep_push_supported(True)
+    eng.ingest_event(74, t0)
+    eng.ingest_sleep_event(True, t0 + 600)
+    _rows(eng, [(t0 + 60 * i, 2, 58.0, 14.0, 7000) for i in range(2, 61)])
+    eng.tick(t0 + 600 + ASLEEP_CONFIRM_S + 5)
+    assert eng.asleep_latch is True and eng.push_asleep is True
+    return eng
+
+
+def test_sample_rows_that_start_a_new_stay_forget_the_earlier_asleep_state() -> None:
+    t0 = 1797600000
+    eng = _push_engine_asleep(t0)
+    exit_ts = t0 + 3700
+    # The out-of-bed event is lost: the rows show an empty bed, then someone back, awake.
+    _rows(eng, [(exit_ts + 60 * i, 15, 0.0, 0.0, 3000) for i in range(0, 5)])
+    assert eng.in_bed is False
+    back = exit_ts + 1800
+    _rows(eng, [(back + 60 * i, 0, 62.0, 16.0, 7000) for i in range(0, 3)])
+    assert eng.in_bed is True
+    assert (eng.push_asleep, eng.asleep_latch) == (None, False)
+    snap = eng.current_snapshot()
+    assert snap["asleep"] is False and snap["likely_asleep"] is False
+
+
+def test_a_completed_activity_ends_the_stay_and_its_asleep_state() -> None:
+    t0 = 1797600000
+    eng = _push_engine_asleep(t0)
+    eng.ingest_activity(
+        "update",
+        {"startdate": t0, "enddate": t0 + 3700, "completed": 1},
+        activity_id=7,
+    )
+    assert eng.in_bed is False
+    assert (eng.push_asleep, eng.asleep_latch) == (None, False)
+
+
+def test_lost_push_is_not_healed_from_rows_of_the_settling_minutes() -> None:
+    from custom_components.openthings.const import BED_ENTRY_SETTLE_S
+
+    t0 = 1797600000
+    eng = SleepEngine()
+    eng.set_sleep_push_supported(True)
+    eng.ingest_event(74, t0)
+    # A sleep stage in the minute after getting in is the mat's false start, not sleep.
+    _rows(eng, [(t0 + 60, 2, 58.0, 14.0, 7000)])
+    eng.tick(t0 + 90)
+    assert eng.push_asleep is None
+    # A sleep stage after the settling period still heals a push the hub missed.
+    _rows(eng, [(t0 + BED_ENTRY_SETTLE_S + 120, 2, 58.0, 14.0, 7000)])
+    eng.tick(t0 + BED_ENTRY_SETTLE_S + 150)
+    assert eng.push_asleep is True
+
+
+def _night_with_samples(eng: SleepEngine, start: int, minutes: int) -> str:
+    eng.ingest_maint_csv(HEADER + "\n" + "\n".join(_csv_run(start, [1] * minutes)))
+    return eng._ordered_night_ids()[-1]
+
+
+def test_overwrite_import_keeps_everything_when_it_meets_the_active_night() -> None:
+    from custom_components.openthings.sleep_engine import NightSession
+
+    t0 = 1797600000
+    eng = SleepEngine()
+    done = _night_with_samples(eng, t0, 120)
+    eng.nights[done].completed, eng.nights[done].in_progress = True, False
+    eng.ingest_event(74, t0 + 6 * 3600)
+    _feed(eng, _csv_run(t0 + 6 * 3600, [1] * 30))
+    assert eng.in_bed and eng._active_night_id != done
+    # One imported night that reaches both the completed night and the active one.
+    src = NightSession(night_id="imp", start_ts=t0 + 60, end_ts=t0 + 6 * 3600 + 1800)
+    assert eng.merge_imported_nights([src], overwrite_existing=True) == 0
+    assert done in eng.nights and eng._active_night_id in eng.nights
+
+
+def test_a_row_older_than_every_kept_night_is_dropped_not_a_crash() -> None:
+    from custom_components.openthings.const import MAX_STORED_NIGHTS
+
+    eng = SleepEngine()
+    day = 86400
+    first = 1790000000
+    for i in range(MAX_STORED_NIGHTS):
+        start = first + i * day
+        eng.ingest_event(74, start)
+        eng.ingest_maint_csv(HEADER + "\n" + _sample_row(start + 60, 2, 57.0, 14.5))
+        eng.ingest_event(75, start + 25000)
+    assert len(eng.nights) == MAX_STORED_NIGHTS
+    old = first - 30 * day
+    assert eng.ingest_maint_csv(HEADER + "\n" + _sample_row(old, 2, 57.0, 14.5)) == 0
+    _rows(eng, [(old, 2, 57.0, 14.5, 7000)])
+    assert len(eng.nights) == MAX_STORED_NIGHTS
+    assert min(n.start_ts for n in eng.nights.values()) > old
+
+
+def test_a_night_with_firmware_totals_only_in_night_events_is_not_merged_away() -> None:
+    t0 = 1797600000
+    eng = SleepEngine()
+    first = _night_with_samples(eng, t0, 120)
+    # Firmware says 6 h of sleep for this part; the minute rows cover 2 h of it.
+    eng.nights[first].night_events["lightsleepduration"] = 6 * 3600
+    eng.ingest_maint_csv(HEADER + "\n" + "\n".join(_csv_run(t0 + 4 * 3600, [1] * 60)))
+    assert len(eng.nights) == 2
+    assert eng.nights[first].night_events["lightsleepduration"] == 6 * 3600
