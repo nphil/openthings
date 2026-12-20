@@ -45,7 +45,7 @@ The mat answered, but none of its Bluetooth services is one OpenThings can talk 
 
 Open **Settings > Firmware > Change Wi-Fi** as an administrator, with both sides of the bed empty.
 
-**Firmware 115 or later with a device secret:** type the 2.4 GHz network name and password and choose **Change Wi-Fi**. Leave the power connected. Allow 5 minutes for an encrypted check-in and up to 15 more for the mat to test the network and confirm the result. It normally needs no restart. A missed wake-up packet only means waiting for the next check-in.
+**Firmware 115 or later with a device secret:** type the 2.4 GHz network name and password and choose **Change Wi-Fi**. Leave the power connected. Allow 5 minutes for an encrypted check-in and up to 15 more for the mat to test the network and confirm the result. A change never stays pending longer than about 25 minutes, whichever hub serves it; if the card was closed or Home Assistant restarted when the mat reported, the next time the card asks it shows that result (changed, or the mat's failure code and the time). It normally needs no restart. A missed wake-up packet only means waiting for the next check-in.
 
 - **No encrypted check-in:** nothing was sent. Check that the mat can still reach the hub over HTTPS, or use **Use Bluetooth recovery**.
 - **No result:** the request was offered but the move is unconfirmed. Check which network the router shows before retrying. Do not start a second move while a trial is running. The message says how far it got ("Offered 1 time(s), last 14 minutes ago; no report reached Home Assistant"), and the same facts are in `change_wifi_status` (`step`, `offers`, `offered_at`, `report_at`) and in the log (below).
@@ -69,7 +69,7 @@ Open **Settings > Firmware > Change Wi-Fi** as an administrator, with both sides
 - **"Cannot reach Home Assistant from there"**: the mat joined but could not reach this Home Assistant from the new network (often a guest or isolated network). Pick the network Home Assistant is on.
 - **"Has not checked in for 3 minutes"**: the mat joined the new network but did not report. It may still be starting up and checks in by itself. If it never appears, copy the report and open an issue; as a last resort run the Setup Wizard again.
 
-The Wi-Fi password is only sent to the mat over Bluetooth. It is not logged, stored or included in the report.
+The Wi-Fi password is sent to the mat over Bluetooth, or, on firmware 115 or later, encrypted inside the TLS check-in. Either way it is not logged, written to disk or included in the report; it is kept in Home Assistant's memory only while the change is pending.
 
 **What the mat itself reported.** Every Change Wi-Fi attempt logs the mat's own result of its test join as `Wi-Fi change for mat ...: mat reported wifi_rc=... dhcp_rc=... dns_rc=... ip=... probe_rc=... ws_rc=... http_status=... owner_updated=...` (no network name or password), and the card's job status carries the same fields as `mat_report`. Non-zero `wifi_rc` means the network or password was refused, `dhcp_rc` no address, and `dns_rc`/`probe_rc`/`ws_rc` a failed check of Home Assistant from the new network; `ip` is the address the mat got there. The lines are part of Copy report for GitHub.
 
@@ -80,7 +80,7 @@ The live view needs the mat to send data to Home Assistant on **UDP port 8446**.
 - **Different networks (a guest or IoT Wi-Fi, a separate VLAN)**: move the mat to Home Assistant's network with **Change Wi-Fi**, or allow UDP port 8446 from the mat to Home Assistant in the router or firewall.
 - **Same network**: something blocks that port, or the Wi-Fi keeps devices apart (client isolation or guest mode). Allow UDP 8446 or turn the isolation off for the mat.
 - **Mat powered off or not on Wi-Fi**: after the wait the view says the mat has not checked in; check that the mat has power and Wi-Fi.
-- **"Needs the encrypted port" (`needs_tls`)**: the mat checks in over plain HTTP (port 8085), and the live key is only ever sent over TLS, so the live view stays off for that mat. Home Assistant logs "checks in over plain HTTP" once for it. Nothing else is affected. Set the mat up to use the encrypted port (8445).
+- **"Needs the encrypted port" (`needs_tls`)**: the mat checks in over plain HTTP (port 8085), and the live key is only ever sent over TLS, so the live view stays off for that mat. Home Assistant logs "checks in over plain HTTP" once for it. Wi-Fi changes delivered over the check-in and Bluetooth key changes also need the encrypted port, so they are refused for that mat until it uses it. Set the mat up to use the encrypted port (8445).
 
 Normal sleep data uses the hub's HTTPS or HTTP port, which is why a mat on such a network still reports every night while only the live view stays empty.
 

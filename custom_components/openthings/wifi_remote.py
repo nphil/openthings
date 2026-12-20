@@ -70,6 +70,11 @@ STORAGE_VERSION = 1
 PENDING_KEY = f"{DOMAIN}_wifi_pending"
 # After a restart a change the mat may have taken waits this long for its report, then ends.
 RESUME_WAIT_S = 900
+# No pending change outlives this, whoever serves it: 5 minutes for the first offer plus 15 for the
+# report (the card job's own limits) and some slack. Checked before any offer and on every status read.
+PENDING_MAX_S = 1500
+# A finished change stays adoptable this long by a card that was not watching when the mat reported.
+RECENT_RESULT_S = 3600
 
 REPORT_MAGIC = b"YWFS"
 REPORT_LEN = 20
@@ -113,7 +118,8 @@ _MESSAGES = {
     "interrupted": "The bed was occupied or the check-in was interrupted. Try again with the bed empty.",
     "no_answer": "The mat did not answer after several check-ins. Nothing was changed on the Home Assistant side; try again.",
     "restarted": "Home Assistant restarted before the mat took the change. Nothing was changed; start it again.",
-    "no_report": "No result arrived from the mat after Home Assistant restarted. The network change is unconfirmed; check the mat's current network before trying again.",
+    "no_report": "No result arrived from the mat in time. The network change is unconfirmed; check the mat's current network before trying again.",
+    "no_checkin": "The mat did not check in over the encrypted connection in time, so nothing was sent. Try again.",
 }
 
 NONE, PENDING, MOVED_STATE, FAILED = "none", "pending", "moved", "failed"
@@ -179,6 +185,7 @@ class WifiRemoteManager:
         # mac -> last finished change: state, outcome, ssid (never the password), time
         self._last: dict[str, dict[str, Any]] = {}
         self._dirty = False
+        self._changed = False  # a restart decided something the file does not say yet
 
     # ---- persistence: bookkeeping only, never the password ---------------------------------
 
@@ -190,6 +197,11 @@ class WifiRemoteManager:
         if not isinstance(data, dict):
             return
         self._restore(data)
+        if self._changed:
+            # Write what the restart decided at once, with its own time, so another restart reads it back
+            # instead of deciding again.
+            self._changed = False
+            await self._store.async_save(self._payload())
 
     def _restore(self, data: dict[str, Any]) -> None:
         for mac, rec in (data.get("last") or {}).items():
@@ -209,13 +221,30 @@ class WifiRemoteManager:
                     "message": _MESSAGES["restarted"],
                     "offers": 0,
                 }
+                self._changed = True
                 _LOGGER.info("Wi-Fi change mat=%s dropped at restart: it had not been offered yet", mac)
+                continue
+            expires_at = float(rec.get("expires_at") or 0)
+            if expires_at and time.time() >= expires_at:
+                # Already past its limit when Home Assistant came back: it ends now, not RESUME_WAIT_S later.
+                self._last[mac] = {
+                    "state": FAILED,
+                    "outcome": "no_report",
+                    "ssid": ssid,
+                    "finished_at": expires_at,
+                    "message": _MESSAGES["no_report"],
+                    "offers": int(rec.get("offers") or 0),
+                }
+                self._changed = True
+                _LOGGER.info("Wi-Fi change mat=%s expired while Home Assistant was down", mac)
                 continue
             self._pending[mac] = {
                 "ssid": ssid.encode("utf-8"),
                 "password": b"",
                 "resumed": True,
                 "resume_until": time.time() + RESUME_WAIT_S,
+                "expires_at": expires_at or time.time() + RESUME_WAIT_S,
+                "trial": bool(rec.get("trial")),
                 "started": float(rec.get("started") or 0),
                 "reason": str(rec.get("reason") or ""),
                 "sent": sent,
@@ -223,7 +252,7 @@ class WifiRemoteManager:
                 "offered_at": float(rec.get("offered_at") or 0),
                 "unanswered": int(rec.get("unanswered") or 0),
                 "clock_retries": int(rec.get("clock_retries") or 0),
-                "offers": int(rec.get("offers") or len(sent)),
+                "offers": int(rec["offers"]) if "offers" in rec else len(sent),
                 "report_at": float(rec.get("report_at") or 0),
                 "report": str(rec.get("report") or ""),
                 "withheld": "",
@@ -236,7 +265,10 @@ class WifiRemoteManager:
         self._dirty = False
 
     def _payload(self) -> dict[str, Any]:
-        keep = ("started", "reason", "sent", "last_ts", "offered_at", "unanswered", "clock_retries", "offers", "report_at", "report")
+        keep = (
+            "started", "reason", "sent", "last_ts", "offered_at", "unanswered", "clock_retries", "offers",
+            "report_at", "report", "expires_at", "trial",
+        )
         return {
             "pending": {
                 mac: {"ssid": rec["ssid"].decode("utf-8", "replace"), **{k: rec[k] for k in keep if k in rec}}
@@ -277,6 +309,8 @@ class WifiRemoteManager:
             "password": raw_pass,
             "resumed": False,
             "started": time.time(),
+            "expires_at": time.time() + PENDING_MAX_S,
+            "trial": False,
             "reason": reason,
             "sent": [],
             "last_ts": 0,
@@ -293,12 +327,18 @@ class WifiRemoteManager:
         return self.status(norm)
 
     def watch_bluetooth(self, mac: str, stamp: int) -> None:
-        """A 116 Bluetooth trial also ends with a signed report. Never offer a header for it."""
+        """A 116 Bluetooth trial also ends with a signed report. Never offer a header for it.
+
+        The trial itself is what reached the mat (`trial`), so the change waits for the report at once;
+        the offer count stays 0 because no `X-Yow-Wifi` header was involved.
+        """
         self._pending[mac] = {
             "ssid": b"",
             "password": b"",
             "resumed": False,
             "started": time.time(),
+            "expires_at": time.time() + PENDING_MAX_S,
+            "trial": True,
             "sent": [stamp],
             "last_ts": stamp,
             "offered_at": 0.0,
@@ -322,14 +362,20 @@ class WifiRemoteManager:
 
         ``step`` is the last step confirmed: ``queued`` (nothing offered yet), ``offered`` (an
         offer went out, no report yet), ``reported`` (the mat answered, the job goes on) or
-        ``resumed`` (Home Assistant restarted after an offer; only the report is awaited).
+        ``resumed`` (Home Assistant restarted after an offer; only the report is awaited) or
+        ``trial`` (a Bluetooth trial reached the mat; only the report is awaited). ``delivered``
+        says whether anything reached the mat: an encrypted offer or a Bluetooth trial.
         """
         norm = normalize_mac(mac)
         rec = self._pending.get(norm)
         if rec is not None and self._expired(norm, rec):
             rec = None
         if rec is not None:
-            step = "resumed" if rec["resumed"] else "reported" if rec["report_at"] else "offered" if rec["offers"] else "queued"
+            trial = bool(rec.get("trial"))
+            step = (
+                "resumed" if rec["resumed"] else "reported" if rec["report_at"] else "trial" if trial
+                else "offered" if rec["offers"] else "queued"
+            )
             return {
                 "state": PENDING,
                 "ssid": rec["ssid"].decode("utf-8", "replace"),
@@ -339,15 +385,23 @@ class WifiRemoteManager:
                 "report_at": rec["report_at"] or None,
                 "report": rec["report"],
                 "step": step,
+                "trial": trial,
+                "delivered": bool(rec["offers"] or trial),
                 "withheld": rec["withheld"],
                 "resumed": rec["resumed"],
             }
         return dict(self._last.get(norm) or {"state": NONE})
 
     def _expired(self, mac: str, rec: dict[str, Any]) -> bool:
-        """A change resumed after a restart ends when its report does not come."""
-        if rec["resumed"] and time.time() >= rec.get("resume_until", 0):
-            self._finish(mac, FAILED, "no_report", rec)
+        """End a change that was cancelled while no hub served, ran past its absolute limit, or whose
+        resumed wait ran out. Independent of any job: whichever hub looks first settles it."""
+        if rec.get("cancelled"):
+            self._pending.pop(mac, None)
+            self._save()
+            return True
+        now = time.time()
+        if now >= rec.get("expires_at", float("inf")) or (rec["resumed"] and now >= rec.get("resume_until", 0)):
+            self._finish(mac, FAILED, "no_report" if rec["offers"] or rec.get("trial") else "no_checkin", rec)
             return True
         return False
 
@@ -363,12 +417,13 @@ class WifiRemoteManager:
         `via` is the request path the response answers (for the log only).
         """
         rec = self._pending.get(dev.mac)
-        if rec is None or rec["reason"] == "bluetooth" or not supports_wifi_remote(dev):
+        if rec is None or self._expired(dev.mac, rec):
+            return None  # nothing past its limit is ever delivered
+        if rec["reason"] == "bluetooth" or not supports_wifi_remote(dev):
             return None
         if rec["resumed"]:
             # The password did not survive the restart: nothing left to offer, only the report to take.
-            if not self._expired(dev.mac, rec):
-                self._withhold(dev, rec, "resumed_report_only")
+            self._withhold(dev, rec, "resumed_report_only")
             return None
         # The empty-bed check at button press can be several minutes old.
         from .wifi_change import bed_occupied
@@ -456,7 +511,13 @@ class WifiRemoteManager:
             "offers": rec["offers"],
             "offered_at": rec["offered_at"] or None,
             "report_at": rec["report_at"] or None,
+            "step": "reported" if rec["report_at"] else ("trial" if rec.get("trial") else "offered" if rec["offers"] else "queued"),
+            "trial": bool(rec.get("trial")),
+            "delivered": bool(rec["offers"] or rec.get("trial")),
         }
+        if state == MOVED_STATE:
+            dev = self._hub.devices.get(mac)
+            result["ip"] = str(getattr(dev, "last_ip", "") or "")
         if state == FAILED:
             message = _MESSAGES.get(outcome, "The mat reported an unknown result. Check its current network.")
             notes = [extra.pop("detail", "")]
