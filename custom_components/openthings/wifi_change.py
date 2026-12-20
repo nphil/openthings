@@ -316,6 +316,26 @@ async def async_reach_mat(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+# Fields of the mat's join reply (TLV 0x0106) and of the owner target write that are safe to
+# log and show: result codes, the address the mat got, the HTTP status of its probe.
+_JOIN_REPORT_FIELDS = (
+    "wifi_rc",
+    "dhcp_rc",
+    "dns_rc",
+    "ip",
+    "probe_rc",
+    "ws_rc",
+    "http_status",
+    "owner_updated",
+    "owner_target_error",
+)
+
+
+def join_report(res: dict[str, Any]) -> dict[str, Any]:
+    """The mat's own account of a test join, without the network name or password."""
+    return {k: res[k] for k in _JOIN_REPORT_FIELDS if k in res and res[k] not in (None, "")}
+
+
 @dataclass
 class WifiChangeJob:
     """What the card shows about one Wi-Fi change. Holds no network name and no password."""
@@ -331,6 +351,9 @@ class WifiChangeJob:
     error_code: str = ""
     error: str = ""
     hint: str = ""
+    # What the mat itself reported for its test join (codes and the address it got; never
+    # the network name or password), so a failure can be explained instead of guessed.
+    mat_report: dict[str, Any] = field(default_factory=dict)
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -344,6 +367,7 @@ class WifiChangeJob:
             "error_code": self.error_code,
             "error": self.error,
             "hint": self.hint,
+            "mat_report": dict(self.mat_report),
         }
 
 
@@ -463,6 +487,13 @@ class WifiChangeManager:
                 known_good=preferred_source or good_proxy(dev.ble_mac),
                 progress=progress,
                 secret=password,
+            )
+            job.mat_report = join_report(res)
+            _LOGGER.log(
+                logging.INFO if res.get("saved") else logging.WARNING,
+                "Wi-Fi change for mat %s: mat reported %s",
+                job.mac,
+                " ".join(f"{k}={v}" for k, v in job.mat_report.items()),
             )
             if not res.get("saved"):
                 reason, hint = _JOIN_FAILURES.get(

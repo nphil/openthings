@@ -49,6 +49,8 @@ Open **Settings > Firmware > Change Wi-Fi** on the card (admin only; the mat mus
 
 The Wi-Fi password is only sent to the mat over Bluetooth. It is not logged, stored or included in the report.
 
+**What the mat itself reported.** Every Change Wi-Fi attempt logs the mat's own result of its test join as `Wi-Fi change for mat ...: mat reported wifi_rc=... dhcp_rc=... dns_rc=... ip=... probe_rc=... ws_rc=... http_status=... owner_updated=...` (no network name or password), and the card's job status carries the same fields as `mat_report`. Non-zero `wifi_rc` means the network or password was refused, `dhcp_rc` no address, and `dns_rc`/`probe_rc`/`ws_rc` a failed check of Home Assistant from the new network; `ip` is the address the mat got there. The lines are part of Copy report for GitHub.
+
 ## Live View Is Empty ("The Mat's Network Does Not Let It Send Live Data")
 
 The live view needs the mat to send data to Home Assistant on **UDP port 8446**. The command to start only reaches the mat when it next checks in (about every 2 minutes on an empty bed; not measured exactly), so the view first says "Waiting for the mat's next check-in". If the mat was told to stream and nothing arrives within 15 seconds, the view says the mat's network does not let it send live data and names both networks (for example "mat on 192.0.2.x, Home Assistant on 198.51.100.x").

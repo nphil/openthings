@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.17
+
+### Fixed
+- **A failed Change Wi-Fi now says what the mat itself found**: the codes of the mat's test join (join, address, the check of Home Assistant from the new network, the address it got) are logged and shown in the job status instead of being reduced to one sentence. No network name or password is ever included.
+
 ## 0.10.16
 
 ### Fixed
