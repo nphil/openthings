@@ -8,9 +8,14 @@ what it would show for such nights.
 
     uv run --no-project --python 3.14 \
         --with aiohttp,cryptography,voluptuous,homeassistant,pyyaml,bleak-retry-connector \
-        python tools/card_demo/serve.py [--port 8099] [--nights 21]
+        python tools/card_demo/serve.py [--port 8099] [--nights 21] [--detail]
 
 Then open http://127.0.0.1:8099/ (add ?theme=dark for the dark theme).
+
+--detail also gives both mats made-up "detailed night data" (the debug-stream rows a mat
+sends when that opt-in setting is on), so the card's extra mat line shows ("Stage
+confidence 80% · 14 min uncertain"). Off by default: the README screenshots are taken
+without it.
 
 URL parameters, all optional and combinable:
 
@@ -208,6 +213,25 @@ def build_hub(nights: int, seed: int = 32) -> OpenThingsHub:
         dev.session_count = 40 + n
         hub._tick_sleep(dev)
     return hub
+
+
+def seed_detail_rows(hub: OpenThingsHub, seed: int = 7) -> None:
+    """Made-up ASLEEP debug rows for every stored minute (stage confidence on the card)."""
+    rng = random.Random(seed)
+    for dev in hub.devices.values():
+        rows: dict[int, dict[str, int]] = {}
+        for night in dev.engine.nights.values():
+            for ts, sample in night.samples.items():
+                if sample.stage == 15:
+                    continue
+                unsure = rng.random() < 0.12  # the mat could not tell two stages apart
+                scores = [rng.randint(20, 30) if unsure else rng.randint(0, 20) for _ in range(4)]
+                scores[min(max(sample.stage, 0), 3)] = 34 if unsure else rng.randint(55, 100)
+                rows[ts - ts % 60] = {
+                    "presence": 1,
+                    **dict(zip(("score_awake", "score_light", "score_deep", "score_rem"), scores)),
+                }
+        hub._apply_debug_rows(dev.mac, {"ASLEEP": rows})
 
 
 def _devices(hub: OpenThingsHub) -> list[dict[str, Any]]:
@@ -627,8 +651,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8099)
     parser.add_argument("--nights", type=int, default=21)
+    parser.add_argument("--detail", action="store_true", help="add made-up detailed night data")
     args = parser.parse_args()
-    web.run_app(make_app(build_hub(args.nights)), host="127.0.0.1", port=args.port, print=lambda *_: None)
+    hub = build_hub(args.nights)
+    if args.detail:
+        seed_detail_rows(hub)
+    web.run_app(make_app(hub), host="127.0.0.1", port=args.port, print=lambda *_: None)
 
 
 if __name__ == "__main__":
