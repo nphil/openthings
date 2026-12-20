@@ -12,6 +12,7 @@ from custom_components.openthings.const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MO
 from custom_components.openthings.debug_streams import (
     MIN_DETAIL_MINUTES,
     derive_night_detail,
+    index_rows,
     merge_payload,
     payload_to_night_rows,
 )
@@ -405,5 +406,5 @@ def test_rows_survive_a_restart_through_the_store(tmp_path: Path) -> None:
     hub = _hub(shared=False)
     hub._debug_store = store
     asyncio.run(hub._load_debug_rows())
-    assert hub._debug_rows[SOLO] == summary["night_rows"]
+    assert hub._debug_rows[SOLO] == index_rows(summary["night_rows"])
     assert hub._debug_rows[SOLO]["ASLEEP"][T0]["score_light"] == 200

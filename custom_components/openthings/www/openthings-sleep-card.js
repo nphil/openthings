@@ -161,7 +161,122 @@ function fmtBytesCompact(bytes) {
   return `${(b / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function formatNightTriggerMeta(activeNight, overview, snap) {
+// `fresh` (reporting now), `stale` (stopped reporting) or `never_seen`, as the backend decides it.
+function matFreshness(dev) {
+  return dev?.freshness || (Number(dev?.last_seen || 0) > 0 ? "fresh" : "never_seen");
+}
+
+const CHART_W = 720;
+// A silence between two samples longer than this is a gap in the recording, not a flat line.
+const CHART_GAP_S = 180;
+
+// Position by timestamp: the axis runs from the first minute to the end of the last one.
+function chartAxis(t) {
+  const t0 = Number(t[0]);
+  const span = Math.max(60, Number(t[t.length - 1]) - t0 + 60);
+  return {
+    t0,
+    span,
+    x: (ts) => ((Number(ts) - t0) / span) * CHART_W,
+    ts: (ratio) => t0 + ratio * span,
+    minuteW: (60 / span) * CHART_W,
+  };
+}
+
+// Index of the sample nearest to a timestamp, or -1 when the nearest one is further than a
+// minute and a half away (the pointer is over a gap).
+function nearestSampleIndex(t, ts) {
+  let lo = 0;
+  let hi = t.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (Number(t[mid]) < ts) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = lo;
+  if (lo > 0 && Math.abs(Number(t[lo - 1]) - ts) <= Math.abs(Number(t[lo]) - ts)) best = lo - 1;
+  return Math.abs(Number(t[best]) - ts) <= 90 ? best : -1;
+}
+
+// SVG path through the values, lifting the pen at a missing value or a gap in time.
+function chartPath(t, vals, xOf, yOf) {
+  const parts = [];
+  let prevTs = null;
+  let pen = false;
+  for (let i = 0; i < t.length; i++) {
+    const v = vals[i];
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) {
+      pen = false;
+      continue;
+    }
+    const ts = Number(t[i]);
+    if (pen && prevTs !== null && ts - prevTs > CHART_GAP_S) pen = false;
+    parts.push(`${pen ? "L" : "M"}${xOf(ts).toFixed(1)},${yOf(Number(v)).toFixed(1)}`);
+    pen = true;
+    prevTs = ts;
+  }
+  return parts.join(" ");
+}
+
+// Sleep stage codes of the minute series that count as asleep (light, deep, REM).
+function isAsleepStage(code) {
+  return code === 1 || code === 2 || code === 3;
+}
+
+// Peak and flagged minutes of the irregular-rhythm probability, asleep minutes only.
+function afibSummary(night, series) {
+  if (night && Object.prototype.hasOwnProperty.call(night, "afib_max")) {
+    const max = night.afib_max;
+    if (max === null || max === undefined || !Number.isFinite(Number(max))) {
+      return { afibMax: null, afibMins: 0 };
+    }
+    const mins = Number(night.afib_high_minutes);
+    return { afibMax: Number(max), afibMins: Number.isFinite(mins) ? mins : 0 };
+  }
+  const vals = [];
+  if (Array.isArray(series?.afib)) {
+    series.afib.forEach((v, i) => {
+      if (v !== null && v !== undefined && Number.isFinite(Number(v)) && isAsleepStage(series.stage?.[i])) {
+        vals.push(Number(v));
+      }
+    });
+  }
+  return {
+    afibMax: vals.length ? Math.max(...vals) : null,
+    afibMins: vals.filter((v) => v >= AFIB_FLAG_PCT).length,
+  };
+}
+
+// Calibration work belongs to one mat: its empty-bed pressure, recorded spots and live samples.
+function emptySpotState() {
+  return {
+    emptyMmhg: null,
+    recording: false,
+    recordStartedAt: 0,
+    recordEndsAt: 0,
+    samples: [],
+    spots: [],
+    activeSpotId: "",
+  };
+}
+
+// A spot is only scored from a real recording: enough live frames, spread over the recording,
+// the newest one close to its end. Returns an error text, or "" when the samples are good.
+const SPOT_MIN_SAMPLES = 8;
+function spotRecordingProblem(samples, startedAt, endedAt) {
+  if (!Array.isArray(samples) || samples.length < SPOT_MIN_SAMPLES) {
+    return "No fresh live samples arrived during the recording; nothing was scored.";
+  }
+  const elapsed = Math.max(1, endedAt - startedAt);
+  const first = Number(samples[0].t);
+  const last = Number(samples[samples.length - 1].t);
+  if (last - first < Math.min(6000, elapsed * 0.6) || endedAt - last > 3000) {
+    return "The live stream stalled during the recording; nothing was scored.";
+  }
+  return "";
+}
+
+function formatNightTriggerMeta(activeNight, overview, snap, matFresh = true) {
   if (!activeNight) {
     return { label: "Last Night", isLive: false, isLastNight: true, isEmpty: true };
   }
@@ -171,7 +286,7 @@ function formatNightTriggerMeta(activeNight, overview, snap) {
   const wakeDate = anchorTs ? localDayStart(new Date(anchorTs * 1000)) : today;
   const daysDiff = Math.round((today.getTime() - wakeDate.getTime()) / 86400000);
   const isLatest = Boolean(overview?.length && overview[0]?.night_id === activeNight.night_id);
-  const isLive = Boolean(activeNight.in_progress && snap?.in_bed);
+  const isLive = Boolean(matFresh && activeNight.in_progress && snap?.in_bed);
   const nap = isDaytimeNap(activeNight);
 
   if (isLive) {
@@ -383,6 +498,9 @@ const LIVE_GRID_S = 0.1; // one trace point per 0.1 s
 // mmHg half-height floors: noise is never zoomed into a convincing-looking wave
 const LIVE_AMP_FLOOR = { wave: 0.15, pulse: 0.02 };
 
+// Pure helpers, exported so the card's own tests can exercise them.
+export { afibSummary, chartAxis, chartPath, nearestSampleIndex, spotRecordingProblem };
+
 export class OpenThingsSleepCard extends HTMLElement {
   constructor() {
     super();
@@ -402,7 +520,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._selectedNightId = "";
     this._scoreMode = "withings"; // "withings" | "recovery"
     this._curveMetric = "hr"; // "hr" | "rr" | "hrv" | "snoring"
-    this._scrubIdx = null;
+    this._scrubTs = null;
     this._scrubRaf = null;
     // Snoring clip playback and deletion (admin only). The audio element lives here because _render() rebuilds the DOM.
     this._clip = null; // { epoch, state: "loading" | "playing", audio, objUrl }
@@ -434,15 +552,9 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._calibHistory = [];
     this._calibLatest = null;
     this._calibDraftDirty = false;
-    this._calibSpot = {
-      emptyMmhg: null,
-      recording: false,
-      recordStartedAt: 0,
-      recordEndsAt: 0,
-      samples: [],
-      spots: [],
-      activeSpotId: "",
-    };
+    this._calibSpot = emptySpotState();
+    // The mat the spot state above belongs to; opening the studio for another mat starts it over.
+    this._calibStateMac = "";
     this._calibDraft = {
       dpEnterMin: 250,
       pForestEnter: 580,
@@ -490,6 +602,11 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._importLoading = false;
     this._importError = "";
     this._hwNotice = "";
+    // One authoritative settings object per mat (the drawer and the studio both read it), the
+    // mats with a change in flight, and a counter that tells a fetch it was overtaken.
+    this._hwSettings = {};
+    this._hwPending = new Set();
+    this._hwVersion = 0;
     this._uploadFile = null;
     this._haImportCfg = {
       entryId: "",
@@ -502,6 +619,12 @@ export class OpenThingsSleepCard extends HTMLElement {
       overwrite: false,
     };
     this._loading = false;
+    // Generation of the newest sleep-data request. A reply from an older one is dropped.
+    this._fetchSeq = 0;
+    // Nights older than the ones every refresh carries: {mac, rev, nights}, loaded on demand.
+    this._history = null;
+    this._historyAsk = null;
+    this._overviewMemo = null;
     this._error = "";
     this._lastFetch = 0;
   }
@@ -785,7 +908,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   _openCalendar(triggerEl = null) {
     const weekStart = this._getWeekStart();
-    const overview = this._data?.overview?.nights || [];
+    const overview = this._overviewNights();
     const targetId = this._selectedNightId || this._data?.night_detail?.night_id || overview[0]?.night_id;
     const activeNight = overview.find((n) => n.night_id === targetId) || overview[0] || null;
     const anchorDate = activeNight
@@ -829,7 +952,7 @@ export class OpenThingsSleepCard extends HTMLElement {
   _selectNight(nightId, { closeCalendar = false, scrollToBar = false } = {}) {
     if (!nightId) return;
     this._selectedNightId = nightId;
-    this._scrubIdx = null;
+    this._scrubTs = null;
     if (closeCalendar) {
       this._calendarOpen = false;
     }
@@ -1336,6 +1459,10 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._drawerOpen = false;
     this._stopCalibTimer();
     this._calibDraftDirty = false;
+    if (this._calibStateMac !== chosenMac) {
+      this._calibStateMac = chosenMac;
+      this._calibSpot = emptySpotState();
+    }
     this._calibSpot.recording = false;
     if (this._calibRecTimer) {
       window.clearInterval(this._calibRecTimer);
@@ -1358,6 +1485,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (prof.base_mmhg !== undefined && prof.base_mmhg !== null) {
       this._calibSpot.emptyMmhg = Number(prof.base_mmhg);
     }
+    const studioFresh = matFreshness(fullDev) === "fresh";
 
     this._calibMeta = {
       connected: false,
@@ -1375,7 +1503,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     };
     this._calibHistory = [];
     this._calibLatest = null;
-    if (!supportsLive && this._data?.current) {
+    if (!supportsLive && studioFresh && this._data?.current) {
       const snap = this._data.current;
       const pMmhg =
         snap.bladder_pressure_mmhg !== null && snap.bladder_pressure_mmhg !== undefined
@@ -1488,7 +1616,11 @@ export class OpenThingsSleepCard extends HTMLElement {
         }));
       }
       if (ev.last_frame && Object.keys(ev.last_frame).length && !this._calibLatest) {
-        this._calibLatest = { ...ev.last_frame, t: Date.now() };
+        // The hub's cached last frame is from whenever it arrived, not from now. Show it only while
+        // it is still recent, stamped with its real arrival time, and never record it as a sample.
+        const now = Date.now();
+        const at = Math.min(now, Number(ev.last_frame.received_at || 0) * 1000);
+        if (at > 0 && now - at <= 5000) this._calibLatest = { ...ev.last_frame, t: at, cached: true };
       }
       const prof = ev.calibration_profile || {};
       if (!this._calibDraftDirty) {
@@ -1884,12 +2016,14 @@ export class OpenThingsSleepCard extends HTMLElement {
       this._calibRecTimer = null;
     }
     this._calibSpot.recording = false;
-    let samples = [...this._calibSpot.samples];
-    if (!samples.length && this._calibLatest) {
-      samples = [this._calibLatest];
-    }
-    if (!samples.length) {
-      this._calibMeta.error = "No live samples captured yet. Wait for UDP packets before scoring.";
+    const samples = this._calibSpot.samples.filter((f) => !f.cached);
+    const problem = spotRecordingProblem(
+      samples,
+      this._calibSpot.recordStartedAt,
+      Math.min(Date.now(), this._calibSpot.recordEndsAt || Date.now()),
+    );
+    if (problem) {
+      this._calibMeta.error = problem;
       this._render();
       return;
     }
@@ -1912,6 +2046,11 @@ export class OpenThingsSleepCard extends HTMLElement {
             ml_pct: s.ml_pct,
           })),
         });
+        if (res?.ok === false) {
+          this._calibMeta.error = res.message || "The hub could not score this recording.";
+          this._render();
+          return;
+        }
         if (res?.recommendation) rec = res.recommendation;
       } catch (_e) {
         // Keep identical local physics evaluation
@@ -2084,7 +2223,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (matched && matched.mac && matched.mac !== this._selectedMac) {
       this._selectedMac = matched.mac;
       this._selectedNightId = "";
-      this._scrubIdx = null;
+      this._scrubTs = null;
       this._fetchData(true);
     }
   }
@@ -2137,19 +2276,85 @@ export class OpenThingsSleepCard extends HTMLElement {
     return 7;
   }
 
+  // The nights the card works with: what every refresh carries (the recent ones) plus the longer
+  // history once it has arrived for this mat.
+  _overviewNights() {
+    const recent = this._data?.overview?.nights || [];
+    const h = this._history;
+    if (!h || !h.nights.length || h.mac !== this._data?.device?.mac) return recent;
+    const memo = this._overviewMemo;
+    if (memo && memo.recent === recent && memo.history === h) return memo.nights;
+    const seen = new Set(recent.map((n) => n.night_id));
+    const nights = recent.concat(h.nights.filter((n) => !seen.has(n.night_id)));
+    this._overviewMemo = { recent, history: h, nights };
+    return nights;
+  }
+
+  // The longer history is its own request, made only when the server says it changed.
+  _syncHistory(res) {
+    const mac = res?.device?.mac;
+    const rev = res?.history_rev;
+    if (!this._hass || !mac || !rev) return;
+    if (this._history?.mac === mac && this._history.rev === rev) return;
+    if (this._historyAsk?.mac === mac && this._historyAsk.rev === rev) return;
+    const ask = { mac, rev };
+    this._historyAsk = ask;
+    this._hass
+      .callWS({
+        type: `${OT_BRAND.wsPrefix}/get_sleep_history`,
+        mac,
+        nights: 365,
+        skip: res.recent_nights || 14,
+      })
+      .then((page) => {
+        if (this._historyAsk !== ask) return;
+        this._history = { mac, rev: page?.history_rev || rev, nights: page?.nights || [] };
+        this._render();
+      })
+      .catch(() => {
+        if (this._historyAsk === ask) this._historyAsk = null;
+      });
+  }
+
+  // The night's detail, only when it is the night on screen (never another night's graph).
+  _activeDetail() {
+    const detail = this._data?.night_detail;
+    if (!detail || !this._dataFitsSelection()) return null;
+    if (this._selectedNightId && detail.night_id !== this._selectedNightId) return null;
+    return detail;
+  }
+
+  _dataFitsSelection() {
+    const mac = this._data?.device?.mac;
+    return !this._selectedMac || !mac || mac === this._selectedMac;
+  }
+
   async _fetchData(force = false) {
     if (!this._hass || (this._loading && !force)) return;
+    const seq = ++this._fetchSeq;
+    const ask = { mac: this._selectedMac, bedId: this._selectedBedId, nightId: this._selectedNightId };
+    const hwVersion = this._hwVersion;
     this._loading = true;
     this._lastFetch = Date.now();
     try {
       const res = await this._hass.callWS({
         type: `${OT_BRAND.wsPrefix}/get_sleep_data`,
-        ...(this._selectedMac ? { mac: this._selectedMac } : {}),
-        ...(this._selectedBedId && !this._selectedMac ? { bed_id: this._selectedBedId } : {}),
-        ...(this._selectedNightId ? { night_id: this._selectedNightId } : {}),
+        ...(ask.mac ? { mac: ask.mac } : {}),
+        ...(ask.bedId && !ask.mac ? { bed_id: ask.bedId } : {}),
+        ...(ask.nightId ? { night_id: ask.nightId } : {}),
       });
+      // A newer request, or a different selection, has overtaken this reply: it describes a view
+      // the user already left.
+      const overtaken =
+        seq !== this._fetchSeq ||
+        ask.mac !== this._selectedMac ||
+        ask.bedId !== this._selectedBedId ||
+        ask.nightId !== this._selectedNightId;
+      if (overtaken || (ask.mac && res?.device?.mac && res.device.mac !== ask.mac)) return;
       this._data = res;
       this._error = "";
+      const hwDevices = [res?.device, res?.partner, ...(res?.devices || [])].filter(Boolean);
+      this._adoptHardwareSettings(hwDevices, hwVersion);
       if (res?.device?.mac && !this._selectedMac) {
         this._selectedMac = res.device.mac;
       }
@@ -2165,13 +2370,16 @@ export class OpenThingsSleepCard extends HTMLElement {
           // ignore
         }
       }
+      this._syncHistory(res);
     } catch (err) {
-      this._error = err?.message || "Could not load OpenThings sleep telemetry.";
+      if (seq === this._fetchSeq) this._error = err?.message || "Could not load OpenThings sleep telemetry.";
     } finally {
-      this._loading = false;
-      this._render();
-      if (this._config?.sync_select_entity && this._hass) {
-        this._syncFromSelectEntity(this._hass);
+      if (seq === this._fetchSeq) {
+        this._loading = false;
+        this._render();
+        if (this._config?.sync_select_entity && this._hass) {
+          this._syncFromSelectEntity(this._hass);
+        }
       }
     }
   }
@@ -2179,9 +2387,12 @@ export class OpenThingsSleepCard extends HTMLElement {
   async _fetchDevicesAndAreas() {
     if (!this._hass) return;
     try {
-      this._deviceList = await this._hass.callWS({
+      const hwVersion = this._hwVersion;
+      const list = await this._hass.callWS({
         type: `${OT_BRAND.wsPrefix}/list_devices`,
       });
+      this._deviceList = list;
+      this._adoptHardwareSettings(list?.devices || [], hwVersion);
       this._render();
     } catch (_e) {
       // keep drawer responsive
@@ -2333,7 +2544,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   // True while the Snoring chart shows clip markers for the night on screen.
   _clipMarkersShown() {
-    const clips = this._data?.night_detail?.snore_clips;
+    const clips = this._activeDetail()?.snore_clips;
     return (
       this._curveMetric === "snoring" &&
       Boolean(this._hass?.user?.is_admin) &&
@@ -2431,24 +2642,13 @@ export class OpenThingsSleepCard extends HTMLElement {
   // Play markers under the Snoring chart, one per stored clip. Nothing is drawn when the night has none.
   _renderClipStrip(detail, series) {
     if (!this._clipMarkersShown() || !series?.t?.length) return "";
-    const t = series.t;
-    const len = t.length;
-    const nearest = (ep) => {
-      let lo = 0;
-      let hi = len - 1;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (Number(t[mid]) < ep) lo = mid + 1;
-        else hi = mid;
-      }
-      return lo > 0 && Math.abs(Number(t[lo - 1]) - ep) <= Math.abs(Number(t[lo]) - ep) ? lo - 1 : lo;
-    };
+    const axis = chartAxis(series.t);
     const cur = this._clip;
     const marks = detail.snore_clips
       .map((c) => ({ epoch: Number(c.epoch) }))
       .filter((c) => Number.isFinite(c.epoch))
       .map((c) => {
-        const pct = Math.max(3, Math.min(97, ((nearest(c.epoch) + 0.5) / len) * 100));
+        const pct = Math.max(3, Math.min(97, ((axis.x(c.epoch) + axis.minuteW / 2) / CHART_W) * 100));
         const on = cur?.epoch === c.epoch;
         const label = `${on ? "Stop" : "Play"} snoring clip at ${fmtTime(c.epoch)}`;
         const glyph = on
@@ -2464,32 +2664,43 @@ export class OpenThingsSleepCard extends HTMLElement {
     return `<div class="ot-clips"><div class="ot-clip-track">${marks}</div><div class="ot-clip-cap">${caption}${err}</div></div>`;
   }
 
-  async _toggleHardwareSetting(setting, nextValue) {
-    if (!this._hass || !this._selectedMac) return;
-    const dev = this._data?.device;
-    const prev = Boolean(dev?.hardware_settings?.[setting]);
-    if (dev?.hardware_settings) {
-      dev.hardware_settings[setting] = nextValue;
+  _hwFor(mac) {
+    return this._hwSettings[mac] || {};
+  }
+
+  // Take the settings the server reported as the truth, except for a mat whose change is in
+  // flight, and except when the reply is older than a change made since it was requested.
+  _adoptHardwareSettings(devices, requestedAtVersion) {
+    if (requestedAtVersion !== this._hwVersion) return;
+    for (const d of devices) {
+      if (!d?.mac || !d.hardware_settings || this._hwPending.has(d.mac)) continue;
+      this._hwSettings[d.mac] = { ...d.hardware_settings };
     }
+  }
+
+  async _toggleHardwareSetting(setting, nextValue, mac = this._selectedMac) {
+    if (!this._hass || !mac || this._hwPending.has(mac)) return;
+    const prev = this._hwSettings[mac] || {};
+    this._hwPending.add(mac);
+    this._hwVersion += 1;
+    this._hwSettings[mac] = { ...prev, [setting]: Boolean(nextValue) };
     this._hwNotice = "";
     this._render();
     try {
       const res = await this._hass.callWS({
         type: `${OT_BRAND.wsPrefix}/set_hardware_setting`,
-        mac: this._selectedMac,
+        mac,
         setting,
         value: Boolean(nextValue),
       });
-      if (dev && res?.hardware_settings) {
-        dev.hardware_settings = res.hardware_settings;
-      }
+      if (res?.hardware_settings) this._hwSettings[mac] = { ...res.hardware_settings };
       this._hwNotice = "Saved. Takes effect on the mat's next session check-in.";
     } catch (err) {
-      if (dev?.hardware_settings) {
-        dev.hardware_settings[setting] = prev;
-      }
+      this._hwSettings[mac] = prev;
       this._hwNotice = err?.message || "Failed to update hardware setting.";
     } finally {
+      this._hwPending.delete(mac);
+      this._hwVersion += 1;
       this._render();
     }
   }
@@ -2498,6 +2709,13 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (this._config.show_header === false) return "";
     const statusPill = dev
       ? (() => {
+          const fr = matFreshness(dev);
+          if (fr === "never_seen") {
+            return `<span class="ot-live-pill"><i class="ot-dot-live"></i> Not seen yet</span>`;
+          }
+          if (fr === "stale") {
+            return `<span class="ot-live-pill"><i class="ot-dot-live"></i> Offline · last seen ${fmtAgo(dev.last_seen)}</span>`;
+          }
           const live = liveSleepState(this._data?.current);
           if (dev.in_bed) {
             return `<span class="ot-live-pill on"><i class="ot-dot-live"></i> ${live ? esc(live.label) : "In Bed"} · ${fmtAgo(dev.last_seen)}</span>`;
@@ -2663,22 +2881,30 @@ export class OpenThingsSleepCard extends HTMLElement {
       light: { label: "Light", color: "#0ea5e9" },
       awake: { label: "Awake", color: "#f59e0b" },
     };
-    const inBed = Boolean(snap?.in_bed ?? member?.in_bed);
+    // The backend decides whether the mat is reporting (fresh), has stopped (stale) or never
+    // reported (never_seen). Only a fresh mat may show a bed state, vitals or pressure.
+    const freshness = member?.freshness || (Number(member?.last_seen || 0) > 0 ? "fresh" : "never_seen");
+    const fresh = freshness === "fresh";
+    const inBed = fresh && Boolean(snap?.in_bed ?? member?.in_bed);
     const stageRaw = String(snap?.sleep_stage || (inBed ? "awake" : "not_in_bed")).toLowerCase();
-    const stageMeta = !inBed
+    const stageMeta = !fresh
+      ? { label: freshness === "never_seen" ? "Not seen yet" : "No signal", color: "#64748b" }
+      : !inBed
       ? { label: "Away", color: "#64748b" }
       : stageConfig[stageRaw] || { label: "In Bed", color: "#0ea5e9" };
     const hrRaw = Number(snap?.heart_rate);
-    const hrVal = Number.isFinite(hrRaw) && hrRaw > 0 ? hrRaw : null;
+    const hrVal = fresh && Number.isFinite(hrRaw) && hrRaw > 0 ? hrRaw : null;
     const rrRaw = Number(snap?.respiratory_rate);
-    const rrVal = Number.isFinite(rrRaw) && rrRaw > 0 ? rrRaw : null;
+    const rrVal = fresh && Number.isFinite(rrRaw) && rrRaw > 0 ? rrRaw : null;
     const pressVal =
+      fresh &&
       snap?.bladder_pressure !== null &&
       snap?.bladder_pressure !== undefined &&
       Number.isFinite(Number(snap.bladder_pressure))
         ? Number(snap.bladder_pressure)
         : null;
     const pressMmhg =
+      fresh &&
       snap?.bladder_pressure_mmhg !== null &&
       snap?.bladder_pressure_mmhg !== undefined &&
       Number.isFinite(Number(snap.bladder_pressure_mmhg))
@@ -2690,13 +2916,16 @@ export class OpenThingsSleepCard extends HTMLElement {
     const rrDur = (60 / Math.max(8, Math.min(28, rrVal || 15))).toFixed(2);
     const pressScale =
       pressMmhg !== null ? Math.max(0.08, Math.min(1, (pressMmhg - 10) / 100)) : 0;
-    const online = Number(member?.last_seen || 0) > 0 || pressVal !== null;
+    const online = fresh;
+    const lastSeen = Number(member?.last_seen || 0);
+    const offlineText =
+      freshness === "never_seen" ? "Not seen yet" : lastSeen > 0 ? `Offline, last seen ${fmtAgo(lastSeen)}` : "Offline";
     const snoring = Boolean(inBed && snap?.snoring_active);
     const asleep = Boolean(inBed && (snap?.asleep || stageRaw === "deep" || stageRaw === "rem" || stageRaw === "light"));
     // Live sleep status: only when the mat/backend reports the instant-sleep fields; otherwise unchanged.
-    const live = liveSleepState(snap);
+    const live = fresh ? liveSleepState(snap) : null;
     const stageMetaOut = live ? { ...stageMeta, label: live.label } : stageMeta;
-    return { inBed, asleep, snoring, online, stageMeta: stageMetaOut, hrVal, rrVal, pressVal, pressMmhg, hrDur, rrDur, pressScale };
+    return { freshness, offlineText, inBed, asleep, snoring, online, stageMeta: stageMetaOut, hrVal, rrVal, pressVal, pressMmhg, hrDur, rrDur, pressScale };
   }
 
   _renderSvgMatZone(x, y, w, h, clipId, member, metrics, isSelected, palette) {
@@ -2937,9 +3166,10 @@ export class OpenThingsSleepCard extends HTMLElement {
       }
       const isSelected = member.mac === dev.mac;
       const shortName = this._shortBedPersonName(member, bed, peerMember);
-      const { inBed, stageMeta, hrVal, rrVal, pressMmhg, pressScale, hrDur } = metrics;
-      const subRow =
-        inBed && hrVal !== null
+      const { inBed, stageMeta, hrVal, rrVal, pressMmhg, pressScale, hrDur, online, offlineText } = metrics;
+      const subRow = !online
+        ? `<div class="ot-side-sub num">${esc(offlineText)}</div>`
+        : inBed && hrVal !== null
           ? `<div class="ot-side-sub num">${esc(
               rrVal !== null ? `${Math.round(hrVal)} bpm · ${rrVal.toFixed(0)} br/m` : `${Math.round(hrVal)} bpm`
             )}</div>`
@@ -2985,6 +3215,7 @@ export class OpenThingsSleepCard extends HTMLElement {
             bed_side: dev.bed_side,
             in_bed: dev.in_bed,
             last_seen: dev.last_seen,
+            freshness: dev.freshness,
           },
           snap: this._data?.current,
         },
@@ -3096,82 +3327,91 @@ export class OpenThingsSleepCard extends HTMLElement {
       </div>`;
   }
 
-  _formatScrubReadout(series, idx, valsRaw, defaultText) {
-    if (idx === null || idx < 0 || idx >= (series?.t?.length || 0)) {
-      return defaultText;
-    }
+  _formatScrubReadout(series, ts, valsRaw, defaultText) {
+    if (ts === null || !series?.t?.length) return defaultText;
+    const idx = nearestSampleIndex(series.t, ts);
+    if (idx < 0) return `${fmtTime(ts)} · No data`;
     const stLabel =
       (STAGE_META[series.stage[idx]]?.label || "Away") + (Number(series.estimated?.[idx] || 0) > 0 ? " (estimated)" : "");
-    const valNow = valsRaw[idx];
-    const unit =
-      this._curveMetric === "rr"
-        ? "br/m"
-        : this._curveMetric === "hrv"
-        ? "ms"
-        : this._curveMetric === "snoring"
-        ? ""
-        : "bpm";
-    const intensityOn = this._curveMetric === "snoring" && this._useSnoreIntensity(series);
-    const snoreHere =
-      Array.isArray(series.snoring) && series.snoring[idx] !== null && series.snoring[idx] !== undefined
-        ? Number(series.snoring[idx]) > 0
-        : Number(valNow) > 0;
-    const valTxt =
-      this._curveMetric === "snoring"
-        ? snoreHere
-          ? intensityOn && numOrNull(valNow) !== null
-            ? `Snoring · intensity ${Math.round(Number(valNow))}`
-            : "Snoring"
-          : "Quiet"
-        : valNow !== null && valNow !== undefined
-        ? `${Number(valNow).toFixed(this._curveMetric === "rr" ? 1 : 0)} ${unit}`
-        : `-- ${unit}`;
+    const valNow = numOrNull(valsRaw[idx]);
+    let valTxt;
+    if (this._curveMetric === "snoring") {
+      const layers = this._snoreLayers(series);
+      const det = layers.detected[idx];
+      const snore = det === null ? "Snoring: no data" : det ? "Snoring detected" : "No snoring detected";
+      const lvl =
+        valNow === null
+          ? `${layers.label.toLowerCase()}: no data`
+          : `${layers.label.toLowerCase()} ${Math.round(valNow)}`;
+      valTxt = `${snore} · ${lvl}`;
+    } else {
+      const unit = this._curveMetric === "rr" ? "br/m" : this._curveMetric === "hrv" ? "ms" : "bpm";
+      valTxt = valNow !== null ? `${valNow.toFixed(this._curveMetric === "rr" ? 1 : 0)} ${unit}` : "No data";
+    }
     const conf = this._detailOn() ? numOrNull(series.confidence?.[idx]) : null;
     return `${fmtTime(series.t[idx])} · ${stLabel} · ${valTxt}${conf !== null ? ` · confidence ${Math.round(conf)}%` : ""}`;
   }
 
   // "Detailed night data" delivered for the shown night.
   _detailOn() {
-    return this._data?.night_detail?.detail?.available === true;
+    return this._activeDetail()?.detail?.available === true;
   }
 
   _useSnoreIntensity(series) {
     return this._detailOn() && hasNums(series?.snore_intensity);
   }
 
+  // What the Snoring chart shows, kept apart on purpose:
+  //   level    the curve: snoring intensity when the mat reported it, else the microphone sound level
+  //   detected per minute true / false, or null when the mat sent nothing for that minute
+  // A positive sound level alone is never "snoring", and a missing minute is never "quiet".
+  _snoreLayers(series) {
+    const n = series?.t?.length || 0;
+    const intensity = this._useSnoreIntensity(series);
+    const level = intensity ? series.snore_intensity : series?.mic_rms || [];
+    const flags = Array.isArray(series?.snoring) ? series.snoring : [];
+    const detected = [];
+    for (let i = 0; i < n; i++) {
+      const f = numOrNull(flags[i]);
+      const lv = intensity ? numOrNull(level[i]) : null;
+      if (f === null && lv === null) detected.push(null);
+      else detected.push((f !== null && f > 0) || (lv !== null && lv > 0));
+    }
+    return { intensity, level, detected, label: intensity ? "Snoring intensity" : "Sound level" };
+  }
+
   _getCurveSeries(series) {
     if (!series) return [];
     if (this._curveMetric === "rr") return series.rr || [];
     if (this._curveMetric === "hrv") return series.hrv_rmssd || [];
-    if (this._curveMetric === "snoring") {
-      if (this._useSnoreIntensity(series)) return series.snore_intensity;
-      return (series.snoring || []).some((v) => v !== null && v !== undefined)
-        ? series.snoring
-        : series.mic_rms || [];
-    }
+    if (this._curveMetric === "snoring") return this._snoreLayers(series).level;
     return series.hr || [];
   }
 
   _renderHypnogramSvg(detail) {
     const series = detail?.series;
     if (!series?.t?.length) {
+      // The night on screen is still being fetched: say so instead of drawing another night.
+      if (!detail && this._loading) return `<div class="ot-chart-empty">Loading this night...</div>`;
       return `<div class="ot-chart-empty">Minute-by-minute telemetry appears here after the mat uploads sleep epochs.</div>`;
     }
     const len = series.t.length;
-    const W = 720;
+    const W = CHART_W;
     const H = 196;
     const stageTop = 8;
     const stageH = 70;
     const curveTop = 98;
     const curveH = 84;
+    const axis = chartAxis(series.t);
+    const xAt = (i) => axis.x(series.t[i]);
 
     const bars = [];
-    const bw = Math.max(1.2, W / len);
+    const bw = Math.max(1.2, axis.minuteW);
     for (let i = 0; i < len; i++) {
       const st = series.stage[i];
       const meta = STAGE_META[st];
       if (!meta) continue;
-      const x = (i / len) * W;
+      const x = xAt(i);
       const bandH = stageH / 4;
       const y = stageTop + meta.row * bandH;
       const est = Number(series.estimated?.[i] || 0) > 0;
@@ -3183,6 +3423,8 @@ export class OpenThingsSleepCard extends HTMLElement {
     }
     const hasEst = (series.estimated || []).some((v) => Number(v) > 0);
 
+    const snoreMode = this._curveMetric === "snoring";
+    const layers = snoreMode ? this._snoreLayers(series) : null;
     const valsRaw = this._getCurveSeries(series);
     const valid = valsRaw.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number);
     let curvePath = "";
@@ -3191,16 +3433,13 @@ export class OpenThingsSleepCard extends HTMLElement {
       const lo = Math.min(...valid);
       const hi = Math.max(...valid);
       const span = Math.max(1, hi - lo);
-      const pts = [];
-      for (let i = 0; i < len; i++) {
-        const v = valsRaw[i];
-        if (v === null || v === undefined || !Number.isFinite(Number(v))) continue;
-        const x = (i / Math.max(1, len - 1)) * W;
-        const y = curveTop + curveH - ((Number(v) - lo) / span) * (curveH - 10) - 5;
-        pts.push(`${pts.length ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`);
-      }
-      curvePath = pts.join(" ");
-      curveRange = this._curveMetric === "snoring" ? (this._useSnoreIntensity(series) ? "Snoring intensity" : "Snoring / Sound") : `${Math.round(lo)} - ${Math.round(hi)}`;
+      curvePath = chartPath(
+        series.t,
+        valsRaw,
+        (ts) => axis.x(ts),
+        (v) => curveTop + curveH - ((v - lo) / span) * (curveH - 10) - 5,
+      );
+      curveRange = snoreMode ? layers.label : `${Math.round(lo)} - ${Math.round(hi)}`;
     }
 
     const curveColor =
@@ -3208,29 +3447,36 @@ export class OpenThingsSleepCard extends HTMLElement {
         ? "#0ea5e9"
         : this._curveMetric === "hrv"
         ? "#10b981"
-        : this._curveMetric === "snoring"
-        ? "#f59e0b"
+        : snoreMode
+        ? "#94a3b8"
         : "#f43f5e";
     const defaultText = `${fmtTime(series.t[0])} - ${fmtTime(series.t[len - 1])} · ${curveRange}`;
-    const scrubX =
-      this._scrubIdx !== null && this._scrubIdx >= 0 && this._scrubIdx < len
-        ? (this._scrubIdx / Math.max(1, len - 1)) * W
-        : 0;
-    const scrubVis = this._scrubIdx !== null ? "visible" : "hidden";
-    const scrubReadout = this._formatScrubReadout(series, this._scrubIdx, valsRaw, defaultText);
-    const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => {
-      const i = Math.min(len - 1, Math.round(f * (len - 1)));
-      return fmtTime(series.t[i]);
-    });
+    const scrubOn = this._scrubTs !== null && this._scrubTs >= axis.t0 && this._scrubTs <= axis.t0 + axis.span;
+    const scrubX = scrubOn ? axis.x(this._scrubTs) : 0;
+    const scrubVis = scrubOn ? "visible" : "hidden";
+    const scrubReadout = this._formatScrubReadout(series, scrubOn ? this._scrubTs : null, valsRaw, defaultText);
+    const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => fmtTime(axis.ts(f * (axis.span - 60) / axis.span)));
 
-    // Minutes where irregular rhythm was flagged: thin marks under the curve, merged into runs.
+    // Minutes with no value for the curve: faint ticks on the baseline (a gap of several minutes
+    // is simply left empty by the path).
+    const missingSvg = valsRaw.length
+      ? series.t
+          .map((_t, i) =>
+            numOrNull(valsRaw[i]) === null && (!snoreMode || layers.detected[i] === null)
+              ? `<rect x="${xAt(i).toFixed(1)}" y="${curveTop + curveH - 2}" width="${(bw + 0.4).toFixed(1)}" height="2" fill="currentColor" opacity="0.22"><title>No data</title></rect>`
+              : "",
+          )
+          .join("")
+      : "";
+
+    // Minutes where irregular rhythm was flagged (asleep minutes only): thin marks under the curve, merged into runs.
     let afibMarks = "";
     let hasAfibMarks = false;
     if (Array.isArray(series.afib)) {
       let runStart = -1;
       const runs = [];
       for (let i = 0; i <= len; i++) {
-        const v = i < len ? Number(series.afib[i]) : NaN;
+        const v = i < len && isAsleepStage(series.stage?.[i]) ? Number(series.afib[i]) : NaN;
         const hit = Number.isFinite(v) && v >= AFIB_FLAG_PCT;
         if (hit && runStart < 0) runStart = i;
         if (!hit && runStart >= 0) {
@@ -3242,8 +3488,8 @@ export class OpenThingsSleepCard extends HTMLElement {
         hasAfibMarks = true;
         afibMarks = runs
           .map(([a, b]) => {
-            const x = (a / len) * W;
-            const w = Math.max(2, ((b - a) / len) * W);
+            const x = xAt(a);
+            const w = Math.max(2, axis.x(Number(series.t[b - 1]) + 60) - x);
             return `<rect x="${x.toFixed(1)}" y="${H - 10}" width="${w.toFixed(1)}" height="6" rx="2" fill="#f59e0b"><title>Irregular rhythm flagged</title></rect>`;
           })
           .join("");
@@ -3258,10 +3504,9 @@ export class OpenThingsSleepCard extends HTMLElement {
       for (let i = 0; i < len; i++) {
         const c = numOrNull(series.confidence[i]);
         if (c === null) continue;
-        const x = (i / len) * W;
         const col = STAGE_META[series.stage[i]]?.color || "#0ea5e9";
         parts.push(
-          `<rect x="${x.toFixed(1)}" y="81" width="${(bw + 0.4).toFixed(1)}" height="5" fill="${col}" opacity="${(0.12 + 0.88 * Math.max(0, Math.min(100, c)) / 100).toFixed(2)}" />`,
+          `<rect x="${xAt(i).toFixed(1)}" y="81" width="${(bw + 0.4).toFixed(1)}" height="5" fill="${col}" opacity="${(0.12 + 0.88 * Math.max(0, Math.min(100, c)) / 100).toFixed(2)}" />`,
         );
       }
       confStripSvg = parts.join("");
@@ -3271,27 +3516,30 @@ export class OpenThingsSleepCard extends HTMLElement {
       const parts = [];
       for (let i = 0; i < len; i++) {
         if (!(Number(series.limb_movements[i]) > 0)) continue;
-        const x = (i / len) * W;
-        parts.push(`<rect x="${x.toFixed(1)}" y="87" width="${Math.max(1.5, bw * 0.8).toFixed(1)}" height="4" rx="0.7" fill="#ec4899" />`);
+        parts.push(`<rect x="${xAt(i).toFixed(1)}" y="87" width="${Math.max(1.5, bw * 0.8).toFixed(1)}" height="4" rx="0.7" fill="#ec4899" />`);
       }
       limbTicksSvg = parts.join("");
     }
+    // Snoring chart: detected snoring is its own amber layer (bars by intensity when the mat reported
+    // it, else a strip), apart from the grey sound-level curve.
     let snoreBarsSvg = "";
-    if (this._curveMetric === "snoring" && this._useSnoreIntensity(series)) {
-      const peak = Math.max(1, ...valid);
+    if (snoreMode) {
+      const peak = layers.intensity ? Math.max(1, ...valid) : 1;
       const parts = [];
       for (let i = 0; i < len; i++) {
-        const v = numOrNull(valsRaw[i]);
-        const x = (i / len) * W;
-        if (Number(series.snoring?.[i]) > 0) {
-          parts.push(`<rect x="${x.toFixed(1)}" y="${curveTop + curveH - 3}" width="${(bw + 0.4).toFixed(1)}" height="3" fill="#f59e0b" opacity="0.45" />`);
+        const x = xAt(i);
+        const det = layers.detected[i];
+        if (det) {
+          parts.push(`<rect x="${x.toFixed(1)}" y="${curveTop + curveH - 6}" width="${(bw + 0.4).toFixed(1)}" height="4" fill="#f59e0b" opacity="0.9"><title>Snoring detected</title></rect>`);
         }
-        if (v === null || v <= 0) continue;
-        const h = Math.max(1.5, (v / peak) * (curveH - 10));
-        parts.push(`<rect x="${x.toFixed(1)}" y="${(curveTop + curveH - 5 - h).toFixed(1)}" width="${Math.max(1.2, bw).toFixed(1)}" height="${h.toFixed(1)}" fill="#f59e0b" opacity="0.85" />`);
+        const v = layers.intensity ? numOrNull(valsRaw[i]) : null;
+        if (v !== null && v > 0) {
+          const h = Math.max(1.5, (v / peak) * (curveH - 12));
+          parts.push(`<rect x="${x.toFixed(1)}" y="${(curveTop + curveH - 7 - h).toFixed(1)}" width="${Math.max(1.2, bw).toFixed(1)}" height="${h.toFixed(1)}" fill="#f59e0b" opacity="0.85" />`);
+        }
       }
       snoreBarsSvg = parts.join("");
-      curvePath = "";
+      if (layers.intensity) curvePath = "";
     }
 
     return `
@@ -3309,6 +3557,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         <line x1="0" y1="${curveTop - 6}" x2="${W}" y2="${curveTop - 6}" stroke="currentColor" stroke-opacity="0.12" />
         ${curvePath ? `<path d="${curvePath}" fill="none" stroke="${curveColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
         ${afibMarks}
+        ${missingSvg}
         ${snoreBarsSvg}
         ${confStripSvg}
         ${limbTicksSvg}
@@ -3324,6 +3573,8 @@ export class OpenThingsSleepCard extends HTMLElement {
         ${hasEst ? `<span title="Estimated: partner on your mat hid your heartbeat; sleep inferred from stillness"><i style="background:rgba(14,165,233,0.4);outline:1px dashed #0ea5e9;outline-offset:-1px"></i>Estimated</span>` : ""}
         ${hasAfibMarks ? `<span title="Screening hint from the mat, not a diagnosis"><i style="background:#f59e0b;height:4px;border-radius:2px;align-self:center"></i>Irregular rhythm flagged</span>` : ""}
         ${confStripSvg ? `<span title="How sure the mat was about each minute's sleep stage: stronger colour means more sure"><i style="background:linear-gradient(90deg,rgba(14,165,233,0.2),#0ea5e9)"></i>Stage confidence</span>` : ""}
+        ${snoreMode ? `<span title="Minutes the mat detected snoring"><i style="background:#f59e0b"></i>Snoring detected</span><span title="Microphone sound level, which is not the same as snoring"><i style="background:#94a3b8;height:3px;align-self:center"></i>Sound level</span>` : ""}
+        ${missingSvg ? `<span title="The mat sent nothing for these minutes"><i style="background:currentColor;opacity:0.25;height:3px;align-self:center"></i>No data</span>` : ""}
         ${limbTicksSvg ? `<span title="Minutes with a limb movement"><i style="background:#ec4899;width:3px;height:9px"></i>Limb movement</span>` : ""}
       </div>
     `;
@@ -3332,8 +3583,8 @@ export class OpenThingsSleepCard extends HTMLElement {
   _renderNightDashboard() {
     const d = this._data;
     const snap = d?.current || {};
-    const detail = d?.night_detail;
-    const overview = d?.overview?.nights || [];
+    const detail = this._activeDetail();
+    const overview = this._overviewNights();
     const targetNightId = this._selectedNightId || detail?.night_id || overview[0]?.night_id;
     const activeNight = overview.find((n) => n.night_id === targetNightId) || overview[0];
     const matchingDetail = detail && (!activeNight || detail.night_id === activeNight.night_id) ? detail : null;
@@ -3406,7 +3657,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     const ahiVal = activeNight ? activeNight.ahi : snap.apnea_hypopnea_index;
     const insights = scoreObj?.insights || (isLatestNight ? snap.recovery_insights : []) || [];
 
-    const triggerMeta = formatNightTriggerMeta(activeNight, overview, snap);
+    const triggerMeta = formatNightTriggerMeta(activeNight, overview, snap, matFreshness(d?.device) === "fresh");
     const recentTrend = overview.slice(0, 14);
     const nightLabels = buildNightLabels(recentTrend);
 
@@ -3478,7 +3729,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     };
 
     const rrSub =
-      isLatestNight && snap.respiratory_rate
+      isLatestNight && matFreshness(d?.device) === "fresh" && snap.respiratory_rate
         ? `Live ${Number(snap.respiratory_rate).toFixed(1)}`
         : rrMin !== null && rrMax !== null
         ? `${Number(rrMin).toFixed(1)}\u2013${Number(rrMax).toFixed(1)} br/m`
@@ -3513,22 +3764,9 @@ export class OpenThingsSleepCard extends HTMLElement {
           }`
         : "";
 
-    const afibSeries = matchingDetail?.series?.afib;
-    const afibSeriesVals = Array.isArray(afibSeries)
-      ? afibSeries.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number)
-      : [];
-    const afibMaxRaw = activeNight?.afib_max;
-    const afibMax =
-      afibMaxRaw !== null && afibMaxRaw !== undefined && Number.isFinite(Number(afibMaxRaw))
-        ? Number(afibMaxRaw)
-        : afibSeriesVals.length
-        ? Math.max(...afibSeriesVals)
-        : null;
-    const afibMinsRaw = activeNight?.afib_high_minutes;
-    const afibMins =
-      afibMinsRaw !== null && afibMinsRaw !== undefined && Number.isFinite(Number(afibMinsRaw))
-        ? Number(afibMinsRaw)
-        : afibSeriesVals.filter((v) => v >= AFIB_FLAG_PCT).length;
+    // Irregular rhythm only counts in minutes the sleeper was asleep. The server's figure for the
+    // night wins; a null from it means "no data" and is never replaced by a raw maximum.
+    const { afibMax, afibMins } = afibSummary(activeNight, matchingDetail?.series);
     let rhythmTile = "";
     if (afibMax !== null) {
       const flagged = afibMins > 0 || afibMax >= AFIB_FLAG_PCT;
@@ -3667,7 +3905,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
       ${rhythmTile}
 
-      <section class="ot-chart-box">${this._renderHypnogramSvg(matchingDetail || detail)}</section>
+      <section class="ot-chart-box">${this._renderHypnogramSvg(matchingDetail)}</section>
 
       ${
         trendBars
@@ -3685,7 +3923,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   _renderWeekCalendar() {
     if (!this._calendarOpen) return "";
-    const overview = this._data?.overview?.nights || [];
+    const overview = this._overviewNights();
     const targetNightId = this._selectedNightId || this._data?.night_detail?.night_id || overview[0]?.night_id;
     const activeNight = overview.find((n) => n.night_id === targetNightId) || overview[0] || null;
     const weekStartPref = this._getWeekStart();
@@ -3892,7 +4130,8 @@ export class OpenThingsSleepCard extends HTMLElement {
 
     let body = "";
     if (this._drawerTab === "bed") {
-      const hw = curFull.hardware_settings || dev.hardware_settings || {};
+      const hw = this._hwFor(dev.mac);
+      const hwBusy = this._hwPending.has(dev.mac);
       const hwDefs = [
         { key: "microphone_snoring", title: "Snoring Microphone", desc: "Detect snoring duration and episodes acoustically" },
         { key: "sensitive_presence", title: "Sensitive Bed Presence", desc: "Improve light-sleeper occupancy and partner edge rejection" },
@@ -3955,7 +4194,7 @@ export class OpenThingsSleepCard extends HTMLElement {
                       <strong>${item.title}</strong>
                       <small>${item.desc}</small>
                     </div>
-                    <button type="button" class="ot-switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-hw-toggle="${item.key}" data-hw-val="${on ? "true" : "false"}">
+                    <button type="button" class="ot-switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-hw-toggle="${item.key}" data-hw-mac="${esc(dev.mac)}" ${hwBusy ? "disabled" : ""}>
                       <span></span>
                     </button>
                   </div>`;
@@ -4029,9 +4268,12 @@ export class OpenThingsSleepCard extends HTMLElement {
       `;
     } else if (this._drawerTab === "placement") {
       const snap = this._data?.current || {};
+      const matFr = matFreshness(curFull);
+      const matFresh = matFr === "fresh";
       const rawPress = snap.bladder_pressure;
-      const pressMmhg =
-        snap.bladder_pressure_mmhg !== null &&
+      const pressMmhg = !matFresh
+        ? null
+        : snap.bladder_pressure_mmhg !== null &&
         snap.bladder_pressure_mmhg !== undefined &&
         Number.isFinite(Number(snap.bladder_pressure_mmhg))
           ? Number(snap.bladder_pressure_mmhg)
@@ -4044,9 +4286,10 @@ export class OpenThingsSleepCard extends HTMLElement {
           ? Number(baseRaw) / 100
           : null;
       const deltaMmhg =
-        snap.in_bed && pressMmhg !== null && baseMmhg !== null ? pressMmhg - baseMmhg : null;
-      const statusMeta =
-        pressMmhg === null
+        matFresh && snap.in_bed && pressMmhg !== null && baseMmhg !== null ? pressMmhg - baseMmhg : null;
+      const statusMeta = !matFresh
+        ? { label: matFr === "never_seen" ? "Not seen yet" : "Offline", tone: "muted" }
+        : pressMmhg === null
           ? { label: "Waiting", tone: "muted" }
           : pressMmhg < 15
           ? { label: "Too Loose", tone: "warn" }
@@ -4059,13 +4302,15 @@ export class OpenThingsSleepCard extends HTMLElement {
           : null;
       const stKey = String(snap.sleep_stage || (snap.in_bed ? "awake" : "not_in_bed")).toLowerCase();
       const stLabels = { deep: "Deep", rem: "REM", light: "Light", awake: "Awake", not_in_bed: "Away" };
-      const stLabel = stLabels[stKey] || (snap.in_bed ? "In Bed" : "Away");
+      const stLabel = !matFresh
+        ? matFr === "never_seen" ? "Not seen yet" : "No signal"
+        : stLabels[stKey] || (snap.in_bed ? "In Bed" : "Away");
       const hrStr =
-        snap.in_bed && snap.heart_rate && Number(snap.heart_rate) > 0
+        matFresh && snap.in_bed && snap.heart_rate && Number(snap.heart_rate) > 0
           ? `${Math.round(Number(snap.heart_rate))} bpm`
           : "--";
       const rrStr =
-        snap.in_bed && snap.respiratory_rate && Number(snap.respiratory_rate) > 0
+        matFresh && snap.in_bed && snap.respiratory_rate && Number(snap.respiratory_rate) > 0
           ? `${Number(snap.respiratory_rate).toFixed(1)} br/m`
           : "--";
 
@@ -4095,6 +4340,10 @@ export class OpenThingsSleepCard extends HTMLElement {
                   ? `<strong>${deltaMmhg >= 0 ? "+" : ""}${deltaMmhg.toFixed(1)} mmHg</strong> vs empty baseline (${baseMmhg.toFixed(1)})`
                   : baseMmhg !== null
                   ? `Idle baseline ${baseMmhg.toFixed(1)} mmHg`
+                  : !matFresh
+                  ? matFr === "never_seen" ? "Mat not seen yet" : `Offline, last seen ${fmtAgo(curFull.last_seen)}`
+                  : pressMmhg !== null
+                  ? "No empty-bed reference yet"
                   : "Awaiting pressure sample"
               }
             </div>
@@ -4406,7 +4655,8 @@ export class OpenThingsSleepCard extends HTMLElement {
     const m = this._calibMeta;
     const sp = this._calibSpot;
     const dr = this._calibDraft;
-    const hw = dev.hardware_settings || this._data?.device?.hardware_settings || {};
+    const hw = this._hwFor(dev.mac || this._studioMac);
+    const hwBusy = this._hwPending.has(dev.mac || this._studioMac);
     const f = this._calibLatest;
     const press = f ? Number(f.press_mmhg ?? 0) : null;
     const needlePct = press !== null ? Math.max(2, Math.min(98, (press / 110) * 100)).toFixed(1) : null;
@@ -4626,8 +4876,8 @@ export class OpenThingsSleepCard extends HTMLElement {
                 <div class="ot-st-control">
                   <label>Mat Radio & Sensitivity Mode</label>
                   <div class="ot-st-toggles">
-                    <label class="ot-check-line"><input id="ot-st-hw-sens" type="checkbox" ${hw.sensitive_presence ? "checked" : ""} /> Sensitive Presence</label>
-                    <label class="ot-check-line"><input id="ot-st-hw-hf" type="checkbox" ${hw.high_frequency_sync !== false ? "checked" : ""} /> High-Freq Sync</label>
+                    <label class="ot-check-line"><input id="ot-st-hw-sens" type="checkbox" ${hw.sensitive_presence ? "checked" : ""} ${hwBusy ? "disabled" : ""} /> Sensitive Presence</label>
+                    <label class="ot-check-line"><input id="ot-st-hw-hf" type="checkbox" ${hw.high_frequency_sync !== false ? "checked" : ""} ${hwBusy ? "disabled" : ""} /> High-Freq Sync</label>
                   </div>
                 </div>
               </div>
@@ -4764,10 +5014,10 @@ export class OpenThingsSleepCard extends HTMLElement {
       });
     });
     root.querySelector("#ot-st-hw-sens")?.addEventListener("change", (ev) => {
-      this._toggleHardwareSetting("sensitive_presence", Boolean(ev.target.checked));
+      this._toggleHardwareSetting("sensitive_presence", Boolean(ev.target.checked), this._studioMac);
     });
     root.querySelector("#ot-st-hw-hf")?.addEventListener("change", (ev) => {
-      this._toggleHardwareSetting("high_frequency_sync", Boolean(ev.target.checked));
+      this._toggleHardwareSetting("high_frequency_sync", Boolean(ev.target.checked), this._studioMac);
     });
     root.querySelector('[data-action="st-save"]')?.addEventListener("click", () => {
       this._saveStudioProfile();
@@ -4784,7 +5034,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         this._selectedBedId = btn.getAttribute("data-select-bed");
         this._selectedMac = "";
         this._selectedNightId = "";
-        this._scrubIdx = null;
+        this._scrubTs = null;
         this._fetchData(true);
       });
     });
@@ -4794,7 +5044,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         const mac = btn.getAttribute("data-select-mac");
         this._selectedMac = mac;
         this._selectedNightId = "";
-        this._scrubIdx = null;
+        this._scrubTs = null;
         this._pushToSelectEntity(mac);
         this._fetchData(true);
       };
@@ -4919,38 +5169,42 @@ export class OpenThingsSleepCard extends HTMLElement {
     root.querySelector("[data-clip-del-confirm]")?.addEventListener("click", () => this._deleteAllClips());
 
     const svgEl = root.querySelector("#ot-hypno-svg");
-    const series = this._data?.night_detail?.series;
+    const series = this._activeDetail()?.series;
     if (svgEl && series?.t?.length) {
       const len = series.t.length;
-      const W = 720;
+      const axis = chartAxis(series.t);
       const valsRaw = this._getCurveSeries(series);
       const valid = valsRaw.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number);
-      const curveRange = valid.length >= 2 ? (this._curveMetric === "snoring" ? (this._useSnoreIntensity(series) ? "Snoring intensity" : "Snoring / Sound") : `${Math.round(Math.min(...valid))} - ${Math.round(Math.max(...valid))}`) : "";
+      const curveRange = valid.length >= 2
+        ? this._curveMetric === "snoring"
+          ? this._snoreLayers(series).label
+          : `${Math.round(Math.min(...valid))} - ${Math.round(Math.max(...valid))}`
+        : "";
       const defaultText = `${fmtTime(series.t[0])} - ${fmtTime(series.t[len - 1])} · ${curveRange}`;
       const lineEl = root.querySelector("#ot-scrub-line");
       const pillEl = root.querySelector("#ot-scrub-text");
 
-      const applyScrub = (idx) => {
-        this._scrubIdx = idx;
+      const applyScrub = (ts) => {
+        this._scrubTs = ts;
         if (!lineEl || !pillEl) return;
-        if (idx === null) {
+        if (ts === null) {
           lineEl.style.visibility = "hidden";
           pillEl.textContent = defaultText;
         } else {
-          const x = ((idx / Math.max(1, len - 1)) * W).toFixed(1);
+          const x = axis.x(ts).toFixed(1);
           lineEl.setAttribute("x1", x);
           lineEl.setAttribute("x2", x);
           lineEl.style.visibility = "visible";
-          pillEl.textContent = this._formatScrubReadout(series, idx, valsRaw, defaultText);
+          pillEl.textContent = this._formatScrubReadout(series, ts, valsRaw, defaultText);
         }
       };
 
       const scheduleScrub = (clientX) => {
         const rect = svgEl.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-        const idx = Math.round(ratio * (len - 1));
+        const ts = axis.ts(ratio);
         if (this._scrubRaf) window.cancelAnimationFrame(this._scrubRaf);
-        this._scrubRaf = window.requestAnimationFrame(() => applyScrub(idx));
+        this._scrubRaf = window.requestAnimationFrame(() => applyScrub(ts));
       };
 
       svgEl.addEventListener("pointermove", (ev) => scheduleScrub(ev.clientX));
@@ -4964,8 +5218,9 @@ export class OpenThingsSleepCard extends HTMLElement {
     root.querySelectorAll("[data-hw-toggle]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const key = btn.getAttribute("data-hw-toggle");
-        const cur = btn.getAttribute("data-hw-val") === "true";
-        this._toggleHardwareSetting(key, !cur);
+        const mac = btn.getAttribute("data-hw-mac");
+        // The saved value, not whatever the button was drawn with.
+        this._toggleHardwareSetting(key, !this._hwFor(mac)[key], mac);
       });
     });
 
@@ -5103,7 +5358,7 @@ export class OpenThingsSleepCard extends HTMLElement {
   _render() {
     if (!this.shadowRoot) return;
     // Playback stops by itself once its markers are no longer on screen (other night, other tab, other mat).
-    if (this._clip && !(this._clipMarkersShown() && this._data.night_detail.snore_clips.some((c) => Number(c.epoch) === this._clip.epoch))) {
+    if (this._clip && !(this._clipMarkersShown() && this._activeDetail().snore_clips.some((c) => Number(c.epoch) === this._clip.epoch))) {
       this._stopClip(false);
     }
     const d = this._data;
@@ -5112,7 +5367,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     const bed = d?.bed || null;
     const beds = d?.beds || [];
 
-    const mainBody = !d && this._loading
+    const mainBody = (!d || !this._dataFitsSelection()) && this._loading
       ? `<div class="ot-empty">Loading sleep telemetry...</div>`
       : this._error
       ? `<div class="ot-alert-mini ot-err-txt">${esc(this._error)}</div>`

@@ -4,6 +4,12 @@ OpenThings bundles and automatically registers `custom:openthings-sleep-card` in
 
 Sleep minutes that dual-mat fusion guessed (partner hid your heartbeat; sleep inferred from stillness) appear dashed and faded in the hypnogram, with an "Estimated" legend entry and an "includes Nm estimated" note beside total sleep. Nights with none look unchanged.
 
+**A mat that is not reporting.** A mat that stopped reporting shows "Offline, last seen ... ago" and one that has never reported shows "Not seen yet", in the header and under the sleeper's name. Neither shows a bed state, heart rate, breathing rate or pressure, and the Placement drawer shows "--" instead of numbers; "No empty-bed reference yet" appears until the mat has recorded an empty bed.
+
+**Switching nights and beds.** Replies that arrive late for a night or mat you already left are ignored, so the chart never shows another night's data; while the right night loads the chart says "Loading this night...". The year of older nights loads in the background and only again when an older night changes.
+
+**Timeline charts.** Everything on the timeline sits at its real time of night. A stretch where the mat sent nothing is left empty and the heart, breathing and HRV lines break there; hovering a gap reads "No data". The Snoring tab keeps three things apart: detected snoring (amber), the microphone sound level (a grey line, which can be high without any snoring) and minutes with no data (faint ticks). The readout says "Snoring detected", "No snoring detected" or "Snoring: no data".
+
 **Live sleep status.** Each sleeper on the bed (both sides of a shared bed) shows one of four plain states under their name and in the header: "Away", "In bed", "Falling asleep" (the mat sees you settling, not yet confirmed) and "Asleep since 2:07 AM" (confirmed after about ten steady minutes; just "Asleep" if the start time is unknown). On mats with firmware older than v105 the card keeps its older stage labels, and Settings > Firmware shows one quiet line: "Instant sleep detection needs mat firmware v105".
 
 **Heart rhythm.** Under the night's heart, breathing and HRV tiles, a calm line reads "No irregular rhythm signs" on a normal night. If the mat flagged an irregular rhythm, an amber line reads "Irregular rhythm flagged for N min (peak P%)" and those minutes are marked as small amber bars under the heart-rate chart. It always carries the note "Screening hint from the mat, not a diagnosis". Nights without rhythm data (older mats or older history) show no heart-rhythm line at all.
@@ -13,7 +19,7 @@ Sleep minutes that dual-mat fusion guessed (partner hid your heartbeat; sleep in
 **Detailed night data (optional).** Turn on Settings > Sleep Mat Hardware Controls > "Detailed night data" and the mat uploads its own confidence, heart-rhythm and snoring detail a few times a day (off by default). Once a night has it, the card adds, and only then:
 
 - **Stage confidence.** A thin strip under the sleep-stage bars shows how sure the mat was of each minute's stage: stronger colour means more sure. Hovering or dragging along the timeline adds "confidence 82%" to the readout. Beside total sleep a muted line reads "Stage confidence 82%", plus "N min uncertain" when 20 or more minutes were unsure.
-- **Snoring.** The Snoring chart tab draws how loud each minute was as amber bars (the snoring minutes stay marked along the bottom), and the Snoring & Rest tile adds "peak intensity N".
+- **Snoring.** The Snoring chart tab draws the mat's snoring intensity as amber bars (the snoring minutes stay marked along the bottom), and the Snoring & Rest tile adds "peak intensity N".
 - **Heart rhythm detail.** The HRV tile keeps RMSSD as the big number and adds "pNN50 26% · SDNN 90 ms" underneath.
 - **Limb movements.** The Snoring & Rest tile adds "Limb movements 14 (2.3/h)", and minutes with a movement get small pink ticks under the stage bars.
 

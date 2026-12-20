@@ -9,8 +9,10 @@ mutating raw MinuteSample records stored on disk.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 import statistics
+from types import SimpleNamespace
 from typing import Any
 
 from .const import MAX_STORED_NIGHTS, SLEEP_STAGE_MAP
@@ -25,6 +27,8 @@ from .sleep_engine import (
     _valid_rr,
     compute_recovery_score,
     compute_withings_score,
+    history_page,
+    regularity_peers,
     vitals_coverage,
 )
 
@@ -1240,6 +1244,8 @@ def build_fused_snapshot(
     self_engine: SleepEngine,
     partner_engine: SleepEngine,
     partner_mac: str,
+    cache: FusionCache | None = None,
+    scope: str = "",
 ) -> dict[str, Any]:
     """Build a current_snapshot dict enhanced with dual-mat fusion."""
     base_snap = dict(self_engine.current_snapshot())
@@ -1269,7 +1275,7 @@ def build_fused_snapshot(
         return base_snap
 
     peers = [self_engine.nights[nid] for nid in self_engine._ordered_night_ids()]
-    view = fuse_night_session(night, partner_engine, partner_mac, peer_nights=peers)
+    view = cached_fused_view(cache, scope, night, partner_engine, partner_mac, peers)
     base_snap["crosstalk"] = view.crosstalk
 
     if view.crosstalk["total_filtered_epochs"] == 0:
@@ -1340,12 +1346,16 @@ def build_fused_snapshot(
             "time_to_wakeup_minutes": round(m["duration_to_wakeup_s"] / 60.0, 1)
             if m["duration_to_wakeup_s"] is not None
             else None,
-            "heart_rate": cur_hr if self_engine.in_bed else (cur_hr if cur_hr is not None else m["hr_avg"]),
+            # A live reading only (no fallback to the last sample or the nightly average).
+            "heart_rate": cur_hr if self_engine.in_bed else None,
             "average_heart_rate": m["hr_avg"],
             "minimum_heart_rate": m["hr_min"],
             "maximum_heart_rate": m["hr_max"],
-            "respiratory_rate": cur_rr if self_engine.in_bed else (cur_rr if cur_rr is not None else m["rr_avg"]),
+            "respiratory_rate": cur_rr if self_engine.in_bed else None,
             "average_respiratory_rate": m["rr_avg"],
+            "hrv_rmssd": m["hrv_rmssd"],
+            "hrv_sdnn": m["hrv_sdnn"],
+            "hrv_recovery_delta": m["hrv_recovery_delta"],
             "snoring_minutes": round(m["snoring_s"] / 60.0, 1),
             "snoring_episodes": m["snoring_episodes"],
             "hr_dip_pct": m["hr_dip_pct"],
@@ -1371,13 +1381,15 @@ def build_fused_night_detail(
     partner_engine: SleepEngine,
     partner_mac: str,
     night_id: str | None = None,
+    cache: FusionCache | None = None,
+    scope: str = "",
 ) -> dict[str, Any] | None:
     """Build a get_night_detail payload enhanced with dual-mat fusion."""
     night = self_engine.nights.get(night_id) if night_id else self_engine._latest_night()
     if night is None:
         return None
     peers = [self_engine.nights[nid] for nid in self_engine._ordered_night_ids()]
-    view = fuse_night_session(night, partner_engine, partner_mac, peer_nights=peers)
+    view = cached_fused_view(cache, scope, night, partner_engine, partner_mac, peers)
     fn = view.night
     ordered = [fn.samples[t] for t in sorted(fn.samples)]
     m = view.withings_score.get("metrics") or _derive_night_metrics(fn)
@@ -1442,69 +1454,230 @@ def build_fused_night_detail(
     }
 
 
+def fused_overview_row(n: NightSession, view: FusedNightView) -> dict[str, Any]:
+    """One night of the fused overview payload."""
+    ws = view.withings_score
+    rs = view.recovery_score
+    m = ws.get("metrics") or _derive_night_metrics(view.night)
+    return {
+        "night_id": n.night_id,
+        "start_ts": n.start_ts,
+        "end_ts": n.end_ts,
+        "in_progress": n.in_progress,
+        "completed": n.completed,
+        "withings_score": ws.get("score"),
+        "withings_pillars": ws.get("pillars"),
+        "recovery_score": rs.get("score"),
+        "recovery_pillars": rs.get("pillars"),
+        "recovery_insights": rs.get("insights"),
+        "total_sleep_s": m["total_sleep_s"],
+        "estimated_sleep_s": _estimated_sleep_s(view),
+        "time_in_bed_s": m["time_in_bed_s"],
+        "sleep_start_ts": m.get("sleep_start_ts"),
+        "sleep_end_ts": m.get("sleep_end_ts"),
+        "pre_sleep_s": m.get("pre_sleep_s", 0),
+        "pre_sleep_active": bool(m.get("pre_sleep_active", False)),
+        "waso_s": m.get("waso_s", 0),
+        "efficiency": m["efficiency"],
+        "light_s": m["light_s"],
+        "deep_s": m["deep_s"],
+        "rem_s": m["rem_s"],
+        "awake_s": m["awake_s"],
+        "wakeup_count": m["wakeup_count"],
+        "duration_to_sleep_s": m["duration_to_sleep_s"],
+        "duration_to_wakeup_s": m["duration_to_wakeup_s"],
+        "hr_avg": m["hr_avg"],
+        "hr_min": m["hr_min"],
+        "hr_max": m["hr_max"],
+        "hr_dip_pct": m["hr_dip_pct"],
+        "rr_avg": m["rr_avg"],
+        "rr_min": m["rr_min"],
+        "rr_max": m["rr_max"],
+        "hrv_rmssd": m["hrv_rmssd"],
+        "hrv_sdnn": m["hrv_sdnn"],
+        "hrv_recovery_delta": m["hrv_recovery_delta"],
+        "snoring_s": m["snoring_s"],
+        "snoring_episodes": m["snoring_episodes"],
+        "ahi": m["ahi"],
+        "afib_max": m.get("afib_max"),
+        "afib_high_minutes": m.get("afib_high_minutes", 0),
+        "crosstalk": view.crosstalk,
+    }
+
+
+class FusionCache:
+    """Bounded caches of fused nights, keyed per night by the revisions that decide the result.
+
+    A night's fused result depends on its own stored data, on the partner nights that overlap
+    it and on the preceding nights the regularity pillar compares against. `fusion_key` folds
+    exactly those into one comparable value; a stale entry simply fails the comparison and is
+    replaced. Eviction is oldest-first, so a busy overview never throws away everything else.
+    Touched on the event loop only.
+    """
+
+    def __init__(self, max_rows: int = 2 * MAX_STORED_NIGHTS + 32, max_views: int = 12) -> None:
+        self._max = {"rows": max_rows, "views": max_views}
+        self._store: dict[str, OrderedDict[Any, tuple[Any, Any]]] = {
+            "rows": OrderedDict(),
+            "views": OrderedDict(),
+        }
+
+    def get(self, kind: str, ident: Any, key: Any) -> Any | None:
+        store = self._store[kind]
+        hit = store.get(ident)
+        if hit is None or hit[0] != key:
+            return None
+        store.move_to_end(ident)
+        return hit[1]
+
+    def put(self, kind: str, ident: Any, key: Any, value: Any) -> None:
+        store = self._store[kind]
+        store[ident] = (key, value)
+        store.move_to_end(ident)
+        while len(store) > self._max[kind]:
+            store.popitem(last=False)
+
+    def size(self, kind: str) -> int:
+        return len(self._store[kind])
+
+
+_OVERLAP_MARGIN_S = 3600
+
+
+def _overlapping_partner_nights(
+    night: NightSession, partner_engine: Any
+) -> list[NightSession]:
+    lo = night.start_ts - _OVERLAP_MARGIN_S
+    hi = night.end_ts + _OVERLAP_MARGIN_S
+    return [p for p in partner_engine.nights.values() if p.end_ts >= lo and p.start_ts <= hi]
+
+
+def fusion_key(night: NightSession, partner_engine: Any, peers: list[NightSession]) -> tuple[Any, ...]:
+    """Everything the fused result of ``night`` depends on, as one comparable value."""
+    return (
+        night.rev,
+        night.start_ts,
+        night.end_ts,
+        night.in_progress,
+        night.completed,
+        len(night.samples),
+        tuple(sorted((p.night_id, p.rev, len(p.samples)) for p in _overlapping_partner_nights(night, partner_engine))),
+        tuple((p.night_id, p.start_ts, p.end_ts) for p in regularity_peers(night, peers)),
+    )
+
+
+@dataclass
+class FrozenFusionInput:
+    """A private copy of what fusing one night reads, safe to hand to an executor thread."""
+
+    night: NightSession
+    partner_engine: Any
+    peers: list[NightSession]
+
+
+def _copy_sample(s: MinuteSample) -> MinuteSample:
+    # A minute sample holds plain numbers only, so a shallow __dict__ copy is a full copy and
+    # about ten times cheaper than dataclasses.replace.
+    c = object.__new__(MinuteSample)
+    c.__dict__.update(s.__dict__)
+    return c
+
+
+def _copy_night(night: NightSession, *, samples: bool = True, window: tuple[int, int] | None = None) -> NightSession:
+    if not samples:
+        kept: dict[int, MinuteSample] = {}
+    elif window is None:
+        kept = {t: _copy_sample(s) for t, s in night.samples.items()}
+    else:
+        kept = {t: _copy_sample(s) for t, s in night.samples.items() if window[0] <= t <= window[1]}
+    return NightSession(
+        night_id=night.night_id,
+        start_ts=night.start_ts,
+        end_ts=night.end_ts,
+        in_progress=night.in_progress,
+        completed=night.completed,
+        activity_id=night.activity_id,
+        samples=kept,
+        activity_summary=dict(night.activity_summary),
+        night_events=dict(night.night_events),
+        withings_score=night.withings_score,
+        recovery_score=night.recovery_score,
+        rev=night.rev,
+    )
+
+
+def freeze_fusion_input(
+    night: NightSession, partner_engine: Any, peers: list[NightSession]
+) -> FrozenFusionInput:
+    """Copy the night, the partner samples near it and the regularity peers (event loop)."""
+    window = (night.start_ts - _OVERLAP_MARGIN_S, night.end_ts + _OVERLAP_MARGIN_S)
+    partner_nights = {
+        p.night_id: _copy_night(p, window=window)
+        for p in _overlapping_partner_nights(night, partner_engine)
+    }
+    return FrozenFusionInput(
+        night=_copy_night(night),
+        partner_engine=SimpleNamespace(nights=partner_nights),
+        peers=[_copy_night(p, samples=False) for p in regularity_peers(night, peers)],
+    )
+
+
+def fuse_frozen(frozen: FrozenFusionInput, partner_mac: str) -> FusedNightView:
+    return fuse_night_session(
+        frozen.night, frozen.partner_engine, partner_mac, peer_nights=frozen.peers
+    )
+
+
+def cached_fused_view(
+    cache: FusionCache | None,
+    scope: str,
+    night: NightSession,
+    partner_engine: SleepEngine,
+    partner_mac: str,
+    peers: list[NightSession],
+) -> FusedNightView:
+    """The fused view of one night, reused while nothing it depends on has changed."""
+    if cache is None:
+        return fuse_night_session(night, partner_engine, partner_mac, peer_nights=peers)
+    ident = (scope, night.night_id)
+    key = fusion_key(night, partner_engine, peers)
+    view = cache.get("views", ident, key)
+    if view is None:
+        view = fuse_night_session(night, partner_engine, partner_mac, peer_nights=peers)
+        cache.put("views", ident, key, view)
+    return view
+
+
 def build_fused_overview(
     self_engine: SleepEngine,
     partner_engine: SleepEngine,
     partner_mac: str,
     nights: int = 14,
+    skip: int = 0,
+    cache: FusionCache | None = None,
+    scope: str = "",
 ) -> dict[str, Any]:
     """Build a multi-night get_overview payload enhanced with dual-mat fusion."""
     ordered_ids = self_engine._ordered_sleep_history_ids()
     peers = [self_engine.nights[nid] for nid in ordered_ids]
-    ids = ordered_ids[-max(1, min(MAX_STORED_NIGHTS, nights)) :]
     history: list[dict[str, Any]] = []
-    for nid in reversed(ids):
+    for nid in reversed(history_page(ordered_ids, nights, skip)):
         n = self_engine.nights[nid]
-        view = fuse_night_session(n, partner_engine, partner_mac, peer_nights=peers)
-        ws = view.withings_score
-        rs = view.recovery_score
-        m = ws.get("metrics") or _derive_night_metrics(view.night)
-        history.append(
-            {
-                "night_id": n.night_id,
-                "start_ts": n.start_ts,
-                "end_ts": n.end_ts,
-                "in_progress": n.in_progress,
-                "completed": n.completed,
-                "withings_score": ws.get("score"),
-                "withings_pillars": ws.get("pillars"),
-                "recovery_score": rs.get("score"),
-                "recovery_pillars": rs.get("pillars"),
-                "recovery_insights": rs.get("insights"),
-                "total_sleep_s": m["total_sleep_s"],
-                "estimated_sleep_s": _estimated_sleep_s(view),
-                "time_in_bed_s": m["time_in_bed_s"],
-                "sleep_start_ts": m.get("sleep_start_ts"),
-                "sleep_end_ts": m.get("sleep_end_ts"),
-                "pre_sleep_s": m.get("pre_sleep_s", 0),
-                "pre_sleep_active": bool(m.get("pre_sleep_active", False)),
-                "waso_s": m.get("waso_s", 0),
-                "efficiency": m["efficiency"],
-                "light_s": m["light_s"],
-                "deep_s": m["deep_s"],
-                "rem_s": m["rem_s"],
-                "awake_s": m["awake_s"],
-                "wakeup_count": m["wakeup_count"],
-                "duration_to_sleep_s": m["duration_to_sleep_s"],
-                "duration_to_wakeup_s": m["duration_to_wakeup_s"],
-                "hr_avg": m["hr_avg"],
-                "hr_min": m["hr_min"],
-                "hr_max": m["hr_max"],
-                "hr_dip_pct": m["hr_dip_pct"],
-                "rr_avg": m["rr_avg"],
-                "rr_min": m["rr_min"],
-                "rr_max": m["rr_max"],
-                "hrv_rmssd": m["hrv_rmssd"],
-                "hrv_sdnn": m["hrv_sdnn"],
-                "hrv_recovery_delta": m["hrv_recovery_delta"],
-                "snoring_s": m["snoring_s"],
-                "snoring_episodes": m["snoring_episodes"],
-                "ahi": m["ahi"],
-                "afib_max": m.get("afib_max"),
-                "afib_high_minutes": m.get("afib_high_minutes", 0),
-                "crosstalk": view.crosstalk,
-            }
-        )
+        if cache is None:
+            history.append(
+                fused_overview_row(n, fuse_night_session(n, partner_engine, partner_mac, peer_nights=peers))
+            )
+            continue
+        ident = (scope, nid)
+        key = fusion_key(n, partner_engine, peers)
+        row = cache.get("rows", ident, key)
+        if row is None:
+            view = cache.get("views", ident, key) or fuse_night_session(
+                n, partner_engine, partner_mac, peer_nights=peers
+            )
+            row = fused_overview_row(n, view)
+            cache.put("rows", ident, key, row)
+        history.append(row)
     return {
         "in_bed": self_engine.in_bed,
         "snapshot": build_fused_snapshot(self_engine, partner_engine, partner_mac),
