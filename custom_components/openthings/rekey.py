@@ -4,7 +4,8 @@ Why: some mats keep a Bluetooth key the hub does not hold (for example the origi
 pairing), so every Bluetooth login fails with WPP error -6. A mat on firmware 113 takes a new key
 from the authenticated TLS session's last reply in ``X-Yow-Kl`` with a SipHash proof under its
 live key. It writes both stock key records and verifies them before reporting the outcome in
-a signed upload (``YRKS``) at the next check-in.
+a signed upload (``YRKS``) at the next check-in. Firmware 114 writes the account of the mat's
+current user and creates it when the account table lost it; 113 only updated a sole existing one.
 
 Flow, per mat:
 
@@ -72,11 +73,13 @@ OUTCOMES = {
     6: "account_not_found",
     7: "account_ambiguous",
     8: "readback_mismatch",
+    9: "no_user",
 }
 APPLIED = 1
 _TERMINAL_MESSAGES = {
-    "account_not_found": "The mat has no Bluetooth login account to update.",
-    "account_ambiguous": "The mat has more than one Bluetooth login account. No key was changed.",
+    "account_not_found": "The mat has no Bluetooth login account to update. Firmware 114 repairs this.",
+    "account_ambiguous": "The mat has more than one Bluetooth login account. No key was changed. Firmware 114 repairs this.",
+    "no_user": "The mat has no user yet, so it cannot create a Bluetooth login account. Let it check in once and try again.",
     "readback_mismatch": "The mat could not verify the stored Bluetooth key. OpenThings kept its current key.",
 }
 

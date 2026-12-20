@@ -183,7 +183,9 @@ def build(source, variant="109"):
     with CLIP_SHIFT 5, reporting version 110; "111": the 110 image with the weight-based presence exit
     (YOW_PRESENCE_V111), reporting version 111; "112": the 111 image with the instant Bluetooth wake (OTL1 op 6)
     and the re-key header (YOW_V112, admin_v112.h), reporting version 112, with a state slot of 0xD8 bytes;
-    "113": the 112 image with re-key writing and verifying the existing Bluetooth login account key.
+    "113": the 112 image with re-key writing and verifying the existing Bluetooth login account key;
+    "114": the 113 image whose re-key heals the account table: it writes the account whose id is the mat's
+    current user (item 0x48), inserting it when missing.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -204,6 +206,8 @@ def build(source, variant="109"):
         v112 = ["-DYOW_V112"] if variant in C.V112 else []
         if variant == "113":
             v112.append("-DYOW_V113")
+        elif variant == "114":
+            v112 += ["-DYOW_V113", "-DYOW_V114"]
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in C.HOLES],
