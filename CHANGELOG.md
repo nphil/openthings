@@ -7,6 +7,7 @@
 - **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
 
 ### Fixed
+- **A wrong clock on a mat can no longer freeze the bed state.** An in-bed or out-of-bed event stamped in the future is now treated as "now", and a future stamp already stored is corrected when Home Assistant starts, so real events are accepted again.
 - **Firmware gates no longer count the vendor image as new.** A stock mat (firmware 6201) is not treated as supporting live calibration or snoring clips.
 
 ## 0.10.18

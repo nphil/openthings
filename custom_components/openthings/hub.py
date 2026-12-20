@@ -91,6 +91,7 @@ from .sleep_engine import (
     _derive_night_metrics,
     _opt_float,
     _opt_int,
+    clamp_event_epoch,
     compute_withings_score,
 )
 from .rekey import REPORT_MAGIC as REKEY_REPORT_MAGIC, RekeyManager
@@ -1774,6 +1775,15 @@ class OpenThingsHub:
         )
 
     async def async_load_storage(self) -> None:
+        await self._load_storage()
+        for dev in self.devices.values():
+            if dev.engine.repair_future_presence():
+                _LOGGER.warning(
+                    "Mat %s had a presence time in the future in its stored state; set to now",
+                    dev.mac,
+                )
+
+    async def _load_storage(self) -> None:
         if self._storage_loaded:
             return
         if self._store is None and self._archive_store is None:
@@ -2079,7 +2089,8 @@ class OpenThingsHub:
         self._clip_index[dev.mac] = result["index"]
         if result["stored"]:
             entry = result.get("entry") or {}
-            _LOGGER.info(
+            # Duration, loudness and clipping describe a person's night: debug level only.
+            _LOGGER.debug(
                 "Snoring clip stored mac=%s bytes=%d seconds=%s peak=%s rms=%s clipped_pct=%s shift=%s",
                 dev.mac,
                 len(body),
@@ -2501,7 +2512,7 @@ class OpenThingsHub:
         if ev_model is not None and ev_model > 0:
             dev.model = ev_model
         ev_type = _opt_int(params.get("type"))
-        epoch = _opt_int(params.get("epoch")) or int(time.time())
+        epoch = clamp_event_epoch(_opt_int(params.get("epoch")) or int(time.time()))
         evidence: dict[str, Any] = {}
         if ev_type is not None:
             self._tick_sleep(dev)
