@@ -389,6 +389,7 @@ def test_a_rejected_login_queues_a_change_only_for_a_113_mat_and_the_stored_key(
     (6, "account_not_found", "no Bluetooth login account"),
     (7, "account_ambiguous", "more than one Bluetooth login account"),
     (8, "readback_mismatch", "could not verify the stored Bluetooth key"),
+    (9, "no_user", "has no user yet"),
 ])
 def test_terminal_failure_stops_after_one_report_and_requires_an_admin(
     tmp_path: Path, outcome: int, code: str, message: str

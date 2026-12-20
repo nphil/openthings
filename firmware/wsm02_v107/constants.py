@@ -5,7 +5,7 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, "108": 108, "109": 109, "110": 110, "111": 111, "112": 112, "113": 113}
+VERSIONS = {"v106": 106, "107t": 107, "108": 108, "109": 109, "110": 110, "111": 111, "112": 112, "113": 113, "114": 114}
 BOOTLOADER = 6
 
 APP_FILE = 0x84
@@ -129,12 +129,12 @@ STUB_BYTES = bytes.fromhex("00207047")  # movs r0,#0 ; bx lr  (handler stub: doe
 CM_SYNC_HOOK_VA = 0x1A8AC  # bl 0x1F3A0 (copy debug mask) right after the session started
 CM_SYNC_HOOK_STOCK = "04f078fd"
 CLIP_HEAP_MARGIN = 4096  # free heap kept on top of the sync reserve when a clip block is allocated (see clip.c)
-PRESENCE_V111 = ("111", "112", "113")  # variants with the weight-based presence exit (presence_v111.h, linked into the holes with clip.c)
+PRESENCE_V111 = ("111", "112", "113", "114")  # variants with the weight-based presence exit (presence_v111.h, linked into the holes with clip.c)
 PRESENCE_V111_SYMBOLS = ("yow_v111_idle_track", "yow_v111_alive", "yow_v111_stay_begin", "yow_v111_stay_tick", "yow_v111_stay_end", "yow_v111_no_pulse")
-CLIP_SHIFTS = {"109": 8, "110": 5, "111": 5, "112": 5, "113": 5}  # per variant: right shift from 24-bit samples to 16-bit before ADPCM (8 was far too quiet for snoring)
+CLIP_SHIFTS = {"109": 8, "110": 5, "111": 5, "112": 5, "113": 5, "114": 5}  # per variant: right shift from 24-bit samples to 16-bit before ADPCM (8 was far too quiet for snoring)
 
 # v112: instant Bluetooth wake over UDP (op 6) and the re-key header, in admin_v112.h (linked into the holes with clip.c).
-V112 = ("112", "113")
+V112 = ("112", "113", "114")
 V112_SYMBOLS = ("yow_v112_header", "yow_v112_wake", "yow_v112_apply", "v104_siphash24")
 STATE_RESERVE_V112 = 0xD8  # the 112 state slot holds the staged re-key (see yow_state.h)
 

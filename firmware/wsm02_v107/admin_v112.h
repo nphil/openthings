@@ -174,6 +174,7 @@ static inline uint8_t v113_same(const uint8_t *a, const volatile uint8_t *b, uin
     return 1u;
 }
 
+#ifndef YOW_V114
 /* 0x2D358 authenticates against 0xCF through 0x4E87C and stops at the first empty row.
  * Without an account selector in the authenticated request, only a sole row in slot 0 is unambiguous.
  * Write 0x79 first so a failure there cannot change the key the verifier accepts. */
@@ -226,6 +227,101 @@ out:
     CALL_FREE(table);
     return result;
 }
+#endif /* !YOW_V114 */
+#endif /* YOW_V113 */
+
+#ifdef YOW_V114
+enum {
+    V114_RK_NO_USER = 9,
+    V114_USER_ITEM = 0x48,
+    V114_USER_ITEM_BYTES = 0x52,
+    V114_ROW_WORDS = 10,
+};
+
+typedef int (*v114_insert_fn_t)(const void *);
+
+/* The account the hub lists in the session's accountids is the mat's current user (item 0x48, first u32).
+ * The stock sync deletes every row of 0xCF that is not in that list (0x32022..0x320DA), so the row to
+ * write is the one with that id. Present: only its 32 key bytes change. Absent (or no table): the stock
+ * insert 0x4E96E puts {id, key, 0, 0} in front and zero-initialises a missing table. Other rows are never
+ * touched. No user yet: nothing is written. Item 0x79 is written and verified first, as in 113. */
+V112_FN static uint8_t v114_apply(const volatile uint8_t *kl) {
+    uint32_t item48[V114_USER_ITEM_BYTES / 4u + 1u];
+    if (CALL_DB_GET(V114_USER_ITEM, item48, V114_USER_ITEM_BYTES) != 0 || item48[0] == 0u) {
+        return V114_RK_NO_USER;
+    }
+    const uint32_t user = item48[0];
+    uint8_t *table = CALL_MALLOC(V113_TABLE_BYTES);
+    if (table == 0) {
+        return V112_RK_WRITE;
+    }
+    uint8_t result;
+    uint8_t cur[V112_KEY_ITEM_BYTES];
+    if (CALL_DB_GET(V112_KEY_ITEM, cur, V112_KEY_ITEM_BYTES) != 0 ||
+        !v113_same(cur, kl, V112_KEY_ITEM_BYTES)) {
+        if (CALL_DB_SET(V112_KEY_ITEM, (const void *)kl, V112_KEY_ITEM_BYTES) != 0) {
+            result = V112_RK_WRITE;
+            goto out;
+        }
+        if (CALL_DB_GET(V112_KEY_ITEM, cur, V112_KEY_ITEM_BYTES) != 0 ||
+            !v113_same(cur, kl, V112_KEY_ITEM_BYTES)) {
+            result = V113_RK_READBACK;
+            goto out;
+        }
+    }
+    uint32_t row[V114_ROW_WORDS];
+    if (CALL_DB_GET(V113_ACCOUNTS, table, V113_TABLE_BYTES) != 0) {
+        for (uint32_t i = 0; i < V113_TABLE_BYTES; i++) {
+            table[i] = 0u;
+        }
+    }
+    uint32_t at = V113_ROWS;
+    for (uint32_t i = 0; i < V113_ROWS && at == V113_ROWS; i++) {
+        if (v113_user_id(table + i * V113_ROW_BYTES) == user) {
+            at = i;
+        }
+    }
+    if (at != V113_ROWS) {
+        uint8_t *row_key = table + at * V113_ROW_BYTES + V113_ID_BYTES;
+        if (!v113_same(row_key, kl, V113_KEY_BYTES)) {
+            for (uint32_t i = 0; i < V113_KEY_BYTES; i++) {
+                row_key[i] = kl[i];
+            }
+            if (CALL_DB_SET(V113_ACCOUNTS, table, V113_TABLE_BYTES) != 0) {
+                result = V112_RK_WRITE;
+                goto out;
+            }
+        }
+    } else {
+        uint8_t *bytes = (uint8_t *)row;
+        for (uint32_t i = 0; i < V114_ROW_WORDS * 4u; i++) {
+            bytes[i] = 0u;
+        }
+        row[0] = user;
+        for (uint32_t i = 0; i < V113_KEY_BYTES; i++) {
+            bytes[V113_ID_BYTES + i] = kl[i];
+        }
+        ((v114_insert_fn_t)0x4E96Fu)(row);
+    }
+    result = V113_RK_READBACK;
+    for (uint32_t i = 0; i < V113_ROWS; i++) {
+        if (((v113_get_row_fn_t)0x4E87Du)(row, i) != 0) {
+            break;
+        }
+        if (row[0] == user) {
+            if (v113_same((const uint8_t *)row + V113_ID_BYTES, kl, V113_KEY_BYTES)) {
+                result = V112_RK_OK;
+            }
+            break;
+        }
+    }
+out:
+    for (uint32_t i = 0; i < V113_TABLE_BYTES; i++) {
+        ((volatile uint8_t *)table)[i] = 0u;
+    }
+    CALL_FREE(table);
+    return result;
+}
 #endif
 
 /* End of a sync (sync task, yow_wifim_cleanup): write the staged key with the stock setter. */
@@ -252,7 +348,9 @@ V112_FN void yow_v112_apply(void) {
         kl[2u * i] = (uint8_t)(hi + (hi < 10u ? '0' : 'a' - 10));
         kl[2u * i + 1u] = (uint8_t)(lo + (lo < 10u ? '0' : 'a' - 10));
     }
-#ifdef YOW_V113
+#ifdef YOW_V114
+    uint8_t code = v114_apply(kl);
+#elif defined(YOW_V113)
     uint8_t code = v113_apply(kl);
 #else
     uint8_t same = (CALL_DB_GET(V112_KEY_ITEM, cur, V112_KEY_ITEM_BYTES) == 0) ? 1u : 0u;
