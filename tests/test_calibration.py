@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
+import pytest
 
 from custom_components.openthings.calibration import (
     OP_CAPTURE_BASELINE,
@@ -34,6 +35,7 @@ from custom_components.openthings.const import (
     MODEL_WSM02,
 )
 from custom_components.openthings.hub import OpenThingsHub
+from async_helpers import until
 from custom_components.openthings.websocket_api import (
     ws_calibration_command,
     ws_subscribe_calibration,
@@ -231,9 +233,14 @@ def test_siphash_vectors_codec_and_spot_physics() -> None:
 
     pinched = compute_spot_recommendation(
         40.0,
-        [{"press_mmhg": 103.5, "bcg_amp": 95, "ml_pct": 50} for _ in range(3)],
+        [{"press_mmhg": 103.5, "bcg_amp": 95, "ml_pct": 50} for _ in range(5)],
     )
     assert "ceiling" in pinched["coaching"]
+
+    # A silent stream (no, or a single, frame) is never scored.
+    for few in (0, 1, 4):
+        with pytest.raises(ValueError):
+            compute_spot_recommendation(34.0, [{"press_mmhg": 43.0, "bcg_amp": 240, "ml_pct": 90}] * few)
 
 
 def test_udp_live_stream_acks_and_zero_recorder_pollution(tmp_path: Path, monkeypatch: Any) -> None:
@@ -299,9 +306,7 @@ def test_udp_live_stream_acks_and_zero_recorder_pollution(tmp_path: Path, monkey
 
             frames: list[dict[str, Any]] = []
             sub_id = hub.subscribe_calibration(TEST_MAC, frames.append, rate_hz=5)
-            await asyncio.sleep(0.05)
-            assert any(ctrl[0] == OP_START for ctrl in mat_proto.rx_ctrls)
-            assert len(frames) >= 1
+            await until(lambda: any(c[0] == OP_START for c in mat_proto.rx_ctrls) and frames)
 
             # Capture baseline + Save calibration + Reset defaults with real UDP ACK
             res_base = await hub.async_calibration_command(TEST_MAC, "capture_baseline")
@@ -328,16 +333,24 @@ def test_udp_live_stream_acks_and_zero_recorder_pollution(tmp_path: Path, monkey
             save_calls_before_stream = len(save_calls)
             dispatch_before_stream = len(dispatch_calls)
             rev_before = dev.engine._rev
+            frames_before = len(frames)
             for _ in range(60):
                 mat_proto.send_frame()
-            await asyncio.sleep(0.05)
-
-            assert len(frames) >= 60
+            # every frame the mat sent (the 60, plus its reply to the rate change) has arrived
+            await until(lambda: len(frames) >= frames_before + 60 and len(frames) == mat_proto.tx_seq - 1)
             # Replayed / out-of-order tx_seq at same uptime is dropped silently
             dup_pkt = _build_telem_packet(key, tx_seq=mat_proto.tx_seq - 1, uptime_ms=999999)
             count_before_dup = len(frames)
             hub._on_udp_datagram(dup_pkt, ("127.0.0.1", int(sock[1])))
             assert len(frames) == count_before_dup
+            # A late packet (older in both counters, by a few frames) is no reboot: it is dropped
+            # and the stream carries on.
+            late_seq = mat_proto.tx_seq - 5
+            late_pkt = _build_telem_packet(key, tx_seq=late_seq, uptime_ms=5000 + late_seq * 200)
+            hub._on_udp_datagram(late_pkt, ("127.0.0.1", int(sock[1])))
+            assert len(frames) == count_before_dup
+            assert hub._calib_rx_meta[TEST_MAC]["reordered_frames"] == 1
+            assert hub._calib_rx_meta[TEST_MAC]["last_tx_seq"] == mat_proto.tx_seq - 1
             # Reboot resets uptime_ms so lower tx_seq is accepted again
             reboot_pkt = _build_telem_packet(key, tx_seq=1, uptime_ms=100)
             hub._on_udp_datagram(reboot_pkt, ("127.0.0.1", int(sock[1])))
@@ -355,8 +368,7 @@ def test_udp_live_stream_acks_and_zero_recorder_pollution(tmp_path: Path, monkey
             assert res_reset["calibration_profile"]["cal_enabled"] is False
 
             hub.unsubscribe_calibration(TEST_MAC, sub_id)
-            await asyncio.sleep(0.05)
-            assert mat_proto.rx_ctrls[-1][0] == OP_STOP
+            await until(lambda: mat_proto.rx_ctrls[-1][0] == OP_STOP)
         finally:
             mat_transport.close()
             await hub.async_stop()
@@ -429,11 +441,27 @@ def test_session_headers_and_websocket_calibration_commands(tmp_path: Path) -> N
                     "mac": TEST_MAC,
                     "action": "evaluate_spot",
                     "empty_mmhg": 33.0,
-                    "samples": [{"press_mmhg": 42.0, "bcg_amp": 210, "ml_pct": 88}],
+                    "samples": [{"press_mmhg": 42.0, "bcg_amp": 210, "ml_pct": 88}] * 6,
                 },
             )
             assert ws_msgs[-1][0] == "result"
             assert ws_msgs[-1][1]["recommendation"]["score"] >= 80
+
+            # One frame is not a recording: the hub answers with a refusal, not a score
+            await cmd_fn(
+                hass,
+                conn,
+                {
+                    "id": 3,
+                    "type": f"{DOMAIN}/calibration_command",
+                    "mac": TEST_MAC,
+                    "action": "evaluate_spot",
+                    "empty_mmhg": 33.0,
+                    "samples": [{"press_mmhg": 42.0, "bcg_amp": 210, "ml_pct": 88}],
+                },
+            )
+            assert ws_msgs[-1][0] == "error" or ws_msgs[-1][1].get("ok") is False
+            assert "recommendation" not in (ws_msgs[-1][1] if isinstance(ws_msgs[-1][1], dict) else {})
 
             # Active subscription triggers X-Yow-Cmd: live + X-Yow-Live-Key/Target on /session
             dev.firmware_version = 104

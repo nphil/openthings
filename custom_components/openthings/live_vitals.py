@@ -35,6 +35,7 @@ GRID_MS = 100.0
 PRESS_STEP_MMHG = 0.01
 
 # Stream handling.
+REORDER_MS = 5000  # a frame this much older than the newest is a late packet, not a restart
 GAP_BREAK_MS = 1000  # a hole longer than this breaks the series (never interpolated over)
 MIN_FRAME_RATE_HZ = 4.5  # below this the 10 Hz grid is mostly invented samples
 UPDATE_EVERY = 10  # grid samples between estimates (1 s)
@@ -242,7 +243,6 @@ class LiveVitalsEstimator:
         self._last_move = -10**9
         self._last_empty = -10**9
         self._last_update = -1
-        self._in_bed = False
 
     # -- per frame ---------------------------------------------------------------
 
@@ -254,6 +254,9 @@ class LiveVitalsEstimator:
         if prev is not None:
             dt = t - prev[0]
             if dt == 0:
+                return None
+            if -REORDER_MS <= dt < 0:
+                # A packet that overtook a newer one on the network: skip it, the series is intact.
                 return None
             if dt < 0 or dt > GAP_BREAK_MS:
                 # mat restarted or the stream had a hole: never bridge it with a ramp
@@ -272,7 +275,6 @@ class LiveVitalsEstimator:
                 g += GRID_MS
             self._next_grid_ms = g
         self._prev = (t, p)
-        self._in_bed = bool(in_bed)
         if self._idx - self._last_update >= UPDATE_EVERY:
             self._last_update = self._idx
             self.latest = self._estimate()

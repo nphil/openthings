@@ -22,9 +22,10 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import MODEL_SCT01, MODEL_WBS05, MODEL_WSM02
+from .const import DOMAIN, MODEL_SCT01, MODEL_WBS05, MODEL_WSM02
 from .entity import OpenThingsEntity, register_platform_devices
 from .hub import OpenThingsDevice, OpenThingsHub
 
@@ -48,10 +49,20 @@ def _ts_to_dt(ts: float | int | None) -> datetime | None:
 
 
 def _bed_state(dev: OpenThingsDevice, snap: dict[str, Any]) -> str | None:
-    """Bed state, unknown (not away) until the mat has been seen once."""
-    if dev.last_seen == 0 and not dev.engine.nights and dev.engine.last_presence_ts == 0:
+    """Bed state, unknown (not away) until the mat has reported once.
+
+    Imported history is not a sighting: only a real check-in sets ``last_seen``.
+    """
+    if dev.last_seen <= 0:
         return None
     return snap.get("bed_state")
+
+
+def _sleep_stage(dev: OpenThingsDevice, snap: dict[str, Any]) -> str | None:
+    """Sleep stage, unknown (not "not in bed") until the mat has reported once."""
+    if dev.last_seen <= 0:
+        return None
+    return snap.get("sleep_stage")
 
 
 def _bed_state_attrs(_dev: OpenThingsDevice, snap: dict[str, Any]) -> dict[str, Any]:
@@ -61,6 +72,16 @@ def _bed_state_attrs(_dev: OpenThingsDevice, snap: dict[str, Any]) -> dict[str, 
         "reason": snap.get("bed_state_reason"),
     }
 
+
+# When the device last contacted the hub (not when it last measured something).
+_LAST_SYNC = OpenThingsSensorDescription(
+    key="last_sync",
+    name="Last local sync",
+    device_class=SensorDeviceClass.TIMESTAMP,
+    icon="mdi:sync",
+    numeric=False,
+    value_fn=lambda d, _s: _ts_to_dt(d.last_seen),
+)
 
 WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
     OpenThingsSensorDescription(
@@ -97,7 +118,7 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         icon="mdi:bed",
         numeric=False,
         expires_when_stale=True,
-        value_fn=lambda _d, s: s.get("sleep_stage"),
+        value_fn=_sleep_stage,
     ),
     OpenThingsSensorDescription(
         key="bed_state",
@@ -204,6 +225,7 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         native_unit_of_measurement="bpm",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:heart-pulse",
+        expires_when_stale=True,
         value_fn=lambda _d, s: s.get("heart_rate"),
     ),
     OpenThingsSensorDescription(
@@ -244,6 +266,7 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         native_unit_of_measurement="breaths/min",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:lungs",
+        expires_when_stale=True,
         value_fn=lambda _d, s: s.get("respiratory_rate"),
     ),
     OpenThingsSensorDescription(
@@ -393,14 +416,7 @@ WSM02_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         icon="mdi:thermometer",
         value_fn=lambda _d, s: s.get("mat_temperature"),
     ),
-    OpenThingsSensorDescription(
-        key="last_sync",
-        name="Last local sync",
-        device_class=SensorDeviceClass.TIMESTAMP,
-        icon="mdi:sync",
-        numeric=False,
-        value_fn=lambda d, _s: _ts_to_dt(d.last_seen),
-    ),
+    _LAST_SYNC,
     OpenThingsSensorDescription(
         key="sync_latency",
         name="Sync latency",
@@ -457,12 +473,15 @@ WBS05_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         icon="mdi:bone",
         value_fn=lambda d, _s: d.scale_state.get("bone_mass"),
     ),
+    # Withings measurement 77 is the body's water mass in kilograms, not a percentage. It has
+    # its own key (so Home Assistant never sees one statistics id change from % to kg).
     OpenThingsSensorDescription(
-        key="hydration",
-        name="Hydration",
-        native_unit_of_measurement=PERCENTAGE,
+        key="hydration_mass",
+        name="Hydration mass",
+        device_class=SensorDeviceClass.WEIGHT,
+        native_unit_of_measurement=UnitOfMass.KILOGRAMS,
         state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:water-percent",
+        icon="mdi:water",
         value_fn=lambda d, _s: d.scale_state.get("hydration"),
     ),
     OpenThingsSensorDescription(
@@ -487,8 +506,9 @@ WBS05_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         device_class=SensorDeviceClass.TIMESTAMP,
         icon="mdi:clock-check-outline",
         numeric=False,
-        value_fn=lambda d, _s: _ts_to_dt(d.scale_state.get("last_weigh_in") or d.last_seen),
+        value_fn=lambda d, _s: _ts_to_dt(d.scale_state.get("last_weigh_in")),
     ),
+    _LAST_SYNC,
 )
 
 SCT01_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
@@ -516,8 +536,9 @@ SCT01_SENSORS: tuple[OpenThingsSensorDescription, ...] = (
         device_class=SensorDeviceClass.TIMESTAMP,
         icon="mdi:clock-check-outline",
         numeric=False,
-        value_fn=lambda d, _s: _ts_to_dt(d.thermo_state.get("last_measurement") or d.last_seen),
+        value_fn=lambda d, _s: _ts_to_dt(d.thermo_state.get("last_measurement")),
     ),
+    _LAST_SYNC,
 )
 
 
@@ -581,6 +602,12 @@ async def async_setup_entry(
         if dev is None:
             return []
         if dev.model == MODEL_WBS05:
+            # Hydration used to be a "%" sensor under this key; drop its registry entry so the
+            # kg sensor never inherits its statistics (old history stays in the database).
+            registry = er.async_get(hass)
+            old = registry.async_get_entity_id("sensor", DOMAIN, f"{mac}_hydration")
+            if old is not None:
+                registry.async_remove(old)
             descs = WBS05_SENSORS
         elif dev.model == MODEL_SCT01:
             descs = SCT01_SENSORS

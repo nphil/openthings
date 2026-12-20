@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import csv
 import io
+import itertools
 import json
 import math
 import statistics
@@ -327,9 +328,16 @@ def migrate_imported_summary(summary: dict[str, Any]) -> bool:
     return True
 
 
+_NIGHT_REVS = itertools.count(1)
+
+
 @dataclass
 class NightSession:
-    """One sleep session containing minute epochs and activity summaries."""
+    """One sleep session containing minute epochs and activity summaries.
+
+    ``rev`` is a process-wide, ever-increasing stamp set every time the night is recomputed, so
+    "same night, same rev" means "same stored data" for caches. It is not persisted.
+    """
 
     night_id: str
     start_ts: int
@@ -342,6 +350,7 @@ class NightSession:
     night_events: dict[str, Any] = field(default_factory=dict)
     withings_score: dict[str, Any] = field(default_factory=dict)
     recovery_score: dict[str, Any] = field(default_factory=dict)
+    rev: int = field(default=0, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         """A stable snapshot: nothing in it is shared with the live session, so another
@@ -848,15 +857,20 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     }
 
 
-def _regularity_score(night: NightSession, peer_nights: list[NightSession]) -> float:
-    """Compare bedtime and wake time consistency against recent substantial nights."""
-    others = [
+def regularity_peers(night: NightSession, peer_nights: list[NightSession]) -> list[NightSession]:
+    """The up-to-7 preceding substantial nights the regularity pillar compares against."""
+    return [
         n
         for n in peer_nights
         if n.night_id != night.night_id
         and n.start_ts < night.start_ts
         and (n.end_ts - n.start_ts) >= 3600
     ][-7:]
+
+
+def _regularity_score(night: NightSession, peer_nights: list[NightSession]) -> float:
+    """Compare bedtime and wake time consistency against recent substantial nights."""
+    others = regularity_peers(night, peer_nights)
     if not others:
         return 85.0
 
@@ -1055,6 +1069,64 @@ def compute_recovery_score(night: NightSession) -> dict[str, Any]:
         "score": score,
         "pillars": {k: v for k, v in pillars.items() if v is not None},
         "insights": insights[:4],
+    }
+
+
+def history_page(ids_oldest_first: list[str], nights: int, skip: int = 0) -> list[str]:
+    """Ids (oldest first) of one overview page: the newest ``nights`` after skipping ``skip``."""
+    take = max(1, min(MAX_STORED_NIGHTS, nights))
+    end = len(ids_oldest_first) - max(0, skip)
+    if end <= 0:
+        return []
+    return ids_oldest_first[max(0, end - take) : end]
+
+
+def overview_row(n: NightSession) -> dict[str, Any]:
+    """One night of the overview payload, from the night's stored scores."""
+    ws = n.withings_score or compute_withings_score(n)
+    rs = n.recovery_score or compute_recovery_score(n)
+    m = ws.get("metrics") or _derive_night_metrics(n)
+    return {
+        "night_id": n.night_id,
+        "start_ts": n.start_ts,
+        "end_ts": n.end_ts,
+        "in_progress": n.in_progress,
+        "completed": n.completed,
+        "withings_score": ws.get("score"),
+        "withings_pillars": ws.get("pillars"),
+        "recovery_score": rs.get("score"),
+        "recovery_pillars": rs.get("pillars"),
+        "recovery_insights": rs.get("insights"),
+        "total_sleep_s": m["total_sleep_s"],
+        "time_in_bed_s": m["time_in_bed_s"],
+        "sleep_start_ts": m.get("sleep_start_ts"),
+        "sleep_end_ts": m.get("sleep_end_ts"),
+        "pre_sleep_s": m.get("pre_sleep_s", 0),
+        "pre_sleep_active": bool(m.get("pre_sleep_active", False)),
+        "waso_s": m.get("waso_s", 0),
+        "efficiency": m["efficiency"],
+        "light_s": m["light_s"],
+        "deep_s": m["deep_s"],
+        "rem_s": m["rem_s"],
+        "awake_s": m["awake_s"],
+        "wakeup_count": m["wakeup_count"],
+        "duration_to_sleep_s": m["duration_to_sleep_s"],
+        "duration_to_wakeup_s": m["duration_to_wakeup_s"],
+        "hr_avg": m["hr_avg"],
+        "hr_min": m["hr_min"],
+        "hr_max": m["hr_max"],
+        "hr_dip_pct": m["hr_dip_pct"],
+        "rr_avg": m["rr_avg"],
+        "rr_min": m["rr_min"],
+        "rr_max": m["rr_max"],
+        "hrv_rmssd": m["hrv_rmssd"],
+        "hrv_sdnn": m["hrv_sdnn"],
+        "hrv_recovery_delta": m["hrv_recovery_delta"],
+        "snoring_s": m["snoring_s"],
+        "snoring_episodes": m["snoring_episodes"],
+        "ahi": m["ahi"],
+        "afib_max": m.get("afib_max"),
+        "afib_high_minutes": m.get("afib_high_minutes", 0),
     }
 
 
@@ -1285,6 +1357,7 @@ class SleepEngine:
         peers = [self.nights[nid] for nid in self._ordered_night_ids()]
         night.withings_score = compute_withings_score(night, peer_nights=peers)
         night.recovery_score = compute_recovery_score(night)
+        night.rev = next(_NIGHT_REVS)
 
     def repair_future_presence(self, now: float | None = None) -> bool:
         """Pull a stored `last_presence_ts` that lies in the future back to now (see `clamp_event_epoch`)."""
@@ -2071,6 +2144,17 @@ class SleepEngine:
             self._bump_rev()
         return merged
 
+    def empty_bed_reference(self) -> int | None:
+        """Pressure of the bed with nobody on it, or None when none has been seen.
+
+        In bed this is the empty-bed level from just before the stay began. Out of bed it
+        is the lowest of the recent empty-bed readings. The latest pressure reading is not
+        a reference: while someone lies on the mat it is the body's load.
+        """
+        if self.in_bed:
+            return self.stay_empty_press
+        return min(self._empty_press_recent) if self._empty_press_recent else None
+
     def current_snapshot(self) -> dict[str, Any]:
         """Return flat current biometric snapshot for HA sensors (version-cached)."""
         if self._snapshot_cache is not None and self._snapshot_cache_rev == self._rev:
@@ -2097,7 +2181,7 @@ class SleepEngine:
                     if self.last_idle_press is not None
                     else None
                 ),
-                "idle_baseline_pressure": self.last_idle_press,
+                "idle_baseline_pressure": self.empty_bed_reference(),
                 "hrrr_gain": None,
                 "hrv_quality_score": None,
                 "mat_temperature": self.last_idle_temp,
@@ -2241,11 +2325,12 @@ class SleepEngine:
             "time_to_wakeup_minutes": round(m["duration_to_wakeup_s"] / 60.0, 1)
             if m["duration_to_wakeup_s"] is not None
             else None,
-            "heart_rate": cur_hr if self.in_bed else (cur_hr if cur_hr is not None else m["hr_avg"]),
+            # A live reading only: never last night's last sample or the nightly average.
+            "heart_rate": cur_hr if self.in_bed else None,
             "average_heart_rate": m["hr_avg"],
             "minimum_heart_rate": m["hr_min"],
             "maximum_heart_rate": m["hr_max"],
-            "respiratory_rate": cur_rr if self.in_bed else (cur_rr if cur_rr is not None else m["rr_avg"]),
+            "respiratory_rate": cur_rr if self.in_bed else None,
             "average_respiratory_rate": m["rr_avg"],
             "hrv_rmssd": m["hrv_rmssd"],
             "hrv_sdnn": m["hrv_sdnn"],
@@ -2260,7 +2345,7 @@ class SleepEngine:
             "bladder_pressure_mmhg": (
                 round(press_level / 100.0, 1) if press_level is not None else None
             ),
-            "idle_baseline_pressure": self.last_idle_press,
+            "idle_baseline_pressure": self.empty_bed_reference(),
             "hrrr_gain": _latest_attr("hrrr_gain"),
             "hrv_quality_score": _latest_attr("hrv_quality"),
             "mat_temperature": temp_level,
@@ -2273,63 +2358,17 @@ class SleepEngine:
         self._snapshot_cache_rev = self._rev
         return snap
 
-    def get_overview(self, nights: int = 14) -> dict[str, Any]:
-        """Return multi-night trends for WebSocket overview API."""
-        ids = self._ordered_sleep_history_ids()[-max(1, min(MAX_STORED_NIGHTS, nights)) :]
-        history: list[dict[str, Any]] = []
-        for nid in reversed(ids):
-            n = self.nights[nid]
-            ws = n.withings_score or compute_withings_score(n)
-            rs = n.recovery_score or compute_recovery_score(n)
-            m = ws.get("metrics") or _derive_night_metrics(n)
-            history.append(
-                {
-                    "night_id": n.night_id,
-                    "start_ts": n.start_ts,
-                    "end_ts": n.end_ts,
-                    "in_progress": n.in_progress,
-                    "completed": n.completed,
-                    "withings_score": ws.get("score"),
-                    "withings_pillars": ws.get("pillars"),
-                    "recovery_score": rs.get("score"),
-                    "recovery_pillars": rs.get("pillars"),
-                    "recovery_insights": rs.get("insights"),
-                    "total_sleep_s": m["total_sleep_s"],
-                    "time_in_bed_s": m["time_in_bed_s"],
-                    "sleep_start_ts": m.get("sleep_start_ts"),
-                    "sleep_end_ts": m.get("sleep_end_ts"),
-                    "pre_sleep_s": m.get("pre_sleep_s", 0),
-                    "pre_sleep_active": bool(m.get("pre_sleep_active", False)),
-                    "waso_s": m.get("waso_s", 0),
-                    "efficiency": m["efficiency"],
-                    "light_s": m["light_s"],
-                    "deep_s": m["deep_s"],
-                    "rem_s": m["rem_s"],
-                    "awake_s": m["awake_s"],
-                    "wakeup_count": m["wakeup_count"],
-                    "duration_to_sleep_s": m["duration_to_sleep_s"],
-                    "duration_to_wakeup_s": m["duration_to_wakeup_s"],
-                    "hr_avg": m["hr_avg"],
-                    "hr_min": m["hr_min"],
-                    "hr_max": m["hr_max"],
-                    "hr_dip_pct": m["hr_dip_pct"],
-                    "rr_avg": m["rr_avg"],
-                    "rr_min": m["rr_min"],
-                    "rr_max": m["rr_max"],
-                    "hrv_rmssd": m["hrv_rmssd"],
-                    "hrv_sdnn": m["hrv_sdnn"],
-                    "hrv_recovery_delta": m["hrv_recovery_delta"],
-                    "snoring_s": m["snoring_s"],
-                    "snoring_episodes": m["snoring_episodes"],
-                    "ahi": m["ahi"],
-                    "afib_max": m.get("afib_max"),
-                    "afib_high_minutes": m.get("afib_high_minutes", 0),
-                }
-            )
+    def history_ids(self) -> list[str]:
+        """Night ids of the sleep history, oldest first."""
+        return self._ordered_sleep_history_ids()
+
+    def get_overview(self, nights: int = 14, skip: int = 0) -> dict[str, Any]:
+        """Return multi-night trends, newest first: ``nights`` rows after skipping the newest ``skip``."""
+        ids = history_page(self._ordered_sleep_history_ids(), nights, skip)
         return {
             "in_bed": self.in_bed,
             "snapshot": self.current_snapshot(),
-            "nights": history,
+            "nights": [overview_row(self.nights[nid]) for nid in reversed(ids)],
         }
 
     def get_night_detail(self, night_id: str | None = None) -> dict[str, Any] | None:
