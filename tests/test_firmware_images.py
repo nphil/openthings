@@ -80,6 +80,38 @@ def test_shipped_recipe_is_pinned_to_the_vendor_stock_image() -> None:
         load_recipe(999)
 
 
+def _pinned_digests() -> dict[int, str]:
+    """The builder's pinned image hashes (firmware/wsm02_v107/test_v107.py), read without importing its emulator."""
+    import ast
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "firmware" / "wsm02_v107" / "test_v107.py").read_text(encoding="utf-8"))
+    pins: dict[str, dict[str, str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("PINNED", "PINNED_IMAGES"):
+            pins[node.targets[0].id] = ast.literal_eval(node.value)
+    return {
+        int(key.lstrip("v")): digest
+        for table in (pins["PINNED"], pins["PINNED_IMAGES"])
+        for key, digest in table.items()
+        if key.lstrip("v").isdigit()
+    }
+
+
+def test_every_shipped_recipe_matches_the_builders_pinned_image() -> None:
+    """No stock image needed: a recipe edited or regenerated without the builder's pin changing is caught here."""
+    from custom_components.openthings.firmware_images import recipe_versions
+
+    pins = _pinned_digests()
+    versions = recipe_versions()
+    assert 117 in versions
+    for version in versions:
+        recipe = load_recipe(version)
+        assert recipe["version"] == version, version
+        assert recipe["sourceSha256"] == STOCK_SHA256, version
+        assert version in pins, f"firmware {version} ships a recipe but the builder pins no image for it"
+        assert recipe["outputSha256"] == pins[version], version
+
+
 def test_every_shipped_recipe_rebuilds_its_real_image() -> None:
     stock_path = os.environ.get("WSM02_STOCK_PATH")
     if not stock_path or not Path(stock_path).is_file():

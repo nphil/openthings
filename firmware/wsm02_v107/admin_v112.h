@@ -44,7 +44,8 @@ enum {
     V112_KEY_ITEM = 0x79,
     V112_KEY_ITEM_BYTES = 0x22,
     V112_CLOCK_MIN = 1600000000,
-    V112_SKEW_S = 900
+    V112_SKEW_S = 900,
+    V112_REPORT_TRIES = 3 /* uploads of one outcome before it counts as exhausted */
 };
 
 static inline int v112_nib(uint8_t c) {
@@ -71,7 +72,12 @@ static inline int v112_unhex(const uint8_t *s, uint8_t *out, uint32_t n) {
 
 /* A failure never replaces an outcome that is still waiting to be reported; a success always does. */
 static inline void v112_note(volatile yow_state_t *st, uint8_t code) {
+#ifdef YOW_V117
+    /* 117: a new outcome also takes the place of one that was tried V112_REPORT_TRIES times without an answer */
+    if (st->rk_rep == 0u || code == V112_RK_OK || st->rk_tries >= V112_REPORT_TRIES) {
+#else
     if (st->rk_rep == 0u || code == V112_RK_OK) {
+#endif
         st->rk_rep = code;
         st->rk_tries = 0u;
     }
@@ -94,6 +100,10 @@ V112_FN void yow_v112_wake(void) {
 #ifdef YOW_V115
 static void v115_wifi_header(volatile yow_state_t *st, const uint8_t *s, uint32_t len);
 static int v115_adm_key(uint8_t *out);
+#ifdef YOW_V117
+static void v117_stamps(volatile yow_state_t *st);
+static int v117_stamp_save(volatile yow_state_t *st);
+#endif
 #endif
 
 /* Response header scanner: s points right after "x-yow-". */
@@ -102,6 +112,9 @@ V112_FN void yow_v112_header(const uint8_t *s, uint32_t len) {
 #ifdef YOW_V115
     if (len >= 5u && (s[0] | 0x20u) == 'w' && (s[1] | 0x20u) == 'i' && (s[2] | 0x20u) == 'f' && (s[3] | 0x20u) == 'i' &&
         s[4] == ':' && st->magic == Y101_MAGIC) {
+#ifdef YOW_V117
+        v117_stamps(st);
+#endif
         v115_wifi_header(st, s + 5, len - 5u);
         return;
     }
@@ -109,6 +122,9 @@ V112_FN void yow_v112_header(const uint8_t *s, uint32_t len) {
     if (len < 3u || (s[0] | 0x20u) != 'k' || (s[1] | 0x20u) != 'l' || s[2] != ':' || st->magic != Y101_MAGIC) {
         return;
     }
+#ifdef YOW_V117
+    v117_stamps(st);
+#endif
     s += 3;
     len -= 3u;
     while (len != 0u && *s == ' ') {
@@ -371,7 +387,10 @@ V112_FN void yow_v112_apply(void) {
         kl[2u * i] = (uint8_t)(hi + (hi < 10u ? '0' : 'a' - 10));
         kl[2u * i + 1u] = (uint8_t)(lo + (lo < 10u ? '0' : 'a' - 10));
     }
-#ifdef YOW_V114
+#ifdef YOW_V117
+    /* the stamp of the request is stored before it is acted on: a reboot cannot replay it */
+    uint8_t code = v117_stamp_save(st) == 0 ? v114_apply(kl) : (uint8_t)V112_RK_WRITE;
+#elif defined(YOW_V114)
     uint8_t code = v114_apply(kl);
 #elif defined(YOW_V113)
     uint8_t code = v113_apply(kl);
@@ -435,6 +454,7 @@ enum {
     V115_WF_HUB = 8,   /* committed, but the hub could not be reached on it: rolled back */
     V115_WF_LOST = 9,  /* committed, but the mat could not join it any more: rolled back */
     V116_WF_INTERRUPTED = 10,
+    V117_WF_RADIO = 11, /* the stock radio request failed: no join was tried */
     V115_PLAIN_MAX = 98,
     V115_RAW_MAX = 112,
     V115_TABLE_ITEM = 0x126,
@@ -445,14 +465,20 @@ enum {
     V115_CFG_BYTES = 0x188,
     V115_OUT_BYTES = 0x50,
     V115_TRIAL_ITEM = 0x1F4,
-#ifdef YOW_V116
+#ifdef YOW_V117
+    V115_TRIAL_BYTES = 48 + V115_SLOT_BYTES + 16, /* fingerprint, backup slot and IP */
+#elif defined(YOW_V116)
     V115_TRIAL_BYTES = 44 + V115_SLOT_BYTES + 16, /* also keep the slot and IP if replacing it in place */
 #else
     V115_TRIAL_BYTES = 44,
 #endif
     V115_TRIES = 3
 };
+#ifdef YOW_V117
+#define V115_TRIAL_MAGIC 0x32465759u /* 'Y','W','F','2' */
+#else
 #define V115_TRIAL_MAGIC 0x31465759u /* 'Y','W','F','1' */
+#endif
 
 typedef int (*v115_join_fn_t)(void *, void *, void *, void *, void *);
 typedef int (*v115_int_fn_t)(void);
@@ -464,6 +490,7 @@ typedef void (*v115_fin_fn_t)(void *, void *);
 #define CALL_V115_JOIN(c, u, b, ip, o) (((v115_join_fn_t)0x55f85u)((c), (u), (b), (ip), (o)))
 #define CALL_V115_SAVE(c) (((v115_ptr_fn_t)0x562d7u)((c)))
 #define CALL_V115_DEL(i) (((v115_u32_fn_t)0x5601du)((i)))
+#define CALL_V117_ERASE(i) (((v115_u32_fn_t)0x1e59du)((i)))
 #define CALL_V115_REQ() (((v115_int_fn_t)0x2bea5u)())
 #define CALL_V115_RELEASE() (((v115_void_fn_t)0x2c75du)())
 #define CALL_V115_DEINIT() (((v115_void_fn_t)0x2becdu)())
@@ -544,7 +571,11 @@ V112_FN static int v115_adm_key(uint8_t *out) {
 
 /* A failure never replaces an outcome still waiting to be reported; a success always does. */
 V112_FN static void v115_note(volatile yow_state_t *st, uint8_t code, uint8_t d0, uint8_t d1, uint32_t ts) {
+#ifdef YOW_V117
+    if (st->wf_rep == 0u || code == V112_RK_OK || st->wf_tries >= V112_REPORT_TRIES) {
+#else
     if (st->wf_rep == 0u || code == V112_RK_OK) {
+#endif
         st->wf_rep = code;
         st->wf_tries = 0u;
         st->wf_d0 = d0;
@@ -676,7 +707,9 @@ V112_FN static void v115_mirror(void) {
     CALL_FREE(table);
 }
 
-#ifdef YOW_V116
+#ifdef YOW_V117
+#include "wifi_v117.h"
+#elif defined(YOW_V116)
 /* Both paths use the same trial. The stock saver keys by SSID: changing the
  * current password would otherwise overwrite the only working slot. */
 V112_FN static int v116_commit(uint8_t *cfg, uint8_t *table, uint32_t ts) {
@@ -752,6 +785,7 @@ V112_FN void yow_v116_ble_save(uint8_t *cfg, uint8_t *out) {
 }
 #endif
 
+#ifndef YOW_V117
 /* 0 = no trial, 1 = sync again (Wi-Fi released), 2 = trial still running */
 V112_FN static int v115_settle(volatile yow_state_t *st, int sync_rc) {
     uint32_t recw[V115_TRIAL_BYTES / 4u];
@@ -830,6 +864,7 @@ V112_FN static int v115_settle(volatile yow_state_t *st, int sync_rc) {
     }
     return retry;
 }
+#endif
 
 /* The staged change: test, commit, sync again. Returns 1 when Wi-Fi was left (the sync must run again). */
 V112_FN static int v115_change(volatile yow_state_t *st) {
@@ -852,7 +887,11 @@ V112_FN static int v115_change(volatile yow_state_t *st) {
     uint8_t d0 = 0u;
     uint8_t d1 = 0u;
     int retry = 0;
-    if (table != 0 && cfg != 0 && out != 0 && CALL_DB_GET(V115_TABLE_ITEM, table, V115_TABLE_BYTES) == 0) {
+    if (table != 0 && cfg != 0 && out != 0 && CALL_DB_GET(V115_TABLE_ITEM, table, V115_TABLE_BYTES) == 0
+#ifdef YOW_V117
+        && v117_stamp_save(st) == 0 /* the stamp of this request is stored before anything is changed */
+#endif
+    ) {
         v115_zero(cfg, V115_CFG_BYTES);
         v115_zero(out, V115_OUT_BYTES);
         for (uint32_t i = 0; i < sl; i++) {
@@ -872,7 +911,11 @@ V112_FN static int v115_change(volatile yow_state_t *st) {
             CALL_V115_RELEASE();
             CALL_V115_DEINIT();
             retry = 1;
+#ifdef YOW_V117
+            int rq = CALL_V115_REQ();
+#else
             CALL_V115_REQ();
+#endif
             uint8_t bssid[8];
             v115_zero(bssid, sizeof(bssid));
             out[0] = 0xFFu;
@@ -883,15 +926,27 @@ V112_FN static int v115_change(volatile yow_state_t *st) {
             for (uint32_t i = 0; i < 4u; i++) {
                 out[0x48u + i] = 0xFFu;
             }
+#ifdef YOW_V117
+            int rc = rq != 0 ? rq : CALL_V115_JOIN(cfg, cfg + 0x6C, bssid, cfg + 0xAD, out);
+#else
             int rc = CALL_V115_JOIN(cfg, cfg + 0x6C, bssid, cfg + 0xAD, out);
+#endif
             d0 = out[0];
             d1 = out[1];
             CALL_V115_RELEASE();
             CALL_V115_DEINIT();
+#ifdef YOW_V117
+            if (rq != 0) {
+                code = V117_WF_RADIO;
+                d0 = d1 = 0u;
+            } else
+#endif
             if (rc != 0 || d0 != 0u || d1 != 0u) {
                 code = (d0 != 0u) ? V115_WF_JOIN : V115_WF_DHCP;
             } else {
-#ifdef YOW_V116
+#ifdef YOW_V117
+                code = (uint8_t)v117_commit(cfg, table, ts, 0u);
+#elif defined(YOW_V116)
                 code = (uint8_t)v116_commit(cfg, table, ts);
 #else
                 uint32_t recw[V115_TRIAL_BYTES / 4u];
