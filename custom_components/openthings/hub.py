@@ -205,6 +205,33 @@ def _opt_stamp(value: Any) -> float:
     return stamp if stamp > 0 and stamp == stamp else 0.0
 
 
+def _restore_measurement_state(
+    saved: dict[str, Any], measure_map: dict[int, tuple[str, float]], ts_field: str
+) -> dict[str, Any]:
+    """Scale or thermometer values from storage, each with the time it was measured.
+
+    State saved before per-field times existed holds the values and one overall time
+    (``ts_field``). Each value that has no time of its own gets that overall time, so a
+    delayed upload of an older reading is compared with a real time instead of zero and
+    cannot replace a newer value.
+    """
+    state = copy.deepcopy(saved)
+    raw_at = state.get("measured_at")
+    measured_at: dict[str, int] = {}
+    if isinstance(raw_at, dict):
+        for name, stamp in raw_at.items():
+            stamp = _opt_stamp(stamp)
+            if stamp:
+                measured_at[str(name)] = int(stamp)
+    overall = int(_opt_stamp(state.get(ts_field)))
+    if overall:
+        for name, _scale in measure_map.values():
+            if state.get(name) is not None and name not in measured_at:
+                measured_at[name] = overall
+    state["measured_at"] = measured_at
+    return state
+
+
 def _subnet24(ip: str) -> str:
     """`192.0.2.x` for an IPv4 address (first three numbers), else an empty string."""
     try:
@@ -425,6 +452,7 @@ def _write_live_recording(out_dir: Path, mac: str, started: int, data: dict[str,
 OVERVIEW_RECENT_NIGHTS = 14
 _OVERVIEW_ATTEMPTS = 3  # a history page rebuilt this often if the history keeps changing under it
 _OVERVIEW_SLICE = 8  # nights planned per event-loop turn when a long history page is built
+_EXPORT_SLICE = 8  # nights copied per event-loop turn when a mat's history is exported
 
 
 @dataclass
@@ -586,6 +614,9 @@ class OpenThingsHub:
         self._archive_lock = asyncio.Lock()
         self._archive_dirty = False
         self._archive_task: asyncio.Task[None] | None = None
+        # Set when the hub shuts down: from then on nothing schedules a later save, the one
+        # final save in async_stop covers everything that reached the hub before it.
+        self._stopping = False
         self._archive_status: dict[str, Any] = {}
         self._archive_store: RedundantSleepStore | None = (
             RedundantSleepStore(Path(hass.config.path("openthings_data")))
@@ -926,6 +957,46 @@ class OpenThingsHub:
             base = base or {k: v for k, v in part.items() if k != "nights"}
             rows.extend(part["nights"])
         return {**(base or {}), "nights": rows, "history_rev": rev}
+
+    async def async_export_snapshot(
+        self, mac: str
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """A copy of a mat's stored nights for an export, built without blocking the event loop.
+
+        Returns ``(overview rows, raw nights)``, both newest first. The raw nights are deep
+        copies taken ``_EXPORT_SLICE`` at a time, and the overview comes from the sliced
+        async overview, so nothing here holds the loop for long and nothing returned is
+        shared with the live engine. Every night is copied at a known revision; one that
+        changed while the copy ran is copied again (three rounds at most), so each night
+        is whole and the overview rows describe the raw nights beside them.
+        """
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or dev.model != MODEL_WSM02:
+            raise ValueError(f"Unknown sleep mat: {mac}")
+        engine = dev.engine
+
+        def revisions() -> tuple[tuple[str, int], ...]:
+            return tuple((nid, engine.nights[nid].rev) for nid in reversed(engine._ordered_night_ids()))
+
+        copies: dict[str, tuple[int, dict[str, Any]]] = {}
+        taken: tuple[tuple[str, int], ...] = ()
+        overview: list[dict[str, Any]] = []
+        for _round in range(3):
+            taken = revisions()
+            todo = [nid for nid, rev in taken if copies.get(nid, (None,))[0] != rev]
+            for i in range(0, len(todo), _EXPORT_SLICE):
+                for nid in todo[i : i + _EXPORT_SLICE]:
+                    night = engine.nights.get(nid)
+                    if night is not None:
+                        copies[nid] = (night.rev, night.to_dict())
+                await asyncio.sleep(0)
+            overview = list(
+                (await self.async_get_sleep_overview(norm, nights=MAX_STORED_NIGHTS)).get("nights") or []
+            )
+            if revisions() == taken:
+                break
+        return overview, [copies[nid][1] for nid, _rev in taken if nid in copies]
 
     def sleep_history_rev(self, mac: str, recent: int = OVERVIEW_RECENT_NIGHTS) -> str:
         """Opaque token that changes only when a night older than the newest ``recent`` changes.
@@ -2129,6 +2200,8 @@ class OpenThingsHub:
         return headers or None
 
     def _schedule_save(self) -> None:
+        if self._stopping:
+            return
         if self._store is not None:
             self._store.async_delay_save(
                 lambda: self._build_storage_payload(max_nights=HA_STORAGE_MIRROR_NIGHTS),
@@ -2144,6 +2217,8 @@ class OpenThingsHub:
 
     def _trigger_archive_save_task(self) -> None:
         self._archive_save_handle = None
+        if self._stopping:
+            return
         if self.hass is not None and self._archive_store is not None:
             self._archive_task = self.hass.async_create_task(self._async_save_archive_only())
 
@@ -2272,6 +2347,31 @@ class OpenThingsHub:
                     dev.mac,
                 )
 
+    def _revoke_privacy_settings(self, source: str) -> bool:
+        """Switch off recording settings on every mat; True when any was on."""
+        changed = False
+        for dev in self.devices.values():
+            revoked = [k for k in PRIVACY_SETTINGS_OFF_ON_STALE_RECOVERY if dev.hardware_settings.get(k)]
+            if not revoked:
+                continue
+            for key in revoked:
+                dev.hardware_settings[key] = False
+            dev.hardware_settings_at = time.time()
+            changed = True
+            _LOGGER.warning(
+                "OpenThings archive could not be trusted (%s); %s switched off for %s until you turn them on again",
+                source,
+                ", ".join(revoked),
+                dev.mac,
+            )
+        return changed
+
+    async def _finish_privacy_recovery(self, source: str) -> None:
+        """Recovery with nothing usable to restore: still make the privacy policy durable."""
+        self._revoke_privacy_settings(source)
+        if self._archive_store is not None:
+            await self.async_save_storage()
+
     async def _load_storage(self) -> None:
         if self._storage_loaded:
             return
@@ -2285,7 +2385,14 @@ class OpenThingsHub:
             archive_data, archive_source = await self.hass.async_add_executor_job(
                 self._archive_store.load_sync
             )
-            archive_ambiguous = bool(archive_data is not None and self._archive_store.last_load_ambiguous)
+            # Ambiguous: the newest state may be lost, so a consent revoked in it is unknown.
+            # That includes archive files that exist but cannot be read at all; only a
+            # missing archive (a new install) starts from the ordinary defaults.
+            archive_ambiguous = bool(
+                self._archive_store.last_load_ambiguous
+                if archive_data is not None
+                else self._archive_store.last_load_unreadable
+            )
             self._archive_status = await self.hass.async_add_executor_job(
                 self._archive_store.status_sync
             )
@@ -2303,6 +2410,8 @@ class OpenThingsHub:
                     migrated_from = legacy_key
                     break
         if not isinstance(data, dict):
+            if archive_ambiguous:
+                await self._finish_privacy_recovery(archive_source or "unreadable")
             return
 
         saved_ui = data.get("ui_settings")
@@ -2315,6 +2424,8 @@ class OpenThingsHub:
 
         saved_devices = data.get("devices")
         if not isinstance(saved_devices, dict):
+            if archive_ambiguous:
+                await self._finish_privacy_recovery(archive_source or "unreadable")
             return
         for raw_mac, state in saved_devices.items():
             mac = normalize_mac(raw_mac)
@@ -2330,9 +2441,13 @@ class OpenThingsHub:
             if isinstance(state.get("engine"), dict):
                 dev.engine = SleepEngine.from_storage_dict(state["engine"])
             if isinstance(state.get("scale_state"), dict):
-                dev.scale_state = dict(state["scale_state"])
+                dev.scale_state = _restore_measurement_state(
+                    state["scale_state"], SCALE_MEASURE_TYPES, "last_weigh_in"
+                )
             if isinstance(state.get("thermo_state"), dict):
-                dev.thermo_state = dict(state["thermo_state"])
+                dev.thermo_state = _restore_measurement_state(
+                    state["thermo_state"], THERMO_MEASURE_TYPES, "last_measurement"
+                )
             if not dev.bed_id and state.get("bed_id"):
                 dev.bed_id = str(state["bed_id"])
             if not dev.bed_name and state.get("bed_name"):
@@ -2414,22 +2529,10 @@ class OpenThingsHub:
                         dev.engine._bump_rev()
 
         if archive_ambiguous:
-            for dev in self.devices.values():
-                revoked = [k for k in PRIVACY_SETTINGS_OFF_ON_STALE_RECOVERY if dev.hardware_settings.get(k)]
-                if revoked:
-                    for key in revoked:
-                        dev.hardware_settings[key] = False
-                    dev.hardware_settings_at = time.time()
-                    merged_from_mirror = True
-                    _LOGGER.warning(
-                        "OpenThings archive was recovered from an older copy (%s); %s switched off for %s "
-                        "until you turn them on again",
-                        archive_source,
-                        ", ".join(revoked),
-                        dev.mac,
-                    )
+            merged_from_mirror = self._revoke_privacy_settings(archive_source or "unreadable") or merged_from_mirror
 
-        # Bootstrap compressed redundant archive on first upgrade or migration
+        # Bootstrap compressed redundant archive on first upgrade or migration. A recovered
+        # archive is only replaced by this save, after the privacy policy above was applied.
         if self._archive_store is not None and (
             archive_data is None or archive_source != "primary" or migrated_from or merged_from_mirror
         ):
@@ -2701,7 +2804,8 @@ class OpenThingsHub:
         app.router.add_route("GET", "/fw/{token}", self._handle_firmware_download)
 
         self._app = app
-        self._runner = web.AppRunner(app, access_log=None, keepalive_timeout=45.0)
+        self._stopping = False
+        self._runner = web.AppRunner(app, access_log=None, keepalive_timeout=45.0, shutdown_timeout=10.0)
         await self._runner.setup()
         try:
             self._tls_site = web.TCPSite(
@@ -2756,6 +2860,7 @@ class OpenThingsHub:
             )
 
     async def async_stop(self) -> None:
+        self._stopping = True
         if self._stale_unsub is not None:
             self._stale_unsub()
             self._stale_unsub = None
@@ -2780,15 +2885,24 @@ class OpenThingsHub:
                 pass
             self._udp_transport = None
             self._udp_protocol = None
-        await self.async_save_storage()
-        await self.rekey.async_flush()
-        await self.wifi_remote.async_flush()
+        # Stop taking requests and let the ones in flight finish (they may still change
+        # state), then drop every timer and writer, and only then save for the last time.
         if self._runner is not None:
             await self._runner.cleanup()
         self._runner = None
         self._tls_site = None
         self._http_site = None
         self._app = None
+        if self._archive_save_handle is not None:
+            self._archive_save_handle.cancel()
+            self._archive_save_handle = None
+        pending = self._archive_task
+        self._archive_task = None
+        if pending is not None and not pending.done():
+            await asyncio.gather(pending, return_exceptions=True)
+        await self.rekey.async_flush()
+        await self.wifi_remote.async_flush()
+        await self.async_save_storage()
 
     async def _merged_params(self, request: web.Request) -> dict[str, str]:
         merged: dict[str, str] = {k: v for k, v in request.query.items()}

@@ -997,10 +997,16 @@ async def async_apply_imported_sleep(
         sessions = [n.to_night_session() for n in kept]
         existing = list(engine.nights.values())
         existing_ids = {id(n) for n in existing}
-        merged = engine.merge_imported_nights(
-            sessions,
-            overwrite_existing=overwrite_existing,
-        )
+        # A backup's sessions keep their identity (restore_native_nights); summaries from
+        # the cloud or a Withings export are matched to nights by time (merge_imported_nights).
+        native = [s for s, n in zip(sessions, kept) if n.native is not None]
+        loose = [s for s, n in zip(sessions, kept) if n.native is None]
+        merged = 0
+        if native:
+            restored, _skipped = engine.restore_native_nights(native, overwrite_existing=overwrite_existing)
+            merged += restored
+        if loose:
+            merged += engine.merge_imported_nights(loose, overwrite_existing=overwrite_existing)
         added = [n for n in engine.nights.values() if id(n) not in existing_ids]
         activity_ids = [n.activity_id for n in added if n.activity_id is not None]
         if activity_ids:
@@ -1669,12 +1675,12 @@ class OpenThingsExportDownloadView(HomeAssistantView):
 
         fmt = str(request.query.get("format") or "zip").strip().lower()
         try:
-            # Copy the nights on the event loop (the engine changes there); only the packing runs off-loop.
+            # The hub copies the nights in small slices on the event loop (the engine changes
+            # there) and computes the overview in the executor; only copies reach the packing.
             dev = hub.devices.get(req_mac)
             if dev is None or dev.model != MODEL_WSM02:
                 raise ValueError(f"Unknown sleep mat: {req_mac}")
-            nights_overview = list(hub.get_sleep_overview(req_mac, nights=MAX_STORED_NIGHTS).get("nights") or [])
-            nights_raw = [dev.engine.nights[nid].to_dict() for nid in reversed(dev.engine._ordered_night_ids())]
+            nights_overview, nights_raw = await hub.async_export_snapshot(req_mac)
             meta = {"mac": dev.mac, "name": dev.name, "model": dev.model}
             content, content_type, filename = await hass.async_add_executor_job(
                 lambda: build_sleep_export(
