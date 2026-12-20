@@ -3563,7 +3563,7 @@ export class OpenThingsSleepCard extends HTMLElement {
       .join(" · ");
     const confNote =
       confAvg !== null
-        ? `<div class="ot-muted-text num" style="opacity:0.82" title="How sure the mat was about each minute's sleep stage">Stage confidence ${Math.round(confAvg)}%${
+        ? `<div class="ot-muted-text ot-conf-note num" title="How sure the mat was about each minute's sleep stage">Stage confidence ${Math.round(confAvg)}%${
             lowConfMin >= LOW_CONFIDENCE_NOTE_MIN ? ` · ${esc(Math.round(lowConfMin))} min uncertain` : ""
           }</div>`
         : "";
@@ -5674,8 +5674,10 @@ export class OpenThingsSleepCard extends HTMLElement {
         .ot-score-box, .ot-pillars-box, .ot-chart-box, .ot-trend-section {
           background: var(--ot-surface); border-radius: 12px; padding: 14px; border: 1px solid var(--ot-border);
         }
-        .ot-score-box { display: flex; align-items: center; gap: 16px; }
-        .ot-score-meta { flex: 1; min-width: 0; width: 100%; }
+        .ot-score-box { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
+        /* The text column wants 260px beside the ring; in a narrower box (a small dashboard column) it drops under the ring instead of squeezing every line. */
+        .ot-score-meta { flex: 1 1 260px; min-width: 0; }
+        .ot-conf-note { opacity: 0.82; text-wrap: balance; }
         .ot-metric-big { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
         .ot-muted-text { font-size: 12px; color: var(--ot-muted); line-height: 1.45; }
         .ot-stage-stack { height: 10px; border-radius: 999px; overflow: hidden; display: flex; gap: 2px; margin: 10px 0 8px; background: rgba(128,128,128,0.14); }
@@ -5951,7 +5953,8 @@ export class OpenThingsSleepCard extends HTMLElement {
           .ot-bed-sides { gap: 8px; }
           .ot-side-pill { padding: 8px 9px; }
           .ot-kpi-grid { grid-template-columns: 1fr 1fr; }
-          .ot-score-box { flex-direction: column; align-items: flex-start; }
+          .ot-score-box { flex-direction: column; flex-wrap: nowrap; align-items: flex-start; }
+          .ot-score-meta { flex: 0 0 auto; width: 100%; }
           .ot-night-bar { gap: 8px; }
           .ot-date-trigger { padding: 0 10px 0 11px; font-size: 12.5px; }
           .ot-seg-inline button { padding: 0 9px; font-size: 12px; }
