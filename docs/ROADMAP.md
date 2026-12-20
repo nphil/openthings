@@ -4,23 +4,23 @@
 
 The short list: what is happening, what waits on the owner, what needs nights and what needs nothing more. Details are in the bug table (B numbers) and the sections below.
 
-**Being finished now: one clean baseline release**
-1. **Integration:** every finding of three code reviews (two independent reviewers) is fixed, and the final check found it ready for outside testers. 602 integration tests pass.
-2. **Firmware `119`** (superseding `117` and `118`, which were reviewed and never released): everything in `116` plus rollback that never loses a working network, split-header parsing, durable trial completion, report-slot and replay fixes. Emulator only so far; its pre-flash review says go for one mat first.
-3. **Then:** release, install `119` on the right mat first and on the left mat after a clean night on the right (owner's OK each time, bed empty), then snoring clips and Detailed night data on for both mats. That makes both mats one baseline for the tests that need nights.
+**Baseline in place (2026-12-20)**
+1. **Integration 0.11.0** (stable): every finding of three code reviews (two independent reviewers) is fixed, and the final check found it ready for outside testers. 602 integration tests pass.
+2. **Firmware `119` on both mats** (superseding `117` and `118`, which were reviewed and never released): everything in `116` plus rollback that never loses a working network, split-header parsing, durable trial completion, report-slot and replay fixes. Its pre-flash review said go; the owner chose both mats the same evening.
+3. **Snoring clips and Detailed night data are on for both mats.** Both mats are now one baseline for the tests that need nights.
 
 **Field state now**
-- Home Assistant runs the 0.10.19 beta. Both mats were accepted under the new session rules after the restart (2026-12-20 15:28).
-- Right mat: `116`, moved to the main Wi-Fi over the encrypted check-in on 2026-12-20 (queued 15:31:33, offered 15:33:00, signed report "moved" 15:36:00), no Bluetooth and no replug. Left mat: `109`, already on the main Wi-Fi.
-- The live heart and breathing view streams on both mats within about a second of opening it (bed empty).
+- Home Assistant runs 0.11.0 (restart 2026-12-20 17:07, back 17:10). Each mat logged in again once by itself over TLS (right 17:09, left 17:10); stored nights unchanged (16 and 13, same minutes).
+- `119` installed through the update entity with the bed empty: right mat 17:14 to 17:15 (offer, 923,576 bytes in 10 s, verified and back over TLS at 17:15:06), left mat 17:16 to 17:18 (back 17:17:59). The left mat's type 5 debug upload after that reboot was kept (B2 closed).
+- Right mat on the main Wi-Fi since the encrypted move (2026-12-20 15:36); left mat already there. The live heart and breathing view streamed on both within about a second (bed empty, before `119`).
 
 **Waiting on the owner**
-1. The OK to install `119`, at the time, with the bed empty.
+1. The first night on `119` (both mats).
 2. The 2-minute daytime test of the live heart and breathing view with a pulse reading (reminder set for 2026-12-21 13:00).
 3. Score formula review on 2026-12-27 (B14, including Recovery treating missing breathing data as perfect).
 
 **Needs nights in the bed (nothing to build first)**
-- Snoring clip level and triggering (B1, B9, B10), awake push before getting up (B8), slow card updates while in bed (B22), the partner-signal rule letting go late (B5), heart-rate coverage on the right mat (B11), air loss when empty (B12), sitting up in bed shown as away on the left mat until it has `111` or later (B17), the first type 5 debug upload and a listened-to clip (B2, B3).
+- Snoring clip level and triggering (B1, B9, B10), awake push before getting up (B8), slow card updates while in bed (B22), the partner-signal rule letting go late (B5), heart-rate coverage on the right mat (B11), air loss when empty (B12), sitting up in bed shown as away (B17, both mats now have the `111` exit rule), a listened-to clip (B3).
 - Bed state sensor in the automations (Away / Awake in bed / Asleep), then the position test with live readings (flat, elbow, sitting, out of bed).
 
 **Needs nothing more (done)**
@@ -30,7 +30,7 @@ The short list: what is happening, what waits on the owner, what needs nights an
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
-Current: right `116` (main Wi-Fi since 2026-12-20 15:36), left `109`. Next: `119` on the right mat, then on the left after a clean night. `119` is emulator-tested only; its field gate is a night without a reboot or loss of coverage, presence correct, and one encrypted Wi-Fi change confirmed. Test a rollback to an unreachable hub with a spare mat, never by isolating a mat in use.
+Current: `119` on both mats since 2026-12-20 (right 17:15, left 17:18). Its field gate is a night without a reboot or loss of coverage, presence correct, and one encrypted Wi-Fi change confirmed. Test a rollback to an unreachable hub with a spare mat, never by isolating a mat in use.
 
 ### Previous field measurements
 
@@ -77,7 +77,6 @@ Open bugs (tracked here; give a new one the next number, and move a fixed one to
 | # | Bug | Found | Effect | Lives in | State |
 |---|---|---|---|---|---|
 | B1 | Snoring clips are recorded far too quietly (`CLIP_SHIFT` 8 was sized for the thump of getting into bed) | 2026-12-18 | The first real clip peaks at 0.1 % of the range; nothing recognisable | Firmware | Fix built: `110` (`CLIP_SHIFT` 5), shipped as a recipe in 0.10.8, on the right mat since 2026-12-18 12:35. First night (2026-12-19): no clip, the right mat flagged no snoring. The left mat's `109` clip (`peak` 52 at `mic_rms` about 452) says `shift` 5 would still peak near 1.3 % of full scale; `shift` 3 would give about 5 % and still fit the loudest minutes seen. Open until a real clip from `110` (or `111`, same level) is measured |
-| B2 | The hub acknowledged and dropped the mat's type 5 debug upload, sent right after a reboot | 2026-12-15 | A firmware crash showed as a reboot with no cause | Hub | Fixed in 0.10.8 (the last five are kept as files). Stays listed until one has been seen arriving on the reference bed |
 | B3 | Clips played at their raw level and carried no loudness figure | 2026-12-18 | A quiet clip sounded like silence; judging a clip needed a manual decode | Hub | Fixed in 0.10.8 (louder playback; `peak`, `rms`, `clipped_pct`, `shift` per clip). On the reference bed the 2026-12-18 clip now lists `peak` 29 and `rms` 7.1, equal to the manual decode. Stays listed until someone has listened to a real clip |
 | B4 | Right mat on `109` sent no awake push after its bed-entry asleep push, so no asleep push at the real onset | 2026-12-18 | `Likely asleep` and `Asleep` came from the hub's fallback, 15 min after onset instead of 1 and 10 | Firmware or the mat's own classifier (unknown) | Did not repeat: on `110` (2026-12-19) the right mat sent awake 2 min after its bed-entry asleep push and asleep at the report onset (02:09; `Likely asleep` 1 min, `Asleep` 10.6 min after). Watch one more night, then close |
 | B5 | The partner-signal rule lets go late: 22 min after the sleeper was back on their own mat, and `Asleep` another 22 min later | 2026-12-17 | `Asleep` 44 min late; projector off about 35 min late | Hub (`dual_mat_fusion.py`, live rule) | Open. Causes known: the breathing-rate limit drops out on a weakly loaded mat, and after its first 10 min a mat only delivers rows every 30 min. Next after the `110` night; replay on stored nights first. 2026-12-19: the rule did not start on either mat |
