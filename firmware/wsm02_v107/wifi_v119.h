@@ -1,8 +1,8 @@
-/* WSM02 v118: Wi-Fi commit and rollback that never lose a working network. Included by admin_v112.h.
+/* WSM02 v119: Wi-Fi commit and rollback that never lose a working network. Included by admin_v112.h.
  *
  * What changed against 116:
  *  - The stock saver (0x562D6) and the stock slot helpers (0x56144 put, 0x5601C delete) are not called any more.
- *    They read the table (item 0x126) again and write an all-zero table when that read fails. 118 changes the table
+ *    They read the table (item 0x126) again and write an all-zero table when that read fails. 119 changes the table
  *    it has already read and checked, writes it, reads it back and compares, and only then touches the single
  *    items (9, 0xA, 0x1B, and 0x18, the cached key of item 9) the stock join falls back to.
  *  - A move is never undone by deleting a slot. A new network that failed is demoted (priorities 1 and 2 swap),
@@ -20,21 +20,21 @@
  * replaced in place, bit 1: Bluetooth move), 11 priority that slot had, 12 ssid (32), 44 fingerprint, 48 backup
  * slot (0x6C), 156 backup IP (16). */
 enum {
-    V118_STAMP_ITEM = 0x1F5,
-    V118_STAMP_BYTES = 12,
-    V118_PSK_AT = 0x21C,
-    V118_PSK_BYTES = 0x50,
-    V118_IP_AT = 0x3AC,
-    V118_R_FP = 44,
-    V118_R_SLOT = 48,
-    V118_R_IP = 48 + V115_SLOT_BYTES,
-    V118_OLD_BACKUP = 44 /* 116 record: the backup slot and its IP start here, there is no fingerprint */
+    V119_STAMP_ITEM = 0x1F5,
+    V119_STAMP_BYTES = 12,
+    V119_PSK_AT = 0x21C,
+    V119_PSK_BYTES = 0x50,
+    V119_IP_AT = 0x3AC,
+    V119_R_FP = 44,
+    V119_R_SLOT = 48,
+    V119_R_IP = 48 + V115_SLOT_BYTES,
+    V119_OLD_BACKUP = 44 /* 116 record: the backup slot and its IP start here, there is no fingerprint */
 };
-#define V118_STAMP_MAGIC 0x31534159u /* 'Y','A','S','1' */
-#define V118_OLD_MAGIC 0x31465759u   /* 'Y','W','F','1': a trial armed by 116 */
+#define V119_STAMP_MAGIC 0x31534159u /* 'Y','A','S','1' */
+#define V119_OLD_MAGIC 0x31465759u   /* 'Y','W','F','1': a trial armed by 116 */
 
 /* Writes buf to item and reads it back into chk: 0 only when flash holds exactly buf. */
-V112_FN static int v118_wr(uint32_t item, const void *buf, uint32_t len, uint8_t *chk) {
+V112_FN static int v119_wr(uint32_t item, const void *buf, uint32_t len, uint8_t *chk) {
     return (CALL_DB_SET(item, buf, len) == 0 && CALL_DB_GET(item, chk, len) == 0 &&
             v115_same((const uint8_t *)buf, chk, len) != 0u)
                ? 0
@@ -42,20 +42,20 @@ V112_FN static int v118_wr(uint32_t item, const void *buf, uint32_t len, uint8_t
 }
 
 /* Erases the trial record and reads it back: 0 only when it is gone. Tried twice. */
-V112_FN static int v118_clear(uint8_t *r, uint8_t *chk) {
+V112_FN static int v119_clear(uint8_t *r, uint8_t *chk) {
     v115_zero(r, V115_TRIAL_BYTES);
-    return (v118_wr(V115_TRIAL_ITEM, r, V115_TRIAL_BYTES, chk) == 0 || v118_wr(V115_TRIAL_ITEM, r, V115_TRIAL_BYTES, chk) == 0) ? 0 : -1;
+    return (v119_wr(V115_TRIAL_ITEM, r, V115_TRIAL_BYTES, chk) == 0 || v119_wr(V115_TRIAL_ITEM, r, V115_TRIAL_BYTES, chk) == 0) ? 0 : -1;
 }
 
 /* Loads the stored stamps once per boot. The stock read says 3 for an item that does not exist (first installation:
  * nothing to remember) and another code when it cannot read an item that does. 0 when the history is known;
  * -1 when it is not, and then no operation may be consumed: saving a stamp now could replace the other
  * operation's stored time with a smaller one. */
-V112_FN static int v118_stamps(volatile yow_state_t *st) {
+V112_FN static int v119_stamps(volatile yow_state_t *st) {
     uint32_t b[3];
     if (st->wf_pad[0] == 0u) {
-        int rc = CALL_DB_GET(V118_STAMP_ITEM, b, V118_STAMP_BYTES);
-        if (rc == 0 && b[0] == V118_STAMP_MAGIC) {
+        int rc = CALL_DB_GET(V119_STAMP_ITEM, b, V119_STAMP_BYTES);
+        if (rc == 0 && b[0] == V119_STAMP_MAGIC) {
             if (b[1] > st->wf_ts) {
                 st->wf_ts = b[1];
             }
@@ -70,21 +70,21 @@ V112_FN static int v118_stamps(volatile yow_state_t *st) {
     return st->wf_pad[0] != 0u ? 0 : -1;
 }
 
-V112_FN static int v118_stamp_save(volatile yow_state_t *st) {
+V112_FN static int v119_stamp_save(volatile yow_state_t *st) {
     uint32_t b[3];
     uint32_t c[3];
-    if (v118_stamps(st) != 0) {
+    if (v119_stamps(st) != 0) {
         return -1;
     }
-    b[0] = V118_STAMP_MAGIC;
+    b[0] = V119_STAMP_MAGIC;
     b[1] = st->wf_ts;
     b[2] = st->rk_ts;
-    return v118_wr(V118_STAMP_ITEM, b, V118_STAMP_BYTES, (uint8_t *)c);
+    return v119_wr(V119_STAMP_ITEM, b, V119_STAMP_BYTES, (uint8_t *)c);
 }
 
 /* Fingerprint of a slot's ssid and password (a slot and the cfg block share the layout): the low 32 bits of
  * SipHash-2-4 under a zero key. It tells slots apart, it protects nothing. 0 for a slot without a valid ssid. */
-V112_FN static uint32_t v118_fp(const uint8_t *c) {
+V112_FN static uint32_t v119_fp(const uint8_t *c) {
     uint8_t m[2 + 32 + 64];
     uint8_t k[16];
     uint32_t sl = v104_rd_u32(c + 0x20);
@@ -107,18 +107,18 @@ V112_FN static uint32_t v118_fp(const uint8_t *c) {
 }
 
 /* Slot n of table t gets slot content and IP; its cached WPA key goes (it belongs to the old password). */
-V112_FN static void v118_set(uint8_t *t, uint32_t n, const uint8_t *slot, const uint8_t *ip) {
+V112_FN static void v119_set(uint8_t *t, uint32_t n, const uint8_t *slot, const uint8_t *ip) {
     for (uint32_t i = 0; i < V115_SLOT_BYTES; i++) {
         t[n * V115_SLOT_BYTES + i] = slot[i];
     }
     for (uint32_t i = 0; i < 16u; i++) {
-        t[V118_IP_AT + n * 16u + i] = ip[i];
+        t[V119_IP_AT + n * 16u + i] = ip[i];
     }
-    v115_zero(t + V118_PSK_AT + n * V118_PSK_BYTES, V118_PSK_BYTES);
+    v115_zero(t + V119_PSK_AT + n * V119_PSK_BYTES, V119_PSK_BYTES);
 }
 
 /* The stock put (0x56144) on the table in memory: slot n becomes priority 1, the ones ahead of it move down. */
-V112_FN static void v118_put(uint8_t *t, uint32_t n, const uint8_t *slot, const uint8_t *ip) {
+V112_FN static void v119_put(uint8_t *t, uint32_t n, const uint8_t *slot, const uint8_t *ip) {
     uint8_t old = t[V115_PRIO_AT + n];
     if (old == 0u) {
         for (uint32_t i = 0; i < (uint32_t)V115_SLOTS; i++) {
@@ -128,7 +128,7 @@ V112_FN static void v118_put(uint8_t *t, uint32_t n, const uint8_t *slot, const 
         }
         old++;
     }
-    v118_set(t, n, slot, ip);
+    v119_set(t, n, slot, ip);
     for (uint32_t j = 0; j < (uint32_t)V115_SLOTS; j++) {
         uint8_t *p = t + V115_PRIO_AT + j;
         if (j != n && *p != 0u && *p < old) {
@@ -139,7 +139,7 @@ V112_FN static void v118_put(uint8_t *t, uint32_t n, const uint8_t *slot, const 
 }
 
 /* Where the stock put would store a network: its own slot, else an empty one, else the lowest priority. */
-V112_FN static uint32_t v118_pick(const uint8_t *t, int same) {
+V112_FN static uint32_t v119_pick(const uint8_t *t, int same) {
     if (same >= 0) {
         return (uint32_t)same;
     }
@@ -157,18 +157,18 @@ V112_FN static uint32_t v118_pick(const uint8_t *t, int same) {
 
 /* Item 9 (the single stock config the join falls back to) and item 0xA (its IP) follow the priority 1 slot; the
  * cached key of item 9 (0x18) is erased because it belongs to the old config. */
-V112_FN static void v118_mirror(const uint8_t *t) {
+V112_FN static void v119_mirror(const uint8_t *t) {
     int first = v115_find(t, 0, 0u);
     if (first >= 0) {
-        CALL_V118_ERASE(0x18u);
+        CALL_V119_ERASE(0x18u);
         CALL_DB_SET(9u, t + (uint32_t)first * V115_SLOT_BYTES, V115_SLOT_BYTES);
-        CALL_DB_SET(0xAu, t + V118_IP_AT + (uint32_t)first * 16u, 16u);
+        CALL_DB_SET(0xAu, t + V119_IP_AT + (uint32_t)first * 16u, 16u);
     }
 }
 
 /* Commit a tested network (cfg) into table t, which the caller has just read. 0 when flash holds it, else
  * V112_RK_WRITE. Nothing is deleted and nothing is written before the trial record is armed and verified. */
-V112_FN static int v118_commit(uint8_t *cfg, uint8_t *t, uint32_t ts, uint32_t ble) {
+V112_FN static int v119_commit(uint8_t *cfg, uint8_t *t, uint32_t ts, uint32_t ble) {
     uint32_t w[V115_TRIAL_BYTES / 4u];
     uint8_t *r = (uint8_t *)w;
     uint32_t sl = v104_rd_u32(cfg + 0x20);
@@ -180,7 +180,7 @@ V112_FN static int v118_commit(uint8_t *cfg, uint8_t *t, uint32_t ts, uint32_t b
     if (v115_find(t, 0, 0u) >= 0 && sl - 1u < 32u &&
         !(CALL_DB_GET(V115_TRIAL_ITEM, r, V115_TRIAL_BYTES) == 0 && w[0] == V115_TRIAL_MAGIC)) {
         int same = v115_find(t, cfg, sl);
-        uint32_t n = v118_pick(t, same);
+        uint32_t n = v119_pick(t, same);
         v115_zero(r, V115_TRIAL_BYTES);
         w[0] = V115_TRIAL_MAGIC;
         w[1] = ts;
@@ -189,28 +189,28 @@ V112_FN static int v118_commit(uint8_t *cfg, uint8_t *t, uint32_t ts, uint32_t b
         for (uint32_t i = 0; i < sl; i++) {
             r[12u + i] = cfg[i];
         }
-        w[V118_R_FP / 4u] = v118_fp(cfg);
+        w[V119_R_FP / 4u] = v119_fp(cfg);
         if (same >= 0) {
             r[10] |= 1u;
             r[11] = t[V115_PRIO_AT + (uint32_t)same];
             for (uint32_t i = 0; i < V115_SLOT_BYTES; i++) {
-                r[V118_R_SLOT + i] = t[(uint32_t)same * V115_SLOT_BYTES + i];
+                r[V119_R_SLOT + i] = t[(uint32_t)same * V115_SLOT_BYTES + i];
             }
             for (uint32_t i = 0; i < 16u; i++) {
-                r[V118_R_IP + i] = t[V118_IP_AT + (uint32_t)same * 16u + i];
+                r[V119_R_IP + i] = t[V119_IP_AT + (uint32_t)same * 16u + i];
             }
         }
-        if (v118_wr(V115_TRIAL_ITEM, r, V115_TRIAL_BYTES, chk) == 0) {
-            v118_put(t, n, cfg, cfg + 0xAD);
+        if (v119_wr(V115_TRIAL_ITEM, r, V115_TRIAL_BYTES, chk) == 0) {
+            v119_put(t, n, cfg, cfg + 0xAD);
             if (CALL_DB_SET(V115_TABLE_ITEM, t, V115_TABLE_BYTES) == 0) {
                 /* Written. If the read back below fails or differs, the outcome is open, not failed: the trial
                  * stays armed and the end of the next sync (settle) reads the table and reports what it holds. */
                 rc = 0;
                 if (CALL_DB_GET(V115_TABLE_ITEM, chk, V115_TABLE_BYTES) == 0 && v115_same(t, chk, V115_TABLE_BYTES) != 0u) {
-                    v118_mirror(t);
+                    v119_mirror(t);
                     CALL_DB_SET(0x1Bu, cfg + 0x100, 4u);
                 }
-            } else if (v118_clear(r, chk) != 0) {
+            } else if (v119_clear(r, chk) != 0) {
                 rc = 0; /* nothing was written, but the record would not go: settle reports it */
             }
         }
@@ -239,7 +239,7 @@ V112_FN void yow_v116_ble_save(uint8_t *cfg, uint8_t *out) {
         }
     } else if (CALL_DB_GET(V115_TABLE_ITEM, table, V115_TABLE_BYTES) == 0) {
         uint32_t stamp = (CALL_TICK() & 0x3fffffffu) | 0x80000000u;
-        if (v118_commit(cfg, table, stamp, 1u) == 0) {
+        if (v119_commit(cfg, table, stamp, 1u) == 0) {
             v104_wr_u32(out + 0x48, stamp);
             out[0x45] = 0u;
         }
@@ -248,9 +248,10 @@ V112_FN void yow_v116_ble_save(uint8_t *cfg, uint8_t *out) {
     CALL_FREE(table);
 }
 
-/* 0 = no trial, 1 = sync again (Wi-Fi released), 2 = trial still running. hc_pad[0] is set once a successful sync
- * decided the trial for good but its record could not be erased: from then on a failing sync only retries the
- * erase and can never roll the finished change back. */
+/* 0 = no trial, 1 = sync again (Wi-Fi released), 2 = trial still running. hc_fin holds the outcome of a trial that
+ * is decided (connectivity proven, or rolled back) while its record could not be erased yet, hc_stamp the
+ * correlation stamp of its request: from then on a sync only retries the erase, never decides again, and the
+ * outcome is reported with that stamp once the erase is confirmed (or the record reads as gone). */
 V112_FN static int v115_settle(volatile yow_state_t *st, int sync_rc) {
     uint32_t w[V115_TRIAL_BYTES / 4u];
     uint8_t *r = (uint8_t *)w;
@@ -259,10 +260,11 @@ V112_FN static int v115_settle(volatile yow_state_t *st, int sync_rc) {
     if (g != 0 && g != 3) { /* a record that cannot be read may be armed: wait */
         return 2;
     }
-    if (g == 3 || (w[0] != V115_TRIAL_MAGIC && w[0] != V118_OLD_MAGIC)) { /* no record (a cleared one reads as zeros) */
-        if (st->hc_pad[0] != 0u) { /* the erase did land although it could not be read back: the success is final now */
-            st->hc_pad[0] = 0u;
-            v115_note(st, V112_RK_OK, 0u, 0u, st->wf_ts);
+    if (g == 3 || (w[0] != V115_TRIAL_MAGIC && w[0] != V119_OLD_MAGIC)) { /* no record (a cleared one reads as zeros) */
+        if (st->hc_fin != 0u) { /* the erase did land although it could not be read back: the outcome is final now */
+            uint8_t fin = st->hc_fin;
+            st->hc_fin = 0u;
+            v115_note(st, fin, 0u, 0u, st->hc_stamp);
         }
         return 0;
     }
@@ -273,22 +275,26 @@ V112_FN static int v115_settle(volatile yow_state_t *st, int sync_rc) {
         uint32_t sl = r[9];
         int idx = (sl - 1u < 32u) ? v115_find(t, r + 12, sl) : -1;
         int first = v115_find(t, 0, 0u);
-        if (w[0] == V118_OLD_MAGIC) {
+        if (w[0] == V119_OLD_MAGIC) {
             /* An armed 116 trial (168 bytes): same meaning, no fingerprint. What the table holds under that name is
              * what 116 committed, so it becomes the fingerprint, and the backup moves to its place in the new layout. */
             for (uint32_t i = V115_SLOT_BYTES + 16u; i > 0u; i--) {
-                r[V118_R_SLOT + i - 1u] = r[V118_OLD_BACKUP + i - 1u];
+                r[V119_R_SLOT + i - 1u] = r[V119_OLD_BACKUP + i - 1u];
             }
-            w[V118_R_FP / 4u] = idx >= 0 ? v118_fp(t + (uint32_t)idx * V115_SLOT_BYTES) : 0u;
+            w[V119_R_FP / 4u] = idx >= 0 ? v119_fp(t + (uint32_t)idx * V115_SLOT_BYTES) : 0u;
             r[11] = 1u; /* 116 only kept a backup for the network in use */
+            if ((w[1] & 0x80000000u) != 0u) {
+                r[10] |= 2u; /* 116 stamps a Bluetooth move with the top bit set (a hub proof time never has it) */
+            }
             w[0] = V115_TRIAL_MAGIC;
         }
         uint8_t code = V112_RK_OK;
         uint8_t fix = 0u;
         uint8_t wait = 0u;
-        if (st->hc_pad[0] != 0u) {
-            /* decided: connectivity was proven, only the erase is left */
-        } else if (idx < 0 || v118_fp(t + (uint32_t)idx * V115_SLOT_BYTES) != w[V118_R_FP / 4u]) {
+        if (st->hc_fin != 0u) {
+            /* decided earlier in this boot: only the erase and the report are left */
+            code = st->hc_fin;
+        } else if (idx < 0 || v119_fp(t + (uint32_t)idx * V115_SLOT_BYTES) != w[V119_R_FP / 4u]) {
             code = V112_RK_WRITE; /* the table never took the change: nothing to undo */
         } else if (first != idx) {
             code = V115_WF_LOST;
@@ -314,7 +320,7 @@ V112_FN static int v115_settle(volatile yow_state_t *st, int sync_rc) {
                     uint8_t now = pr[idx];
                     uint8_t po = r[11];
                     if ((r[10] & 2u) == 0u) {
-                        v118_set(t, (uint32_t)idx, r + V118_R_SLOT, r + V118_R_IP);
+                        v119_set(t, (uint32_t)idx, r + V119_R_SLOT, r + V119_R_IP);
                         changed = 1u;
                     }
                     if (now == 1u && po > 1u) {
@@ -337,16 +343,18 @@ V112_FN static int v115_settle(volatile yow_state_t *st, int sync_rc) {
                     }
                 }
             }
-            if (changed == 0u || v118_wr(V115_TABLE_ITEM, t, V115_TABLE_BYTES, chk) == 0) {
-                v118_mirror(t);
-                uint32_t ts = w[1];
+            if (changed == 0u || v119_wr(V115_TABLE_ITEM, t, V115_TABLE_BYTES, chk) == 0) {
+                v119_mirror(t);
                 uint8_t retry = (changed != 0u && code == V115_WF_HUB) ? 1u : 0u;
-                if (v118_clear(r, chk) == 0) {
-                    st->hc_pad[0] = 0u;
+                uint32_t ts = w[1];
+                if (st->hc_fin == 0u) {
+                    st->hc_fin = code; /* decided: kept, with the original stamp, until the erase is confirmed */
+                    st->hc_stamp = ts;
+                }
+                if (v119_clear(r, chk) == 0) {
+                    st->hc_fin = 0u;
                     v115_note(st, code, 0u, 0u, ts);
                     rc = 0;
-                } else if (code == V112_RK_OK) {
-                    st->hc_pad[0] = 1u; /* no success is announced while the old record could still roll it back */
                 }
                 if (retry != 0u) {
                     CALL_V115_RELEASE();
