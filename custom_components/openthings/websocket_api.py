@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -69,11 +70,14 @@ from .onboarding import (
 from .rekey import RekeyError
 from .support_report import NEW_ISSUE_URL, REPORT_LOG, build_support_report, install_report_log
 from .wifi_change import (
-    BLE_WAKE_WAIT_S,
-    WAKE_HINT,
+    BLE_STEP_WAIT_S,
     WifiChangeError,
+    WAKE_HINT,
     WifiChangeManager,
+    async_reach_mat,
     clear_wake,
+    good_proxy,
+    note_good_proxy,
     wake_for_bluetooth,
 )
 
@@ -544,27 +548,54 @@ async def ws_ble_scan_wifi(
     if not kl:
         connection.send_error(msg["id"], "missing_kl_secret", "kl_secret is required for Wi-Fi scan")
         return
-    wait_seconds = 120
     mac = normalize_mac(msg["mac"]) if msg["mac"] else ""
-    if mac and hub is not None and mac in hub.devices:
-        # A set-up mat only listens on Bluetooth after the `ble` command (or a power cycle).
-        wake_for_bluetooth(hub, mac)
-        wait_seconds = BLE_WAKE_WAIT_S
     try:
-        res = await async_scan_wifi(
-            hass,
-            msg["address"],
-            kl,
-            wait_seconds=wait_seconds,
-            preferred_source=msg["preferred_source"],
-        )
-        if mac and hub is not None:
-            clear_wake(hub, mac)
+        if mac and hub is not None and mac in hub.devices:
+            res = await _scan_after_wake(hass, hub, mac, msg["address"], kl, msg["preferred_source"])
+        else:
+            res = await async_scan_wifi(
+                hass, msg["address"], kl, wait_seconds=120, preferred_source=msg["preferred_source"]
+            )
+        note_good_proxy(msg["address"], res.get("source"))
         connection.send_result(msg["id"], res)
+    except WifiChangeError as err:
+        connection.send_error(msg["id"], err.code, " ".join(part for part in (err.message, err.hint) if part))
     except TimeoutError:
-        connection.send_error(msg["id"], "ble_timeout", WAKE_HINT)
+        connection.send_error(msg["id"], "ble_timeout", "No Bluetooth signal from the mat. " + WAKE_HINT)
     except Exception as exc:  # noqa: BLE001
         connection.send_error(msg["id"], "ble_failed", str(exc))
+
+
+async def _scan_after_wake(
+    hass: HomeAssistant, hub: Any, mac: str, address: str, kl: str, preferred_source: str
+) -> dict[str, Any]:
+    """Wake a set-up mat's Bluetooth (it only listens after the `ble` command), then scan through its best proxy."""
+    asked_at = time.monotonic()
+    wake_for_bluetooth(hub, mac)
+
+    async def step(source: str, min_seen: float, reach: Any) -> dict[str, Any]:
+        return await async_scan_wifi(
+            hass,
+            address,
+            kl,
+            wait_seconds=BLE_STEP_WAIT_S,
+            preferred_source=source,
+            min_seen_time=min_seen,
+            guard=reach.mark_connected,
+        )
+
+    try:
+        return await async_reach_mat(
+            hass,
+            hub,
+            mac,
+            address,
+            step,
+            asked_at=asked_at,
+            known_good=preferred_source or good_proxy(address),
+        )
+    finally:
+        clear_wake(hub, mac)
 
 
 @websocket_api.require_admin

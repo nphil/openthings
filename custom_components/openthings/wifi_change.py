@@ -16,9 +16,16 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .ble_ota import async_change_wifi
+from .ble_ota import (
+    BleAuthRejectedError,
+    BleAuthRequiredError,
+    BleChannelNotFoundError,
+    async_change_wifi,
+    async_wait_fresh_advert,
+)
 from .calibration import OP_BLE_WAKE
 from .const import BLE_UDP_WAKE_MIN_FIRMWARE, MODEL_WSM02, normalize_mac
 from .onboarding import _format_owner_host, classify_onboarding_error
@@ -42,10 +49,17 @@ WAKE_LABEL_INSTANT = (
     "3 seconds and plug it back in"
 )
 WAKE_HINT = (
-    "The mat did not turn on Bluetooth within 5 minutes. Unplug the mat's power for 3 seconds, "
-    "plug it back in and try again within a minute. Keep it within a few metres of a Home "
-    "Assistant Bluetooth adapter or proxy."
+    "Unplug the mat's power for 3 seconds, plug it back in and try again within a minute. "
+    "Keep it within a few metres of a Home Assistant Bluetooth adapter or proxy."
 )
+CONNECT_HINT = (
+    "Move the mat closer to a Home Assistant Bluetooth adapter or proxy, or unplug the mat's power "
+    "for 3 seconds and plug it back in, then try again within a minute."
+)
+BLE_CONNECT_TRIES = 3  # connects per job (each wakes the mat again) within BLE_WAKE_WAIT_S
+BLE_STEP_WAIT_S = 15  # once a fresh advertisement is seen, how long one connect may wait for it
+WEAK_RSSI_DBM = -75
+GOOD_PROXY_MEMORY_S = 600.0  # a scan's proxy is preferred for the join that follows within this time
 
 
 def can_wake_instantly(hub: Any, mac: str) -> bool:
@@ -140,6 +154,168 @@ def _scrub(text: str, password: str) -> str:
     return text.replace(password, "[removed]") if len(password) >= 4 else text
 
 
+# Proxy that carried the last good Bluetooth session per mat: {BLE address: (source, monotonic time)}.
+_GOOD_PROXY: dict[str, tuple[str, float]] = {}
+
+
+def note_good_proxy(address: str, source: Any) -> None:
+    """Remember the proxy a Bluetooth session worked through; the next step prefers it."""
+    if source:
+        _GOOD_PROXY[address.strip().upper()] = (str(source).upper(), time.monotonic())
+
+
+def good_proxy(address: str) -> str:
+    source, at = _GOOD_PROXY.get(address.strip().upper(), ("", 0.0))
+    return source if time.monotonic() - at <= GOOD_PROXY_MEMORY_S else ""
+
+
+def _span(seconds: float) -> str:
+    """Whole seconds in words: "46 seconds", "2 minutes 5 seconds"."""
+    total = max(1, round(seconds))
+    minutes, secs = divmod(total, 60)
+    if not minutes:
+        return f"{secs} second{'s' if secs != 1 else ''}"
+    text = f"{minutes} minute{'s' if minutes != 1 else ''}"
+    return f"{text} {secs} second{'s' if secs != 1 else ''}" if secs else text
+
+
+class BleReach:
+    """What a Bluetooth step tells the reach loop: `connected` once the mat is connected and logged in."""
+
+    def __init__(self) -> None:
+        self.connected = False
+
+    def mark_connected(self) -> None:
+        self.connected = True
+
+
+async def async_reach_mat(
+    hass: Any,
+    hub: Any,
+    mac: str,
+    ble_address: str,
+    step: Callable[[str, float, BleReach], Awaitable[Any]],
+    *,
+    asked_at: float,
+    budget_s: float = BLE_WAKE_WAIT_S,
+    known_good: str = "",
+    tries: int = BLE_CONNECT_TRIES,
+    progress: Callable[[str], None] | None = None,
+    secret: str = "",
+) -> Any:
+    """Run a Bluetooth `step` once the mat is really listening, retrying after a failed connect.
+
+    The caller has already asked the mat to wake at monotonic time `asked_at`. An
+    advertisement older than that proves nothing (the mat may have stopped listening since),
+    so each try waits for one seen after the wake request, connects through the proxy with
+    the best recent signal (a proxy that just worked is kept unless another is clearly
+    stronger) and, when the connect fails, asks the mat to wake again and waits for the next
+    fresh advertisement. `step(source, min_seen_time, reach)` does the work over Bluetooth and
+    calls `reach.mark_connected()` as soon as the mat is connected and logged in: from then
+    on a failure is the step's own and is never retried.
+
+    Raises WifiChangeError with the step that failed, how long it waited and the next step.
+    `secret` (the Wi-Fi password) is taken out of anything logged.
+    """
+    deadline = asked_at + budget_s
+    min_seen = asked_at
+    best_rssi: int | None = None
+    connects = 0
+    for attempt in range(1, tries + 1):
+        remaining = deadline - time.monotonic()
+        try:
+            adv = await async_wait_fresh_advert(
+                hass, ble_address, min_seen, max(0.0, remaining), known_good
+            )
+        except TimeoutError:
+            waited = time.monotonic() - asked_at
+            if connects:
+                message = (
+                    f"The mat stopped answering. Home Assistant saw it but could not connect "
+                    f"({connects} {'try' if connects == 1 else 'tries'}), and it sent no Bluetooth "
+                    f"signal again for the rest of {_span(waited)}."
+                )
+            else:
+                message = (
+                    f"The mat did not answer the wake request: no Bluetooth signal from it in "
+                    f"{_span(waited)}."
+                )
+            raise WifiChangeError("ble_timeout", message, WAKE_HINT) from None
+        rssi = adv.get("rssi")
+        if rssi is not None:
+            best_rssi = rssi if best_rssi is None else max(best_rssi, rssi)
+        _LOGGER.info(
+            "Wi-Fi change for mat %s: connecting through source=%s rssi=%s (%d fresh candidates, try %d of %d)",
+            mac,
+            adv.get("source"),
+            rssi,
+            adv.get("candidates", 1),
+            attempt,
+            tries,
+        )
+        if progress is not None:
+            progress(
+                "Connecting to the mat over Bluetooth"
+                + (f" (try {attempt} of {tries})" if attempt > 1 else "")
+            )
+        reach = BleReach()
+        try:
+            return await step(str(adv.get("source") or ""), min_seen, reach)
+        except (WifiChangeError, asyncio.CancelledError):
+            raise
+        except BleChannelNotFoundError:
+            raise  # a hardware difference: another try cannot help
+        except (BleAuthRejectedError, BleAuthRequiredError, RuntimeError) as err:
+            if isinstance(err, (BleAuthRejectedError, BleAuthRequiredError)) or "mutual auth" in str(err).lower():
+                waited = time.monotonic() - asked_at
+                if isinstance(err, BleAuthRequiredError):
+                    raise WifiChangeError(
+                        "auth_required",
+                        f"The mat answered after {_span(waited)} but still asks for a Withings account key that OpenThings does not have.",
+                        "Run the Setup Wizard for this mat again.",
+                    ) from err
+                raise WifiChangeError(
+                    "auth_rejected",
+                    f"The mat answered after {_span(waited)} but rejected the Bluetooth login: OpenThings holds a different key.",
+                    "Run the Setup Wizard for this mat again.",
+                ) from err
+            failure: Exception = err
+        except Exception as err:  # noqa: BLE001
+            failure = err
+        if reach.connected:
+            raise failure
+        connects += 1
+        _LOGGER.warning(
+            "Wi-Fi change for mat %s: connect try %d of %d failed via source=%s: %s",
+            mac,
+            attempt,
+            tries,
+            adv.get("source"),
+            _scrub(str(failure), secret),
+        )
+        if attempt == tries or time.monotonic() >= deadline:
+            waited = time.monotonic() - asked_at
+            signal = ""
+            if best_rssi is not None:
+                weak = " (weak)" if best_rssi <= WEAK_RSSI_DBM else ""
+                signal = f" The best signal was {best_rssi} dBm{weak}."
+            raise WifiChangeError(
+                "ble_connect_failed",
+                f"Home Assistant saw the mat's Bluetooth signal but could not connect through any "
+                f"adapter or proxy ({connects} {'try' if connects == 1 else 'tries'} in {_span(waited)}).{signal}",
+                CONNECT_HINT,
+            ) from failure
+        # Ask again: the mat's listening window may have closed while the connect was failing.
+        min_seen = time.monotonic()
+        wake_for_bluetooth(hub, mac)
+        if progress is not None:
+            progress(
+                f"The connection failed; waking the mat again (try {attempt + 1} of {tries}). "
+                "It usually answers within about 10 seconds"
+            )
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 @dataclass
 class WifiChangeJob:
     """What the card shows about one Wi-Fi change. Holds no network name and no password."""
@@ -224,16 +400,24 @@ class WifiChangeManager:
         job = WifiChangeJob(mac=norm, stage="waking", label=WAKE_LABEL)
         job.deadline_at = time.time() + BLE_WAKE_WAIT_S
         self._jobs[norm] = job
+        asked_at = time.monotonic()
         if wake_for_bluetooth(hub, norm):
             job.label = WAKE_LABEL_INSTANT
         _LOGGER.info("Wi-Fi change for mat %s started", norm)
         self._tasks[norm] = self.hass.async_create_task(
-            self._run(job, hub, dev, ssid, password, preferred_source)
+            self._run(job, hub, dev, ssid, password, preferred_source, asked_at)
         )
         return job.to_public_dict()
 
     async def _run(
-        self, job: WifiChangeJob, hub: Any, dev: Any, ssid: str, password: str, preferred_source: str
+        self,
+        job: WifiChangeJob,
+        hub: Any,
+        dev: Any,
+        ssid: str,
+        password: str,
+        preferred_source: str,
+        asked_at: float,
     ) -> None:
         def guard() -> None:
             clear_wake(hub, job.mac)
@@ -248,16 +432,37 @@ class WifiChangeManager:
             job.deadline_at = None
 
         try:
-            res = await async_change_wifi(
+            def progress(label: str) -> None:
+                job.stage, job.label = "waking", label
+
+            async def step(source: str, min_seen: float, reach: BleReach) -> dict[str, Any]:
+                def on_connected() -> None:
+                    reach.mark_connected()
+                    guard()
+
+                return await async_change_wifi(
+                    self.hass,
+                    dev.ble_mac,
+                    dev.kl_secret,
+                    ssid,
+                    password,
+                    owner_host_for=lambda transport: _format_owner_host(hub, transport),
+                    guard=on_connected,
+                    wait_seconds=BLE_STEP_WAIT_S,
+                    preferred_source=source,
+                    min_seen_time=min_seen,
+                )
+
+            res = await async_reach_mat(
                 self.hass,
+                hub,
+                job.mac,
                 dev.ble_mac,
-                dev.kl_secret,
-                ssid,
-                password,
-                owner_host_for=lambda transport: _format_owner_host(hub, transport),
-                guard=guard,
-                wait_seconds=BLE_WAKE_WAIT_S,
-                preferred_source=preferred_source,
+                step,
+                asked_at=asked_at,
+                known_good=preferred_source or good_proxy(dev.ble_mac),
+                progress=progress,
+                secret=password,
             )
             if not res.get("saved"):
                 reason, hint = _JOIN_FAILURES.get(
@@ -293,12 +498,21 @@ class WifiChangeManager:
             self._fail(job, "cancelled", "The Wi-Fi change was stopped.", "")
             raise
         except Exception as exc:  # noqa: BLE001
-            code, message, _advice = classify_onboarding_error(exc, "changing the Wi-Fi")
+            code, message, _advice = classify_onboarding_error(exc, "the Wi-Fi change")
             hint = {
-                "ble_timeout": WAKE_HINT,
                 "auth_required": "Run the Setup Wizard for this mat again.",
                 "auth_rejected": "OpenThings does not hold this mat's current key. Run the Setup Wizard for this mat again.",
             }.get(code, "Try again. If it keeps failing, copy the report and open an issue.")
+            if code == "ble_timeout":
+                # Only reached once the mat was connected: the link dropped mid-change.
+                message = (
+                    f"Home Assistant connected to the mat, but the Bluetooth link dropped "
+                    f"{_span(time.monotonic() - asked_at)} after the request, before the mat confirmed the change."
+                )
+                hint = (
+                    "The mat may still have switched network: wait 3 minutes and check whether it appears "
+                    "again. If not, try again."
+                )
             self._fail(job, code, _scrub(message, password), hint)
 
     @staticmethod

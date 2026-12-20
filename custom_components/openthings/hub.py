@@ -341,6 +341,9 @@ class OpenThingsHub:
         device_configs: list[dict[str, Any]] | None = None,
     ) -> None:
         self.hass = hass
+        # What the config entry looked like when this hub was built, minus stored Bluetooth keys;
+        # the entry's update listener reloads only when the new entry differs from it.
+        self.config_fingerprint = ""
         self.lan_host = lan_host.strip() or "127.0.0.1"
         self.tls_port = int(tls_port)
         self.http_port = int(http_port)

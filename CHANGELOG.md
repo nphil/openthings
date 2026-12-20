@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Change Wi-Fi no longer gives up on a stale Bluetooth signal.** A join after a scan used the scan's cached advertisement (up to 25 s old) through the same weak proxy and failed 46 s after the click while a stronger proxy existed. The join and the scan now connect only on an advertisement seen after they asked the mat to wake, through the proxy with the best recent signal (the scan's proxy is kept when nearly as strong), and a failed connect wakes the mat again and retries, up to 3 connects within 5 minutes.
+- **Honest Change Wi-Fi errors.** The message says which step failed (no answer to the wake, could not connect through any proxy, login rejected, the mat refused the network), how long it really waited and what to do next, without repeating itself. The button reads "Join network" and the panel says "The mat restarts by itself to switch networks."
+- **A confirmed Bluetooth key no longer reloads the integration.** Saving it used to make every OpenThings entity, including the bed sensors, unavailable for about 30 seconds. The entry's update listener now reloads only when something other than a device's stored Bluetooth key changed.
+
 ## 0.10.15
 
 ### Safety

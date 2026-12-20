@@ -625,3 +625,62 @@ def test_any_report_resets_the_unanswered_count(tmp_path: Path, monkeypatch: pyt
     _upload(hub, _report(MAT, 3, ts))  # a retryable failure still proves the mat is alive
     assert all(hub.rekey.header_for(dev, True) for _ in range(5))
     assert hub.rekey.status(MAT)["state"] == "pending"
+
+
+# --- saving a confirmed key must not reload the integration (B28) --------------------------------------
+
+
+def _entry_hass(devices: list[dict[str, Any]]) -> tuple[Any, Any, list[str]]:
+    from custom_components.openthings import reload_fingerprint
+
+    reloads: list[str] = []
+
+    async def reload(entry_id: str) -> None:
+        reloads.append(entry_id)
+
+    hub = SimpleNamespace(devices={MAT: SimpleNamespace(kl_secret=OLD_KEY)}, config_fingerprint="")
+    entry = SimpleNamespace(
+        entry_id="e1", runtime_data=hub, data={"lan_host": "ha.example"}, options={"devices": devices}
+    )
+    hub.config_fingerprint = reload_fingerprint({**entry.data, **entry.options})
+    hass = SimpleNamespace(config_entries=SimpleNamespace(async_reload=reload))
+    return hass, entry, reloads
+
+
+def test_a_new_bluetooth_key_in_the_entry_does_not_reload_the_integration() -> None:
+    from custom_components.openthings import _async_update_listener
+
+    cfg = {"mac": MAT, "name": "Mat", "kl_secret": OLD_KEY}
+    hass, entry, reloads = _entry_hass([cfg])
+    entry.options = {"devices": [{**cfg, "kl_secret": "cd" * 16}]}
+    asyncio.run(_async_update_listener(hass, entry))
+    assert reloads == [], "every entity would be unavailable for half a minute"
+    assert entry.runtime_data.devices[MAT].kl_secret == "cd" * 16, "the running hub still gets the key"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"name": "Renamed"}, {"bed_id": "bed2"}, {"mac": "aa:bb:cc:00:00:09"}],
+)
+def test_any_other_change_to_the_entry_still_reloads(change: dict[str, Any]) -> None:
+    from custom_components.openthings import _async_update_listener
+
+    cfg = {"mac": MAT, "name": "Mat", "kl_secret": OLD_KEY}
+    hass, entry, reloads = _entry_hass([cfg])
+    entry.options = {"devices": [{**cfg, **change, "kl_secret": "cd" * 16}]}
+    asyncio.run(_async_update_listener(hass, entry))
+    assert reloads == ["e1"]
+
+    hass, entry, reloads = _entry_hass([cfg])
+    entry.options = {"devices": [cfg, {"mac": PARTNER, "kl_secret": OLD_KEY}]}
+    asyncio.run(_async_update_listener(hass, entry))
+    assert reloads == ["e1"], "a new mat needs the reload"
+
+
+def test_the_fingerprint_ignores_only_the_bluetooth_keys() -> None:
+    from custom_components.openthings import reload_fingerprint
+
+    a = {"lan_host": "x", "devices": [{"mac": MAT, "secret": "s", "kl_secret": "k1"}]}
+    assert reload_fingerprint(a) == reload_fingerprint({**a, "devices": [{"mac": MAT, "secret": "s", "kl_secret": "k2"}]})
+    assert reload_fingerprint(a) != reload_fingerprint({**a, "devices": [{"mac": MAT, "secret": "t", "kl_secret": "k1"}]})
+    assert reload_fingerprint(a) != reload_fingerprint({**a, "lan_host": "y"})

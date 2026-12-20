@@ -73,6 +73,20 @@ def _unwrap(fn: Any) -> Any:
     return fn
 
 
+@pytest.fixture(autouse=True)
+def _fresh_advert(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """The mat's Bluetooth is heard at once, through one proxy. Records every wait for one."""
+    waits: list[dict[str, Any]] = []
+
+    async def fake_wait(_hass, address, min_seen_time, timeout, known_good=""):
+        waits.append({"address": address, "min_seen": min_seen_time, "timeout": timeout, "known_good": known_good})
+        return {"source": "PROXY1", "rssi": -60, "seen": time.monotonic(), "candidates": 1}
+
+    monkeypatch.setattr(wifi_change, "async_wait_fresh_advert", fake_wait)
+    wifi_change._GOOD_PROXY.clear()
+    return waits
+
+
 @pytest.fixture
 def ble_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
     """Replace the Bluetooth step; records what it was asked to do."""
@@ -459,7 +473,10 @@ def test_nothing_is_written_to_the_mat_when_the_guard_refuses(monkeypatch: pytes
 # --- waking the mat's Bluetooth ------------------------------------------------------------------
 
 
-def test_change_wakes_the_mat_and_waits_long_enough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_change_wakes_the_mat_and_waits_long_enough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fresh_advert: list[dict[str, Any]]
+) -> None:
+    waits = _fresh_advert
     """A set-up mat listens on Bluetooth only after the `ble` command: the job asks for it at the
     mat's next check-in, waits minutes rather than seconds, and drops the request once connected."""
     hub = _hub(tmp_path)
@@ -489,7 +506,9 @@ def test_change_wakes_the_mat_and_waits_long_enough(tmp_path: Path, monkeypatch:
 
     asyncio.run(go())
     assert seen["pending_before"] == "ble" and seen["header"] == "ble"
-    assert seen["wait"] == wifi_change.BLE_WAKE_WAIT_S >= 240
+    assert wifi_change.BLE_WAKE_WAIT_S >= 240
+    assert seen["wait"] == wifi_change.BLE_STEP_WAIT_S, "a fresh advertisement is already there: one short wait"
+    assert waits and waits[0]["timeout"] > 240, "the wait for the mat's signal gets the whole budget"
     assert seen["stage_before"] == "waking"
     assert seen["pending_after"] is None and seen["stage_after"] == "joining"
 
@@ -497,10 +516,10 @@ def test_change_wakes_the_mat_and_waits_long_enough(tmp_path: Path, monkeypatch:
 def test_a_mat_that_never_wakes_gets_the_power_cycle_advice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hub = _hub(tmp_path)
 
-    async def never(*_a, **_kw):
+    async def silent(*_a, **_kw):
         raise TimeoutError("No connectable BLE advertisement seen for AA:BB:CC:00:10:01")
 
-    monkeypatch.setattr(wifi_change, "async_change_wifi", never)
+    monkeypatch.setattr(wifi_change, "async_wait_fresh_advert", silent)
     mgr = wifi_change.WifiChangeManager(_Hass(hub))
 
     async def go() -> dict[str, Any]:
@@ -509,7 +528,9 @@ def test_a_mat_that_never_wakes_gets_the_power_cycle_advice(tmp_path: Path, monk
 
     status = asyncio.run(go())
     assert status["state"] == "failed" and status["error_code"] == "ble_timeout"
+    assert "did not answer the wake request" in status["error"] and "second" in status["error"]
     assert "Unplug the mat's power for 3 seconds" in status["hint"]
+    assert status["hint"] not in status["error"] and status["error"] not in status["hint"]
     assert "Enable BLE Mode" not in status["hint"]
 
 
@@ -519,23 +540,295 @@ def test_scan_wakes_the_mat_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     hub = _hub(tmp_path)
     seen: dict[str, Any] = {}
 
-    async def fake_scan(_hass, address, _kl, *, wait_seconds, preferred_source=""):
+    async def fake_scan(_hass, address, _kl, *, wait_seconds, preferred_source="", min_seen_time=0.0, guard=None):
         seen["pending"], seen["wait"], seen["address"] = hub.get_pending_command(MAT_A), wait_seconds, address
-        return {"ok": True, "current_ssid": "Old", "networks": [{"ssid": "Home", "rssi": -50}]}
+        seen["source"], seen["min_seen"] = preferred_source, min_seen_time
+        guard()
+        return {"ok": True, "current_ssid": "Old", "networks": [{"ssid": "Home", "rssi": -50}], "source": "PROXY1"}
 
     monkeypatch.setattr(websocket_api, "async_scan_wifi", fake_scan)
     conn = _Conn()
     msg = {"id": 1, "type": "openthings/ble_scan_wifi", "address": BLE_A, "mac": MAT_A, "kl_secret": "", "preferred_source": ""}
     asyncio.run(_unwrap(websocket_api.ws_ble_scan_wifi)(_Hass(hub), conn, msg))
     assert conn.out[0][0] == "result" and conn.out[0][1]["networks"][0]["ssid"] == "Home"
-    assert seen == {"pending": "ble", "wait": wifi_change.BLE_WAKE_WAIT_S, "address": BLE_A}
+    assert seen["pending"] == "ble" and seen["address"] == BLE_A
+    assert seen["wait"] == wifi_change.BLE_STEP_WAIT_S and seen["source"] == "PROXY1"
+    assert seen["min_seen"] > 0, "only an advertisement seen after the wake request counts"
     assert hub.get_pending_command(MAT_A) is None  # reached: the request is dropped
+    assert wifi_change.good_proxy(BLE_A) == "PROXY1", "the join that follows prefers the proxy that worked"
 
-    async def never(*_a, **_kw):
+    async def silent(*_a, **_kw):
         raise TimeoutError("No connectable BLE advertisement seen")
 
-    monkeypatch.setattr(websocket_api, "async_scan_wifi", never)
+    monkeypatch.setattr(wifi_change, "async_wait_fresh_advert", silent)
     conn = _Conn()
     asyncio.run(_unwrap(websocket_api.ws_ble_scan_wifi)(_Hass(hub), conn, msg))
     assert conn.out[0][0] == "error" and conn.out[0][1] == "ble_timeout"
     assert "Unplug the mat's power for 3 seconds" in conn.out[0][2]
+
+
+# --- a fresh advertisement, the best proxy, retries and honest errors (the 19 December failure) -------
+
+
+def _scanner(source: str, rssi: int, seen: float, addr: str = BLE_A) -> Any:
+    return SimpleNamespace(
+        scanner=SimpleNamespace(source=source, discovered_device_timestamps={addr: seen}),
+        advertisement=SimpleNamespace(rssi=rssi),
+        ble_device=SimpleNamespace(name="mat", address=addr),
+    )
+
+
+def _fake_bluetooth(monkeypatch: pytest.MonkeyPatch, scanners: list[Any]) -> None:
+    from custom_components.openthings import ble_ota
+
+    monkeypatch.setattr(
+        ble_ota,
+        "bluetooth",
+        SimpleNamespace(
+            async_scanner_devices_by_address=lambda _h, _a, connectable=True: list(scanners),
+            async_last_service_info=lambda _h, _a, connectable=True: None,
+        ),
+    )
+
+
+def test_an_advertisement_older_than_the_wake_request_is_never_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scan's own advertisement (seen seconds before the join) says nothing about now."""
+    from custom_components.openthings import ble_ota
+
+    now = time.monotonic()
+    scanners = [_scanner("WEAK", -81, now - 18)]
+    _fake_bluetooth(monkeypatch, scanners)
+    asked = now
+
+    async def go() -> dict[str, Any]:
+        with pytest.raises(TimeoutError):
+            await ble_ota.async_wait_fresh_advert(object(), BLE_A, asked, 0.3)
+        scanners.append(_scanner("WEAK", -80, time.monotonic()))  # the mat answers the wake
+        return await ble_ota.async_wait_fresh_advert(object(), BLE_A, asked, 3.0)
+
+    got = asyncio.run(go())
+    assert got["source"] == "WEAK" and got["seen"] >= asked
+
+
+def test_the_proxy_with_the_best_recent_signal_is_picked(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_components.openthings import ble_ota
+
+    now = time.monotonic()
+    _fake_bluetooth(monkeypatch, [_scanner("WEAK", -81, now), _scanner("NEAR", -62, now), _scanner("OLD", -40, now - 60)])
+    got = asyncio.run(ble_ota.async_wait_fresh_advert(object(), BLE_A, now - 1, 2.0))
+    assert got["source"] == "NEAR" and got["rssi"] == -62
+    assert got["candidates"] == 2, "the stronger but stale advertisement is not a candidate"
+
+
+def test_a_proxy_that_just_worked_is_kept_unless_another_is_much_stronger() -> None:
+    from custom_components.openthings.ble_ota import pick_proxy
+
+    adverts = [{"source": "A", "rssi": -70}, {"source": "B", "rssi": -65}]
+    assert pick_proxy(adverts, "A")["source"] == "A", "within the margin: reuse the scan's proxy"
+    assert pick_proxy(adverts, "a")["source"] == "A"
+    far = [{"source": "A", "rssi": -81}, {"source": "B", "rssi": -62}]
+    assert pick_proxy(far, "A")["source"] == "B", "much stronger elsewhere: switch"
+    assert pick_proxy(far, "GONE")["source"] == "B"
+    assert pick_proxy([], "A") is None
+
+
+def test_the_join_asks_for_an_advertisement_seen_after_it_started_and_hands_the_proxy_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fresh_advert: list[dict[str, Any]]
+) -> None:
+    hub = _hub(tmp_path)
+    got: dict[str, Any] = {}
+
+    async def fake(_hass, _addr, _kl, _ssid, _pw, *, guard=None, preferred_source="", min_seen_time=0.0, **_kw):
+        got["source"], got["min_seen"] = preferred_source, min_seen_time
+        guard()
+        return {"ok": True, "saved": True}
+
+    monkeypatch.setattr(wifi_change, "async_change_wifi", fake)
+    monkeypatch.setattr(wifi_change, "CHECKIN_WAIT_S", 0.05)
+    monkeypatch.setattr(wifi_change, "CHECKIN_POLL_S", 0.01)
+    wifi_change.note_good_proxy(BLE_A, "scanproxy")
+    before = time.monotonic()
+
+    async def go() -> None:
+        mgr = wifi_change.WifiChangeManager(_Hass(hub))
+        await mgr.async_start(hub, MAT_A, "Home", PASSWORD)
+        await _finish(mgr, MAT_A)
+
+    asyncio.run(go())
+    assert _fresh_advert[0]["min_seen"] >= before, "nothing seen before the job asked for the wake counts"
+    assert _fresh_advert[0]["known_good"] == "SCANPROXY"
+    assert got["source"] == "PROXY1" and got["min_seen"] == _fresh_advert[0]["min_seen"]
+
+
+def _reach(
+    hub: Any, step: Any, monkeypatch: pytest.MonkeyPatch, *, wakes: list[float] | None = None, **kw: Any
+) -> Any:
+    wake_log = wakes if wakes is not None else []
+    monkeypatch.setattr(wifi_change, "wake_for_bluetooth", lambda _h, _m: wake_log.append(time.monotonic()) or True)
+
+    async def go() -> Any:
+        return await wifi_change.async_reach_mat(
+            object(), hub, MAT_A, BLE_A, step, asked_at=time.monotonic(), **kw
+        )
+
+    return asyncio.run(go())
+
+
+def test_a_failed_connect_wakes_the_mat_again_and_waits_for_a_newer_advertisement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fresh_advert: list[dict[str, Any]]
+) -> None:
+    hub = _hub(tmp_path)
+    calls: list[float] = []
+    wakes: list[float] = []
+
+    async def step(source: str, min_seen: float, reach: Any) -> str:
+        calls.append(min_seen)
+        if len(calls) < 3:
+            raise RuntimeError("Bluetooth connection to AA failed: connect timeout")
+        reach.mark_connected()
+        return "joined"
+
+    assert _reach(hub, step, monkeypatch, wakes=wakes) == "joined"
+    assert len(calls) == 3 and len(wakes) == 2, "each failed connect sends a new wake"
+    assert calls[0] < calls[1] < calls[2], "each retry needs an advertisement newer than the last failure"
+    assert [w["min_seen"] for w in _fresh_advert] == calls
+
+
+def test_after_three_failed_connects_the_error_says_what_failed_for_how_long_and_what_to_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fresh_advert: list[dict[str, Any]]
+) -> None:
+    hub = _hub(tmp_path)
+    tries: list[str] = []
+
+    async def step(source: str, min_seen: float, reach: Any) -> None:
+        tries.append(source)
+        raise RuntimeError("Bluetooth connection to AA failed: connect timeout")
+
+    async def weak(*_a, **_kw):
+        return {"source": "PROXY1", "rssi": -81, "candidates": 1}
+
+    monkeypatch.setattr(wifi_change, "async_wait_fresh_advert", weak)
+    with pytest.raises(wifi_change.WifiChangeError) as err:
+        _reach(hub, step, monkeypatch)
+    assert len(tries) == wifi_change.BLE_CONNECT_TRIES == 3
+    assert err.value.code == "ble_connect_failed"
+    assert "could not connect" in err.value.message and "3 tries" in err.value.message
+    assert "-81 dBm (weak)" in err.value.message and "second" in err.value.message
+    assert "closer" in err.value.hint
+    assert err.value.hint not in err.value.message
+
+
+def test_a_mat_that_goes_quiet_after_a_failed_connect_is_reported_as_such(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub = _hub(tmp_path)
+    waits = iter([{"source": "P", "rssi": -60, "candidates": 1}])
+
+    async def one_then_silence(*_a, **_kw):
+        try:
+            return next(waits)
+        except StopIteration:
+            raise TimeoutError("none") from None
+
+    async def step(source: str, min_seen: float, reach: Any) -> None:
+        raise RuntimeError("Bluetooth connection to AA failed: x")
+
+    monkeypatch.setattr(wifi_change, "async_wait_fresh_advert", one_then_silence)
+    with pytest.raises(wifi_change.WifiChangeError) as err:
+        _reach(hub, step, monkeypatch)
+    assert err.value.code == "ble_timeout"
+    assert "1 try" in err.value.message and "could not connect" in err.value.message
+
+
+def test_a_rejected_login_is_reported_at_once_and_not_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_components.openthings.ble_ota import BleAuthRejectedError
+
+    hub = _hub(tmp_path)
+    tries: list[str] = []
+
+    async def step(source: str, min_seen: float, reach: Any) -> None:
+        tries.append(source)
+        raise BleAuthRejectedError(BLE_A, "rejected")
+
+    with pytest.raises(wifi_change.WifiChangeError) as err:
+        _reach(hub, step, monkeypatch)
+    assert len(tries) == 1 and err.value.code == "auth_rejected"
+    assert "rejected the Bluetooth login" in err.value.message and "Setup Wizard" in err.value.hint
+
+
+def test_a_failure_after_the_mat_is_connected_is_not_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once connected the change may already be under way: a second write could repeat it."""
+    hub = _hub(tmp_path)
+    tries: list[str] = []
+
+    async def step(source: str, min_seen: float, reach: Any) -> None:
+        tries.append(source)
+        reach.mark_connected()
+        raise TimeoutError("no reply to the join")
+
+    with pytest.raises(TimeoutError):
+        _reach(hub, step, monkeypatch)
+    assert len(tries) == 1
+
+
+def test_a_link_that_drops_mid_change_says_the_mat_may_have_moved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub = _hub(tmp_path)
+
+    async def fake(_hass, _a, _k, _s, _p, *, guard=None, **_kw):
+        guard()
+        raise TimeoutError("no reply to the join")
+
+    monkeypatch.setattr(wifi_change, "async_change_wifi", fake)
+
+    async def go() -> dict[str, Any]:
+        mgr = wifi_change.WifiChangeManager(_Hass(hub))
+        await mgr.async_start(hub, MAT_A, "Home", PASSWORD)
+        return await _finish(mgr, MAT_A)
+
+    status = asyncio.run(go())
+    assert status["error_code"] == "ble_timeout"
+    assert "connected to the mat, but the Bluetooth link dropped" in status["error"]
+    assert "wait 3 minutes" in status["hint"]
+    assert "Unplug" not in status["hint"]
+
+
+def test_the_wait_text_counts_the_real_time() -> None:
+    assert wifi_change._span(46) == "46 seconds"
+    assert wifi_change._span(1) == "1 second"
+    assert wifi_change._span(125) == "2 minutes 5 seconds"
+    assert wifi_change._span(300) == "5 minutes"
+
+
+def test_the_scan_proxy_is_remembered_for_a_while_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    wifi_change._GOOD_PROXY.clear()
+    wifi_change.note_good_proxy(BLE_A.lower(), "px")
+    assert wifi_change.good_proxy(BLE_A) == "PX"
+    real = time.monotonic
+    monkeypatch.setattr(wifi_change.time, "monotonic", lambda: real() + wifi_change.GOOD_PROXY_MEMORY_S + 1)
+    assert wifi_change.good_proxy(BLE_A) == ""
+
+
+def test_the_connect_step_gets_the_freshness_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_components.openthings import ble_ota
+
+    seen: dict[str, Any] = {}
+
+    async def connect(_hass, _addr, _kl, wait_seconds, preferred_source, **kw):
+        seen.update(wait=wait_seconds, source=preferred_source, **kw)
+        raise RuntimeError("stop here")
+
+    async def teardown(_client: Any) -> None:
+        return None
+
+    monkeypatch.setattr(ble_ota, "_connect_and_auth", connect)
+    monkeypatch.setattr(ble_ota, "async_safe_teardown", teardown)
+    with pytest.raises(RuntimeError):
+        asyncio.run(
+            ble_ota.async_change_wifi(
+                object(), BLE_A, "ab" * 16, "Home", PASSWORD,  # type: ignore[arg-type]
+                owner_host_for=lambda _t: "x", preferred_source="P", min_seen_time=123.0,
+            )
+        )
+    assert seen == {"wait": 120, "source": "P", "min_seen_time": 123.0}
