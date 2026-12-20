@@ -607,3 +607,85 @@ def test_native_backup_beyond_the_retention_limit_is_reported(tmp_path: Path, mo
     assert res["nights_beyond_retention"] == 3
     assert any(f"newest {MAX_STORED_NIGHTS}" in w for w in res["warnings"])
     assert len(hub.devices[mac].engine.nights) == MAX_STORED_NIGHTS
+
+
+# ---------------------------------------------------------------------------
+# Native restore keeps distinct sessions distinct (round 3, H1)
+# ---------------------------------------------------------------------------
+
+
+def _night_and_nap_backup() -> tuple[bytes, list[tuple[int, int, int]]]:
+    """A backup of a 7 h night and the nap 37 min after it, and (start, end, sleep min) of each."""
+    from custom_components.openthings.sleep_engine import SleepEngine
+    from custom_components.openthings.storage import build_sleep_export
+    from test_sleep_engine import _feed, _morning_nap_rows, _sleep_min
+
+    src = SleepEngine()
+    rows, _break_ts, _nap_ts = _morning_nap_rows(1797000000, 37, 118)
+    _feed(src, rows)
+    ids = src._ordered_night_ids()
+    assert len(ids) == 2
+    raw = [src.nights[i].to_dict() for i in reversed(ids)]
+    data, _ctype, _name = build_sleep_export(
+        device_meta={"mac": "aa:bb:cc:dd:ee:66", "name": "Mat", "model": 63},
+        nights_overview=src.get_overview(nights=10)["nights"],
+        nights_raw=raw,
+        fmt="zip",
+    )
+    return data, [(src.nights[i].start_ts, src.nights[i].end_ts, _sleep_min(src.nights[i])) for i in ids]
+
+
+def test_restoring_a_night_and_its_nap_gives_back_both_sessions_in_either_mode(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from custom_components.openthings.sleep_engine import SleepEngine
+    from test_sleep_engine import _sleep_min
+
+    data, expected = _night_and_nap_backup()
+    for overwrite in (False, True):
+        hass, hub, mac, ent_reg, dev_reg = _build_hass_for_importer(tmp_path / str(overwrite))
+        _stub_ha_and_recorder(monkeypatch, ent_reg, dev_reg)
+        res = asyncio.run(
+            imp_mod.async_import_from_export_bytes(hass, mac=mac, data=data, overwrite_existing=overwrite)
+        )
+        assert res["nights_merged"] == 2 and res["nights_skipped_existing"] == 0
+        assert res["nights_beyond_retention"] == 0
+        engine = hub.devices[mac].engine
+        for eng in (engine, _roundtrip(engine)):
+            got = [(n.start_ts, n.end_ts, _sleep_min(n)) for n in map(eng.nights.get, eng._ordered_night_ids())]
+            assert got == expected, f"overwrite={overwrite}"
+            assert all(n.completed and not n.in_progress for n in eng.nights.values())
+
+
+def test_a_restore_only_conflicts_with_what_was_on_the_mat_before(tmp_path: Path, monkeypatch: Any) -> None:
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession
+    from test_sleep_engine import _sleep_min
+
+    data, expected = _night_and_nap_backup()
+    (night_start, night_end, _m), (nap_start, _e, _n) = expected
+
+    def mat_with_local_night(sub: str) -> tuple[Any, Any, str]:
+        hass, hub, mac, ent_reg, dev_reg = _build_hass_for_importer(tmp_path / sub)
+        _stub_ha_and_recorder(monkeypatch, ent_reg, dev_reg)
+        # The mat already holds a night of its own across the backup's night.
+        mine = NightSession(
+            night_id="mine", start_ts=night_start + 600, end_ts=night_end - 600, completed=True,
+            samples={t: MinuteSample(t=t, stage=2, hr=55.0) for t in range(night_start + 600, night_end - 600, 60)},
+        )
+        hub.devices[mac].engine.nights["mine"] = mine
+        return hass, hub, mac
+
+    hass, hub, mac = mat_with_local_night("keep")
+    res = asyncio.run(imp_mod.async_import_from_export_bytes(hass, mac=mac, data=data, overwrite_existing=False))
+    eng = hub.devices[mac].engine
+    # The backup's night collides with the local one and is skipped; the nap does not.
+    assert res["nights_merged"] == 1 and res["nights_skipped_existing"] == 1
+    assert sorted(n.start_ts for n in eng.nights.values()) == [night_start + 600, nap_start]
+    assert eng.nights["mine"].start_ts == night_start + 600
+
+    hass, hub, mac = mat_with_local_night("replace")
+    res = asyncio.run(imp_mod.async_import_from_export_bytes(hass, mac=mac, data=data, overwrite_existing=True))
+    eng = hub.devices[mac].engine
+    assert res["nights_merged"] == 2 and res["nights_skipped_existing"] == 0
+    assert "mine" not in eng.nights
+    assert sorted((n.start_ts, _sleep_min(n)) for n in eng.nights.values()) == [(expected[0][0], 350), (expected[1][0], 118)]

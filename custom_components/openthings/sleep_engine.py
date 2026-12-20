@@ -1306,7 +1306,9 @@ class SleepEngine:
                 return n
         return None
 
-    def _ensure_night_for_ts(self, epoch: int, force_new: bool = False) -> NightSession:
+    def _ensure_night_for_ts(
+        self, epoch: int, force_new: bool = False, *, prune: bool = True
+    ) -> NightSession:
         if not force_new:
             for nid in reversed(self._ordered_night_ids()):
                 n = self.nights[nid]
@@ -1329,7 +1331,8 @@ class SleepEngine:
         # A delayed upload of an old minute must not become the live night.
         if epoch >= self.last_presence_ts - NEW_NIGHT_GAP_S:
             self._active_night_id = night_id
-        self._prune_nights()
+        if prune:
+            self._prune_nights()
         return night
 
     def _recompute_night(self, night: NightSession) -> None:
@@ -1785,7 +1788,9 @@ class SleepEngine:
 
             if self._beyond_retention(ts):
                 continue
-            night = self._ensure_night_for_ts(ts)
+            # Retention is applied once the whole batch is in (below): a night created here
+            # must not evict one that this same batch has already touched.
+            night = self._ensure_night_for_ts(ts, prune=False)
             night.samples[ts] = sample
             self._apply_row_presence(ts, sample.stage, night)
             touched.add(night.night_id)
@@ -1793,6 +1798,7 @@ class SleepEngine:
 
         for nid in touched:
             self._recompute_night(self.nights[nid])
+        self._prune_nights()
 
         self._finalize_stale_nights(max(latest_ts, self.last_presence_ts, self.last_idle_ts))
         self._merge_overnight_splits()
@@ -1879,7 +1885,7 @@ class SleepEngine:
                 else:
                     if self._beyond_retention(ts):
                         continue
-                    night = self._ensure_night_for_ts(ts)
+                    night = self._ensure_night_for_ts(ts, prune=False)
 
                 existing = night.samples.get(ts)
                 sample = existing if existing is not None else MinuteSample(t=ts, live_only=1)
@@ -1898,6 +1904,7 @@ class SleepEngine:
 
         for nid in touched:
             self._recompute_night(self.nights[nid])
+        self._prune_nights()
         self._finalize_stale_nights(max(self.last_presence_ts, self.last_idle_ts))
         self._merge_overnight_splits()
         self._split_nap_breaks()
@@ -2143,6 +2150,79 @@ class SleepEngine:
             self._prune_nights()
             self._bump_rev()
         return merged
+
+    def restore_native_nights(
+        self,
+        restored: list[NightSession],
+        *,
+        overwrite_existing: bool = False,
+    ) -> tuple[int, int]:
+        """Put back nights from an OpenThings backup, each as the session it was.
+
+        Unlike ``merge_imported_nights`` (cloud summaries, matched loosely by time), a
+        backup's sessions are distinct on purpose: a night and the nap 37 minutes after
+        it are two sessions. A session conflicts only with a night that was here before
+        the restore, never with another session of the same backup. A conflict is the same
+        night id or overlapping minutes. It is skipped, or with ``overwrite_existing``
+        it replaces that night (a night in bed right now is never replaced).
+
+        Returns ``(restored count, skipped because of a conflict)``. Retention is applied
+        once, after every session is in.
+        """
+        before = dict(self.nights)
+        done: list[NightSession] = []
+        skipped = 0
+        for src in sorted(restored, key=lambda n: (n.start_ts, n.night_id)):
+            if src.start_ts <= 0 or src.end_ts < src.start_ts:
+                skipped += 1
+                continue
+            conflicts = [
+                nid
+                for nid, cur in before.items()
+                if nid in self.nights
+                and (nid == src.night_id or (src.start_ts <= cur.end_ts and src.end_ts >= cur.start_ts))
+            ]
+            if conflicts:
+                if not overwrite_existing or (self.in_bed and self._active_night_id in conflicts):
+                    skipped += 1
+                    continue
+                for nid in conflicts:
+                    self.nights.pop(nid, None)
+                    if self._active_night_id == nid:
+                        self._active_night_id = None
+
+            base_id = src.night_id or time.strftime("%Y-%m-%d_%H%M", time.localtime(src.start_ts))
+            nid = base_id
+            suffix = 1
+            while nid in self.nights:
+                nid = f"{base_id}_{suffix}"
+                suffix += 1
+            activity_id = src.activity_id
+            if activity_id is not None and any(n.activity_id == activity_id for n in self.nights.values()):
+                self._next_activity_id += 1
+                activity_id = self._next_activity_id
+            clone = NightSession(
+                night_id=nid,
+                start_ts=src.start_ts,
+                end_ts=src.end_ts,
+                in_progress=False,
+                # A session that was still running when exported has ended by now.
+                completed=bool(src.completed or src.in_progress),
+                activity_id=activity_id,
+                samples=dict(src.samples),
+                activity_summary=dict(src.activity_summary),
+                night_events=dict(src.night_events),
+                withings_score=dict(src.withings_score),
+                recovery_score=dict(src.recovery_score),
+            )
+            self.nights[nid] = clone
+            done.append(clone)
+        for night in done:
+            self._recompute_night(night)
+        if done:
+            self._prune_nights()
+            self._bump_rev()
+        return len(done), skipped
 
     def empty_bed_reference(self) -> int | None:
         """Pressure of the bed with nobody on it, or None when none has been seen.
