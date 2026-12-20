@@ -1,6 +1,9 @@
 # Changelog
 
+## Unreleased
+
 ### Security
+- **`openthings.stage_wifi_ota` with a `firmware_path` now always needs `sha256`.** Without a file name the recommended or local image is still staged as before (a shipped build's digest is known to the hub).
 - **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
 - **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
 - **Firmware staging is strict.** `openthings.stage_wifi_ota` now accepts only a complete, checksummed WSM02 image of an OpenThings build (not the vendor image) whose SHA-256 is known: given by you, or a build Home Assistant ships a recipe for. A file with no digest, a truncated or modified file, or one for another device is refused.
