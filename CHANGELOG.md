@@ -4,14 +4,38 @@
 
 ### Security
 - **Firmware download secrets stay out of the log.** The staging, offer and transfer lines show a 4-character id instead of the download token or an address containing it.
-- **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
-- **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
-- **Firmware staging is strict.** `openthings.stage_wifi_ota` now accepts only a complete, checksummed WSM02 image of an OpenThings build (not the vendor image) whose SHA-256 is known: given by you, or a build Home Assistant ships a recipe for. A file with no digest, a truncated or modified file, or one for another device is refused.
-- **Snoring clip statistics are no longer in the normal log.** The line with duration, loudness and clipping per clip is written at debug level only.
 - **`openthings.stage_wifi_ota` with a `firmware_path` now always needs `sha256`.** Without a file name the recommended or local image is still staged as before (a shipped build's digest is known to the hub).
 
 ### Added
 - **Each mat's connection is visible.** `openthings/list_devices` and the diagnostics carry `last_secure` (true for TLS, false for plain HTTP, null before the first check-in), the support report's mat line says `connection TLS`, `plain HTTP` or `unknown`, and the "Session opened" log line ends in `tls=yes` or `tls=no`.
+
+### Fixed
+- **Hardware switches show the saved value and cannot double-send.** The card keeps one settings object per mat; a switch is locked while its change is saving, and an older refresh can no longer flip it back.
+- **A late reply never shows the wrong night or mat.** Replies are matched to the selection; the chart shows "Loading this night..." instead of another night.
+- **Mats that are not reporting say so.** A stale mat shows offline with its last-seen time and no vitals; a never-seen mat shows "Not seen yet". Imported history no longer counts as the mat having been seen, the bed and sleep stage sensors stay unknown for such a mat, heart and breathing rate expire when stale, and a mat out of bed reports no heart or breathing rate instead of last night's value.
+- **Irregular rhythm uses asleep minutes only** in the card (marks, peak and duration); a night with no asleep AFib data shows nothing instead of the raw maximum.
+- **Charts position by time and show gaps.** Gaps in the recording break the lines; the Snoring tab separates detected snoring, sound level and missing data, and the readout no longer calls a loud or missing minute snoring or quiet.
+- **Placement and calibration.** The empty-bed reference is the real empty-bed reading or unknown; calibration state belongs to one mat; a spot needs at least 5 live samples (the card needs 8 recent ones) and is never scored from a silent stream or a cached frame.
+- **A reordered live UDP packet is dropped** instead of being treated as a reboot of the mat.
+- **Scale and thermometer measurements are applied in time order**, and "last measurement" is separate from "last contact".
+- Fused heart-rate variability is part of the shared-bed current snapshot.
+- **The device list no longer claims OpenThings features for a mat on the vendor's own firmware** (live view, snoring clips and sleep push were offered for version 6201 too).
+
+### Changed
+- **Faster card refresh.** A refresh no longer recomputes a year of fused nights: the card gets the newest 14 nights with the current data and loads older ones separately (`get_sleep_history` with `skip`, only when `history_rev` changes). Fused nights are cached per revision and heavy work runs off the event loop. On a synthetic 365-night, two-mat dataset with detailed data a refresh went from about 2.6 s on the event loop to about 15 ms warm.
+- **Hydration is now a mass sensor in kg** (`Hydration mass`, device class weight). The old percent entity `{mac}_hydration` is removed from the registry on start; its statistics stay in the database under the old id.
+
+## 0.10.19
+
+Beta for testing on the reference bed: everything below is in; firmware 117 and the remaining card fixes follow in the next release.
+
+### Security
+- **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
+- **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
+- **Firmware staging is strict.** `openthings.stage_wifi_ota` now accepts only a complete, checksummed WSM02 image of an OpenThings build (not the vendor image) whose SHA-256 is known: given by you, or a build Home Assistant ships a recipe for. A file with no digest, a truncated or modified file, or one for another device is refused.
+- **Snoring clip statistics are no longer in the normal log.** The line with duration, loudness and clipping per clip is written at debug level only.
+
+### Added
 - **Cancel on "Checking the mat"**, with the seconds so far. Closing the wizard cancels the check on the server. Answers for a closed, re-opened or other-mat wizard are ignored.
 - **Support report:** a step-by-step record of the newest Bluetooth task (also while it is still running, with the last step and how long ago it was), the adapter type, the bleak, bleak-retry-connector and habluetooth versions, the BlueZ version, and the age of the service table. Snoring clip log lines are counted, not listed.
 
@@ -47,21 +71,9 @@
 - **Imported nights are kept.** Withings imports stored their numbers under names the sleep engine did not read, so an imported night showed zero stage minutes and one with only a total was deleted as empty. Imports now use the mat's own names, a night with only a total keeps that total (its stage scores are left out, not scored as zero), and nights saved the old way are converted at start.
 - **Restoring an OpenThings backup restores all of it.** It used to keep only the newest 60 nights and rebuild each from summary numbers, dropping minute events and activity ids. It now restores up to 365 nights as exported, refuses a file whose checksum does not match, and reports nights skipped because they overlap existing ones or fall beyond the 365-night limit.
 - **Snoring clips expire for removed mats and damaged files.** The hourly clean-up now covers every clip folder, including a mat you removed, deletes files it cannot read once they are older than 7 days, and removes empty folders.
-- **Hardware switches show the saved value and cannot double-send.** The card keeps one settings object per mat; a switch is locked while its change is saving, and an older refresh can no longer flip it back.
-- **A late reply never shows the wrong night or mat.** Replies are matched to the selection; the chart shows "Loading this night..." instead of another night.
-- **Mats that are not reporting say so.** A stale mat shows offline with its last-seen time and no vitals; a never-seen mat shows "Not seen yet". Imported history no longer counts as the mat having been seen, the bed and sleep stage sensors stay unknown for such a mat, heart and breathing rate expire when stale, and a mat out of bed reports no heart or breathing rate instead of last night's value.
-- **Irregular rhythm uses asleep minutes only** in the card (marks, peak and duration); a night with no asleep AFib data shows nothing instead of the raw maximum.
-- **Charts position by time and show gaps.** Gaps in the recording break the lines; the Snoring tab separates detected snoring, sound level and missing data, and the readout no longer calls a loud or missing minute snoring or quiet.
-- **Placement and calibration.** The empty-bed reference is the real empty-bed reading or unknown; calibration state belongs to one mat; a spot needs at least 5 live samples (the card needs 8 recent ones) and is never scored from a silent stream or a cached frame.
-- **A reordered live UDP packet is dropped** instead of being treated as a reboot of the mat.
-- **Scale and thermometer measurements are applied in time order**, and "last measurement" is separate from "last contact".
-- Fused heart-rate variability is part of the shared-bed current snapshot.
-- **The device list no longer claims OpenThings features for a mat on the vendor's own firmware** (live view, snoring clips and sleep push were offered for version 6201 too).
 
 ### Changed
 - The card demo (`tools/card_demo/serve.py`) has `--detail` for made-up detailed night data, and its page narrows with the browser window.
-- **Faster card refresh.** A refresh no longer recomputes a year of fused nights: the card gets the newest 14 nights with the current data and loads older ones separately (`get_sleep_history` with `skip`, only when `history_rev` changes). Fused nights are cached per revision and heavy work runs off the event loop. On a synthetic 365-night, two-mat dataset with detailed data a refresh went from about 2.6 s on the event loop to about 15 ms warm.
-- **Hydration is now a mass sensor in kg** (`Hydration mass`, device class weight). The old percent entity `{mac}_hydration` is removed from the registry on start; its statistics stay in the database under the old id.
 
 ### Docs
 - README rewritten in plain terms: what OpenThings does, supported hardware, the tested Bluetooth path (an ESPHome proxy; a local adapter is supported but less tested), requirements and installation.
