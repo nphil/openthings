@@ -38,6 +38,7 @@ PINNED_IMAGES = {
     "111": "e7c48c2546608f5b8b79b73350b139dd16e133dca1e0ca460b2086027416bce2",
     "112": "2dbe5aab0b2469105931d7acc2fc670c6934ac26733baffd3d75744e0cc7123f",
     "113": "afc890e1309b511da4d4c05ffacf6b24de6733fe2e29e15b3ed951b3bcac1469",
+    "114": "d03a054dce89963e6d0988ad671bb99bc869a66082ce165589aaa4a30052d754",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -2192,6 +2193,120 @@ class AdminV113Image(AdminV112Image):
         self.assertEqual([item for item, _ in self.db_sets], [0x79, self.ACCOUNT_DB])
         self.assertEqual(self.rd(am, OFF_RK_REP), b"\x08")
         self.assertEqual(self.login(am, self.OLD_KEY), 0)
+
+
+class AdminV114Image(AdminV113Image):
+    """114 heals the account table: the row to write is the one of the mat's user (item 0x48), inserted when missing."""
+
+    VARIANT = "114"
+    USER_ITEM = 0x48
+    OTHER_ID = b"\x09\x00\x00\x00"
+    OTHER_KEY = b"77" * 16
+    # 113 refused these tables; 114 heals them (tests below).
+    test_absent_or_unreachable_account_table_leaves_both_keys_unchanged = None
+    test_multiple_accounts_are_not_guessed_or_rewritten = None
+
+    @property
+    def uid(self):
+        return struct.unpack("<I", self.ROW_ID)[0]
+
+    def machine(self, *args, **kwargs):
+        am = super().machine(*args, **kwargs)
+        self.db[self.USER_ITEM] = struct.pack("<I", self.uid) + bytes(0x4E)
+        return am
+
+    def row(self, ident, key, tail=b"\x00\x00"):
+        return ident + key + tail
+
+    def prune(self, am, listed):
+        """The stock sync's account pruning (0x3201C..0x32060), run on the real getter and delete."""
+        u = am.uc
+        r4, sp = 0x20004000, B.STACK - 0x800
+        u.mem_write(r4, bytes(0x100))
+        for i, ident in enumerate(listed):
+            u.mem_write(r4 + 0x94 + 4 * i, struct.pack("<I", ident))
+        u.mem_write(sp + 0x1B8 + 12, struct.pack("<I", B.STOP | 1))
+        am.stub_return(0x8C28, lambda _uc: 0)
+        u.reg_write(UC_ARM_REG_SP, sp)
+        u.reg_write(UC_ARM_REG_R4, r4)
+        am.stop_addrs = {B.STOP}
+        u.emu_start(0x3201D, B.STOP, count=200000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_PC), B.STOP)
+
+    def test_a_missing_account_is_inserted_in_front_for_the_user_and_logs_in(self):
+        other = self.row(self.OTHER_ID, self.OTHER_KEY)
+        for name, table in (("no table", None), ("empty table", bytes(0x130)), ("stale row", other.ljust(0x130, b"\0"))):
+            with self.subTest(name):
+                am = self.machine()
+                self.db[0x79] = self.OLD_KEY + b"\0\0"
+                if table is not None:
+                    self.db[self.ACCOUNT_DB] = table
+                key = NEW_KEY.hex().encode()
+                self.apply(am)
+                self.assertEqual(self.rd(am, OFF_RK_REP), b"\x01")
+                self.assertEqual([item for item, _ in self.db_sets], [0x79, self.ACCOUNT_DB])
+                new = self.db[self.ACCOUNT_DB]
+                self.assertEqual(new[:0x26], self.row(self.ROW_ID, key))
+                if table is not None:
+                    self.assertEqual(new[0x26:], table[: 0x130 - 0x26], "older rows move down unchanged")
+                self.assertEqual(self.login(am, key), 0)
+
+    def test_the_users_row_is_updated_in_place_and_other_rows_are_untouched(self):
+        am = self.machine()
+        mine = self.row(self.ROW_ID, self.OLD_KEY, self.ROW_TAIL)
+        first = self.row(self.OTHER_ID, self.OTHER_KEY, b"\x12\x34")
+        last = self.row(b"\x0a\x00\x00\x00", b"55" * 16, b"\x56\x78")
+        before = self.db[self.ACCOUNT_DB] = (first + mine + last).ljust(0x130, b"\0")
+        key = NEW_KEY.hex().encode()
+        self.apply(am)
+        self.assertEqual(self.rd(am, OFF_RK_REP), b"\x01")
+        self.assertEqual(self.db_sets, [(0x79, key + b"\0\0"), (self.ACCOUNT_DB, before[:0x2A] + key + before[0x2A + 32 :])])
+        self.assertEqual(self.login(am, key), 0)
+        self.assertEqual(self.login(am, self.OTHER_KEY), 0, "the other accounts still log in")
+        self.assertNotEqual(self.login(am, self.OLD_KEY), 0)
+        self.db_sets.clear()
+        self.apply(am, ts=EPOCH_NOW + 1)
+        self.assertEqual(self.db_sets, [], "retrying the same key does not wear flash")
+
+    def test_without_a_user_nothing_is_written(self):
+        for item in (None, bytes(0x52)):
+            with self.subTest(item=item):
+                am = self.machine()
+                self.db[self.ACCOUNT_DB] = self.table()
+                if item is None:
+                    del self.db[self.USER_ITEM]
+                else:
+                    self.db[self.USER_ITEM] = item
+                self.apply(am)
+                self.assertEqual(self.rd(am, OFF_RK_REP), b"\x09")
+                self.assertEqual(self.db_sets, [])
+                self.assertEqual(self.login(am, self.OLD_KEY), 0)
+
+    def test_the_account_survives_the_stock_prune_because_its_id_is_the_listed_user(self):
+        key = NEW_KEY.hex().encode()
+        am = self.machine()
+        self.db[self.ACCOUNT_DB] = bytes(0x130)  # what the field mat had: no account row at all
+        self.apply(am)
+        self.prune(am, [self.uid])
+        self.assertEqual(self.login(am, key), 0, "listed id: the row stays")
+        self.prune(am, [self.uid + 1])
+        self.assertNotEqual(self.login(am, key), 0, "control: an id that is not listed is deleted by the stock sync")
+        self.assertEqual(self.db[self.ACCOUNT_DB][:0x26], bytes(0x26))
+
+    def test_a_stale_insert_readback_is_not_reported_as_applied(self):
+        am = self.machine()
+
+        def db_set(uc):
+            item, buf, size = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+            self.db_sets.append((item, bytes(uc.mem_read(buf, size))))
+            if item == 0x79:
+                self.db[item] = self.db_sets[-1][1]
+            return 0
+
+        am.stub_return(0x1E500, db_set)
+        self.apply(am)
+        self.assertEqual(self.rd(am, OFF_RK_REP), b"\x08")
+        self.assertNotIn(self.ACCOUNT_DB, self.db)
 
 
 if __name__ == "__main__":
