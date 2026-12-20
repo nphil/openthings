@@ -1,6 +1,9 @@
 import { OT_BRAND } from "./openthings-brand.js?v=0.10.18";
 import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.18";
 
+// The server gives up on a first check after 90 s; wait a little longer than that for its answer.
+const PROBE_LIMIT_S = 100;
+
 const STAGE_INDEX = Object.freeze({
   idle: 0,
   discover: 0,
@@ -102,6 +105,10 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._selectedAddr = "";
     this._klSecret = "";
     this._probe = null;
+    this._probeToken = 0;
+    this._probeStartedAt = 0;
+    this._probeTick = null;
+    this._httpEnabled = true;
 
     this._form = {
       name: "",
@@ -156,6 +163,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   open(prefill = null) {
     this._open = true;
+    this._probeToken += 1; // an answer to a check from an earlier opening is never shown
+    this._stopProbeTick();
     this._step = 0;
     this._error = "";
     this._probe = null;
@@ -197,6 +206,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   close() {
     this._open = false;
+    this._abortProbe();
     this._hideReport();
     this._lastScrolledStep = -1;
     this._lastRenderedStep = -1;
@@ -216,6 +226,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   disconnectedCallback() {
     window.removeEventListener("keydown", this._boundKeyDown);
+    this._abortProbe();
     this._stopPolling();
     if (this._unsubEvent) {
       try {
@@ -340,16 +351,57 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     }
   }
 
+  // Ask Home Assistant, but never wait forever: the answer must come within `ms`.
+  _callWS(msg, ms = 60000) {
+    let timer;
+    const limit = new Promise((_, reject) => {
+      timer = window.setTimeout(
+        () => reject(new Error(`Home Assistant did not answer within ${Math.round(ms / 1000)} seconds.`)),
+        ms
+      );
+    });
+    return Promise.race([this._hass.callWS(msg), limit]).finally(() => window.clearTimeout(timer));
+  }
+
+  _stopProbeTick() {
+    if (this._probeTick) {
+      window.clearInterval(this._probeTick);
+      this._probeTick = null;
+    }
+  }
+
+  // Stop a running first check: the server drops the Bluetooth link; a late answer is ignored.
+  _abortProbe() {
+    const running = this._loading && this._step === 1 && this._selectedAddr;
+    this._probeToken += 1;
+    this._stopProbeTick();
+    if (running && this._hass) {
+      this._hass
+        .callWS({ type: `${OT_BRAND.wsPrefix}/onboarding_cancel_probe`, ble_address: this._selectedAddr })
+        .catch(() => {});
+    }
+  }
+
+  _cancelProbe() {
+    this._abortProbe();
+    this._loading = false;
+    this._step = 0;
+    this._probe = null;
+    this._render();
+  }
+
   async _discover() {
     if (!this._hass) return;
     this._loading = true;
     this._error = "";
     this._render();
     try {
-      const res = await this._hass.callWS({
+      const res = await this._callWS({
         type: `${OT_BRAND.wsPrefix}/onboarding_discover`,
         include_all: this._includeAllBle,
       });
+      this._httpEnabled = res?.http_enabled !== false;
+      if (!this._httpEnabled && this._form.transport === "http") this._form.transport = "https";
       this._candidates = res?.candidates || [];
       this._beds = res?.beds || [];
       this._areas = res?.areas || [];
@@ -389,14 +441,27 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._step = 1;
     this._loading = true;
     this._error = "";
+    const token = ++this._probeToken;
+    const addr = this._selectedAddr;
+    const stale = () => token !== this._probeToken || addr !== this._selectedAddr || !this._open;
+    this._probeStartedAt = Date.now();
+    this._stopProbeTick();
+    this._probeTick = window.setInterval(() => {
+      const el = this.shadowRoot?.querySelector("#ot-probe-elapsed");
+      if (el) el.textContent = this._probeElapsedText();
+    }, 1000);
     this._render();
     try {
-      const res = await this._hass.callWS({
-        type: `${OT_BRAND.wsPrefix}/onboarding_probe`,
-        ble_address: this._selectedAddr,
-        kl_secret: this._klSecret.trim(),
-        scan_wifi: true,
-      });
+      const res = await this._callWS(
+        {
+          type: `${OT_BRAND.wsPrefix}/onboarding_probe`,
+          ble_address: addr,
+          kl_secret: this._klSecret.trim(),
+          scan_wifi: true,
+        },
+        PROBE_LIMIT_S * 1000
+      );
+      if (stale()) return; // cancelled, closed or re-opened while waiting: the answer is not for this screen
       this._probe = res;
       if (res?.ok) {
         this._beds = res.beds || this._beds;
@@ -415,11 +480,23 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         this._step = 2;
       }
     } catch (err) {
+      if (stale()) return;
       this._error = err?.message || "The mat check failed.";
+      this._hass
+        .callWS({ type: `${OT_BRAND.wsPrefix}/onboarding_cancel_probe`, ble_address: addr })
+        .catch(() => {});
     } finally {
-      this._loading = false;
-      this._render();
+      if (!stale()) {
+        this._stopProbeTick();
+        this._loading = false;
+        this._render();
+      }
     }
+  }
+
+  _probeElapsedText() {
+    const s = Math.max(0, Math.round((Date.now() - this._probeStartedAt) / 1000));
+    return s < 8 ? "Connecting..." : `Still trying, ${s} s (it gives up after about 90 s)`;
   }
 
   async _startOnboarding(forceReflash = false) {
@@ -650,6 +727,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       this._step = 2;
       this._render();
     });
+    root.querySelector('[data-action="cancel-probe"]')?.addEventListener("click", () => this._cancelProbe());
     root.querySelector('[data-action="cancel-setup"]')?.addEventListener("click", () => {
       this._cancelJob();
     });
@@ -841,6 +919,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
           <div>
             <strong>Checking the mat</strong>
             <p>Connecting over Bluetooth to ${escHtml(this._selectedAddr)}. This shows which firmware it runs and whether it is locked.</p>
+            <p class="ot-muted-text" id="ot-probe-elapsed">${escHtml(this._probeElapsedText())}</p>
+            <button class="ot-btn ot-btn-ghost" data-action="cancel-probe">Cancel</button>
           </div>
         </div>
       `;
@@ -1027,6 +1107,14 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
           <h4>Wi-Fi for the mat</h4>
           <p class="ot-muted-text">The mat only works on 2.4 GHz Wi-Fi. It sends its data to Home Assistant on your home network, not to the Withings cloud.</p>
           ${
+            p.scan_warning
+              ? `<div class="ot-alert ot-alert-info">
+                   <p>${escHtml(p.scan_warning)}</p>
+                   <button class="ot-btn ot-btn-secondary" data-action="retry-probe">Check again</button>
+                 </div>`
+              : ""
+          }
+          ${
             aps.length
               ? `<div class="ot-field">
                    <label>Networks the mat can see</label>
@@ -1046,7 +1134,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
             <label>How the mat talks to Home Assistant</label>
             <select id="ot-transport" class="ot-input">
               <option value="https" ${this._form.transport === "https" ? "selected" : ""}>Secure HTTPS, port 8445 (recommended)</option>
-              <option value="http" ${this._form.transport === "http" ? "selected" : ""}>Plain HTTP (only if the secure way fails)</option>
+              ${this._httpEnabled ? `<option value="http" ${this._form.transport === "http" ? "selected" : ""}>Plain HTTP (only if the secure way fails)</option>` : ""}
             </select>
           </div>
         </div>

@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from contextlib import asynccontextmanager
 import hashlib
+from importlib import metadata
 import logging
 import os
 import secrets
+import shutil
 import struct
 import time
-from collections.abc import Callable
+import warnings
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
@@ -33,6 +38,14 @@ except ImportError:  # pragma: no cover
 
 _LOGGER = logging.getLogger(__name__)
 _BLE_LOCKS: dict[str, asyncio.Lock] = {}
+
+# Time limits of the Bluetooth steps that can hang inside the adapter or BlueZ.
+START_NOTIFY_TIMEOUT_S = 15.0  # turning on notifications
+PAIR_TIMEOUT_S = 30.0  # pairing, which may wait for an answer nobody gives
+CONNECT_BUDGET_S = 55.0  # connect, notifications, probe, login and Wi-Fi scan, after the advert wait
+FIRST_CHECK_WAIT_S = 35  # how long the first check waits for the mat's advertisement
+LOCK_WAIT_S = 30.0  # how long a new task waits for an earlier one on the same mat
+MTU_TIMEOUT_S = 5.0
 
 NON_SLEEP_WITHINGS_HINTS = (
     "thermo",
@@ -82,6 +95,85 @@ def is_wpp_auth_rejected(err: BaseException) -> bool:
     return text.startswith("wpperror0x0100:") and text.endswith(_AUTH_REJECTED_TAIL)
 
 
+class BleStepTimeoutError(TimeoutError):
+    """One Bluetooth step (notifications, pairing) got no answer from the adapter in time."""
+
+    def __init__(self, step: str, seconds: float) -> None:
+        self.step = step
+        super().__init__(f"{step} got no answer from the Bluetooth adapter within {seconds:.0f} s")
+
+
+class BleSetupTimeoutError(TimeoutError):
+    """A whole Bluetooth task ran past its overall deadline."""
+
+    def __init__(self, seconds: float, last_step: str) -> None:
+        self.seconds = seconds
+        self.last_step = last_step
+        super().__init__(f"The Bluetooth check did not finish within {seconds:.0f} s (last step: {last_step})")
+
+
+class BleBusyError(RuntimeError):
+    """An earlier Bluetooth task on the same mat is still running."""
+
+    def __init__(self, address: str) -> None:
+        super().__init__(f"Another Bluetooth task on {address} is still running")
+
+
+class BleAdapterRefusedError(RuntimeError):
+    """The Bluetooth adapter or BlueZ refused a step (pairing, security, link)."""
+
+    def __init__(self, step: str, detail: str) -> None:
+        self.step = step
+        super().__init__(f"{step} was refused by the Bluetooth adapter: {detail}")
+
+
+# BlueZ error names (the part after org.bluez.Error.) that mean the link needs security the
+# adapter could not give: pairing failed or is not possible there.
+_BLUEZ_SECURITY_ERRORS = (
+    "authenticationfailed",
+    "authenticationcanceled",
+    "authenticationtimeout",
+    "authenticationrejected",
+    "notpermitted",
+)
+_SECURITY_WORDS = ("auth", "encrypt", "insufficient", "pair")
+
+
+def bluez_error_name(err: BaseException) -> str:
+    """The BlueZ error name of a bleak D-Bus error (e.g. `authenticationfailed`), else ''."""
+    name = str(getattr(err, "dbus_error", "") or "")
+    if not name:
+        text = str(err)
+        marker = "org.bluez.Error."
+        if marker in text:
+            name = text.split(marker, 1)[1].split("]", 1)[0].split(")", 1)[0].split()[0]
+        else:
+            return ""
+    return name.rsplit(".", 1)[-1].lower()
+
+
+def is_bt_security_error(err: BaseException) -> bool:
+    """Whether a Bluetooth error says the link needs pairing or encryption.
+
+    The BlueZ error name decides first; the words are for proxies, which report the
+    ATT error as plain text.
+    """
+    if isinstance(err, (BleStepTimeoutError, BleSetupTimeoutError)):
+        return False
+    name = bluez_error_name(err)
+    if name in _BLUEZ_SECURITY_ERRORS:
+        return True
+    return any(word in str(err).lower() for word in _SECURITY_WORDS)
+
+
+def is_bt_layer_error(err: BaseException) -> bool:
+    """Whether an error comes from the Bluetooth stack (BlueZ, bleak, the connector), not from the mat or the network."""
+    if isinstance(err, (BleStepTimeoutError, BleSetupTimeoutError, BleAdapterRefusedError)):
+        return True
+    module = type(err).__module__ or ""
+    return module.startswith(("bleak", "bleak_retry_connector", "dbus_fast", "habluetooth")) or bool(bluez_error_name(err))
+
+
 class BleChannelNotFoundError(RuntimeError):
     """The mat offers no characteristic that carries WPP: a hardware layout not known yet."""
 
@@ -118,6 +210,155 @@ def gatt_seen(address: str) -> dict[str, Any] | None:
     return _GATT_SEEN.get(address.strip().upper())
 
 
+# What a setup attempt did, step by step, kept whatever the log level is, so the support report
+# can show where a check that never finished is stuck. Only fixed words, step timings and short
+# error texts go in; the report redacts them like the log.
+TRAIL_KEEP = 40  # steps remembered per mat
+TRAIL_MATS = 8  # mats remembered
+_TRAILS: dict[str, dict[str, Any]] = {}
+
+
+def trail_note(address: str, text: str, *, reset: bool = False) -> None:
+    """Record one setup step for a mat; `reset` starts a new attempt (the old steps are dropped)."""
+    key = address.strip().upper()
+    now = time.monotonic()
+    trail = _TRAILS.get(key)
+    if trail is None or reset:
+        _TRAILS.pop(key, None)
+        trail = {"started": now, "steps": deque(maxlen=TRAIL_KEEP), "running": True, "ended": 0.0}
+        _TRAILS[key] = trail
+        while len(_TRAILS) > TRAIL_MATS:
+            del _TRAILS[next(iter(_TRAILS))]
+    if reset:
+        trail["running"] = True
+    trail["steps"].append((now - trail["started"], text))
+
+
+def trail_end(address: str) -> None:
+    """Mark the attempt for a mat as finished (its steps stay readable)."""
+    trail = _TRAILS.get(address.strip().upper())
+    if trail is not None:
+        trail["running"] = False
+        trail["ended"] = time.monotonic()
+
+
+def setup_trail(address: str) -> dict[str, Any] | None:
+    """The steps of the newest setup attempt for a mat: `running`, `elapsed_s`, `idle_s`, `steps`."""
+    trail = _TRAILS.get(address.strip().upper())
+    if trail is None:
+        return None
+    steps = [{"at": round(at, 1), "text": text} for at, text in trail["steps"]]
+    now = time.monotonic()
+    end = now if trail["running"] else trail["ended"]
+    last_at = trail["steps"][-1][0] if trail["steps"] else 0.0
+    return {
+        "running": bool(trail["running"]),
+        "elapsed_s": round(end - trail["started"], 1),
+        "idle_s": round(now - (trail["started"] + last_at), 1) if trail["running"] else 0.0,
+        "steps": steps,
+    }
+
+
+def _package_version(name: str) -> str:
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return "not installed"
+
+
+def bluetooth_stack_versions() -> dict[str, str]:
+    """Versions of the Bluetooth libraries Home Assistant uses (cheap, no I/O beyond metadata)."""
+    return {name: _package_version(name) for name in ("bleak", "bleak-retry-connector", "habluetooth")}
+
+
+def read_bluez_version() -> str:
+    """BlueZ version from `bluetoothctl --version`, or 'not readable here' (blocking: run in an executor)."""
+    import subprocess
+
+    tool = shutil.which("bluetoothctl")
+    if tool is None:
+        return "not readable here (no bluetoothctl in this container)"
+    try:
+        out = subprocess.run(  # noqa: S603
+            [tool, "--version"], capture_output=True, text=True, timeout=3, check=False
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "not readable here"
+    return out.removeprefix("bluetoothctl:").strip() or "not readable here"
+
+
+def _scanner_kind(scanner: Any) -> str:
+    details = getattr(scanner, "details", None)
+    kind = str(getattr(getattr(details, "scanner_type", None), "value", "") or "")
+    if kind == "remote":
+        return "proxy"
+    if kind in ("usb", "uart") or str(getattr(scanner, "adapter", "") or "").startswith("hci"):
+        return "local adapter"
+    return "unknown"
+
+
+def adapter_kind(hass: HomeAssistant | None, source: str) -> str:
+    """`local adapter`, `proxy` or `unknown` for the scanner with this source address."""
+    if hass is None or bluetooth is None or not source:
+        return "unknown"
+    try:
+        scanners = list(bluetooth.async_current_scanners(hass))
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    for scanner in scanners:
+        if str(getattr(scanner, "source", "") or "").upper() == source.upper():
+            return _scanner_kind(scanner)
+    return "unknown"
+
+
+def scanner_kinds(hass: HomeAssistant | None) -> dict[str, int]:
+    """How many connectable scanners of each kind Home Assistant has (`local adapter`, `proxy`, `unknown`)."""
+    counts: dict[str, int] = {}
+    if hass is None or bluetooth is None:
+        return counts
+    try:
+        scanners = list(bluetooth.async_current_scanners(hass))
+    except Exception:  # noqa: BLE001
+        return counts
+    for scanner in scanners:
+        if getattr(scanner, "connectable", True):
+            kind = _scanner_kind(scanner)
+            counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def _other_source_possible(hass: HomeAssistant | None, failed: set[str]) -> bool:
+    """Whether a connectable scanner other than the failed ones exists (when unsure: yes)."""
+    if hass is None or bluetooth is None:
+        return True
+    try:
+        sources = {
+            str(getattr(s, "source", "") or "").upper()
+            for s in bluetooth.async_current_scanners(hass)
+            if getattr(s, "connectable", True)
+        }
+    except Exception:  # noqa: BLE001
+        return True
+    return bool(sources - {f.upper() for f in failed})
+
+
+def _mtu_of(client: Any) -> int | None:
+    """The link's ATT MTU as the client reports it (bleak warns when BlueZ was never asked)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return getattr(client, "mtu_size", None)
+
+
+def char_write_modes(client: Any, char_uuid: str) -> tuple[bool, bool]:
+    """(write with response, write without response) as the characteristic's properties offer them."""
+    for service in describe_gatt(client):
+        for char in service["characteristics"]:
+            if char["uuid"] == char_uuid.lower():
+                props = set(char["properties"])
+                return "write" in props, "write-without-response" in props
+    return True, True  # properties unknown: keep the old behaviour
+
+
 def resolve_wpp_char(client: Any, address: str = "") -> str:
     """UUID of the characteristic that carries WPP on this mat.
 
@@ -146,7 +387,7 @@ def resolve_wpp_char(client: Any, address: str = "") -> str:
         _GATT_SEEN[key] = {
             "services": table,
             "wpp_char": chosen,
-            "mtu": getattr(client, "mtu_size", None),
+            "mtu": _mtu_of(client),
             "seen_at": time.time(),
         }
         while len(_GATT_SEEN) > _GATT_SEEN_MAX:
@@ -575,6 +816,9 @@ class WppStream:
         self.client = client
         self.char_uuid = char_uuid
         self.use_response = use_response
+        # The write modes the characteristic really offers (set from its properties once known).
+        self.can_write_response = True
+        self.can_write_no_response = True
         self._buf = bytearray()
         self._frames: list[dict[str, Any]] = []
         self._event = asyncio.Event()
@@ -628,7 +872,7 @@ class WppStream:
 
     async def send(self, cmd: int, payload: bytes = b"") -> None:
         pkt = wpp_encode(cmd, payload)
-        mtu = getattr(self.client, "mtu_size", None) or 23
+        mtu = _mtu_of(self.client) or 23
         chunk = max(20, mtu - 3)
         for i in range(0, len(pkt), chunk):
             await asyncio.wait_for(
@@ -902,6 +1146,85 @@ async def async_wait_fresh_advert(
 
 
 
+async def _ensure_mtu(client: Any) -> int:
+    """The real ATT packet size of the link; BlueZ reports 23 until the MTU is asked for.
+
+    Proxies already know it. On a local BlueZ adapter `_acquire_mtu()` reads it from the
+    kernel; when that is not possible the link keeps 23 (20-byte writes), which always works.
+    """
+    mtu = _mtu_of(client) or 23
+    backend = getattr(client, "_backend", None)
+    acquire = getattr(backend, "_acquire_mtu", None)
+    if acquire is None or getattr(backend, "_mtu_size", 1) is not None:
+        return int(mtu)
+    try:
+        await asyncio.wait_for(acquire(), timeout=MTU_TIMEOUT_S)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not read the Bluetooth packet size, using %d: %s", mtu, err)
+        return int(mtu)
+    return int(_mtu_of(client) or mtu)
+
+
+async def _release_client(client: Any, char_uuid: str, subscribed: bool, *, clear_cache: bool = False) -> None:
+    """Turn notifications off and drop the link; every step is time-limited and never raises."""
+    if client is None:
+        return
+    if subscribed and char_uuid:
+        try:
+            await asyncio.wait_for(client.stop_notify(char_uuid), timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+    if client.is_connected:
+        if clear_cache:
+            # A proxy can hand back an old service list: forget it, so the next
+            # attempt reads the mat's services again.
+            try:
+                await asyncio.wait_for(client.clear_cache(), timeout=4.0)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=4.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+@asynccontextmanager
+async def _ble_session(address: str) -> AsyncIterator[None]:
+    """The per-mat lock, with a limit on the wait, so an earlier stuck task is reported, not queued behind."""
+    lock = _get_ble_lock(address)
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=LOCK_WAIT_S)
+    except TimeoutError as err:
+        raise BleBusyError(address) from err
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _last_trail_step(address: str) -> str:
+    trail = setup_trail(address)
+    return trail["steps"][-1]["text"] if trail and trail["steps"] else "before the first step"
+
+
+@asynccontextmanager
+async def _overall_deadline(address: str, seconds: float) -> AsyncIterator[None]:
+    """Everything inside must finish within `seconds`, else BleSetupTimeoutError.
+
+    The cancellation unwinds the steps inside, which release the Bluetooth link.
+    """
+    cm = asyncio.timeout(seconds)
+    try:
+        async with cm:
+            yield
+    except TimeoutError as err:
+        if cm.expired():
+            step = _last_trail_step(address)
+            trail_note(address, f"gave up after {seconds:.0f} s; last step: {step}")
+            raise BleSetupTimeoutError(seconds, step) from err
+        raise
+
+
 async def _connect_and_auth(
     hass: HomeAssistant,
     addr: str,
@@ -921,6 +1244,10 @@ async def _connect_and_auth(
 
     for attempt in range(1, 3):
         use_pref = preferred_source if attempt == 1 else ""
+        trail_note(addr, f"waiting for the mat's advertisement (attempt {attempt})")
+        if attempt == 2 and failed_sources and not _other_source_possible(hass, failed_sources):
+            # Only one adapter or proxy exists: waiting for "another" one cannot succeed.
+            failed_sources = set()
         if attempt == 1:
             ble_dev, adv_dict = await _wait_for_ble_device(
                 hass,
@@ -951,6 +1278,7 @@ async def _connect_and_auth(
                     min_seen_time=min_seen,
                     exclude_sources=None,
                 )
+        kind = adapter_kind(hass, str(adv_dict.get("source") or ""))
         _LOGGER.info(
             "BLE connecting %s via source=%s rssi=%s (attempt %d)",
             addr,
@@ -958,8 +1286,10 @@ async def _connect_and_auth(
             adv_dict.get("rssi"),
             attempt,
         )
+        trail_note(addr, f"connecting through a {kind} (signal {adv_dict.get('rssi')} dBm, attempt {attempt})")
         client = None
         subscribed = False
+        char_uuid = ""
         try:
             client = await establish_connection(
                 BleakClientWithServiceCache,
@@ -971,35 +1301,52 @@ async def _connect_and_auth(
                 "BLE connected %s via source=%s mtu=%s",
                 addr,
                 adv_dict.get("source"),
-                getattr(client, "mtu_size", None),
+                _mtu_of(client),
             )
+            trail_note(addr, f"connected, reported packet size {_mtu_of(client)}")
             char_uuid = resolve_wpp_char(client, addr)
             _LOGGER.info("BLE setup channel %s on %s", char_uuid, addr)
+            trail_note(addr, "setup channel found")
 
             probe_payload = bytes.fromhex("010101000a012a0006010100000001")
             stream = WppStream(client, char_uuid, use_response=True)
+            stream.can_write_response, stream.can_write_no_response = char_write_modes(client, char_uuid)
+            if not (stream.can_write_response or stream.can_write_no_response):
+                raise RuntimeError(
+                    f"The mat's setup channel {char_uuid} does not accept writes "
+                    "(its properties offer neither write nor write-without-response)"
+                )
+            first_response = stream.can_write_response
 
             async def _start_and_probe() -> dict[str, Any]:
                 nonlocal subscribed
                 t_p0 = time.monotonic()
-                await client.start_notify(char_uuid, stream.on_notify)
+                trail_note(addr, "turning notifications on")
+                try:
+                    await asyncio.wait_for(
+                        client.start_notify(char_uuid, stream.on_notify), timeout=START_NOTIFY_TIMEOUT_S
+                    )
+                except TimeoutError as err:
+                    raise BleStepTimeoutError("Turning on notifications", START_NOTIFY_TIMEOUT_S) from err
                 subscribed = True
                 _LOGGER.info(
                     "BLE start_notify OK %s (%.1fs)", addr, time.monotonic() - t_p0
                 )
+                trail_note(addr, "notifications on")
                 try:
-                    stream.use_response = True
+                    stream.use_response = first_response
                     await asyncio.wait_for(
-                        client.write_gatt_char(char_uuid, probe_payload, response=True),
+                        client.write_gatt_char(char_uuid, probe_payload, response=first_response),
                         timeout=15.0,
                     )
                 except Exception as write_err:
-                    msg_w = str(write_err).lower()
-                    if any(tok in msg_w for tok in ("auth", "encrypt", "insufficient", "pair")):
+                    # The other mode is only tried when the characteristic really offers it.
+                    other_ok = stream.can_write_no_response if first_response else stream.can_write_response
+                    if is_bt_security_error(write_err) or not other_ok:
                         raise
-                    stream.use_response = False
+                    stream.use_response = not first_response
                     await asyncio.wait_for(
-                        client.write_gatt_char(char_uuid, probe_payload, response=False),
+                        client.write_gatt_char(char_uuid, probe_payload, response=not first_response),
                         timeout=15.0,
                     )
                 _LOGGER.info(
@@ -1008,21 +1355,32 @@ async def _connect_and_auth(
                     stream.use_response,
                     time.monotonic() - t_p0,
                 )
-                return await stream.wait_frame({0x0101, 0x0128}, timeout=15.0)
+                trail_note(addr, "probe written, waiting for the mat's reply")
+                reply = await stream.wait_frame({0x0101, 0x0128}, timeout=15.0)
+                trail_note(addr, "the mat replied")
+                return reply
 
             try:
                 fr1 = await _start_and_probe()
             except Exception as err:
-                msg = str(err).lower()
-                if not any(tok in msg for tok in ("auth", "encrypt", "insufficient", "pair")):
+                if not is_bt_security_error(err):
                     raise
+                trail_note(addr, f"the link needs security ({type(err).__name__}), pairing")
                 if subscribed:
                     try:
                         await asyncio.wait_for(client.stop_notify(char_uuid), timeout=2.0)
                     except Exception:  # noqa: BLE001
                         pass
                     subscribed = False
-                await client.pair()
+                try:
+                    await asyncio.wait_for(client.pair(), timeout=PAIR_TIMEOUT_S)
+                except TimeoutError as pair_err:
+                    raise BleStepTimeoutError("Pairing", PAIR_TIMEOUT_S) from pair_err
+                except Exception as pair_err:
+                    raise BleAdapterRefusedError(
+                        "Pairing", f"{type(pair_err).__name__}: {str(pair_err)[:200]}"
+                    ) from pair_err
+                trail_note(addr, "paired, probing again")
                 fr1 = await _start_and_probe()
 
             if fr1["command"] == 0x0128:
@@ -1107,6 +1465,8 @@ async def _connect_and_auth(
             await stream.request(
                 0x0155, tlv_encode(0x0990, (512).to_bytes(2, "big")), timeout=6.0
             )
+            await _ensure_mtu(client)
+            trail_note(addr, f"logged in ({auth_mode}), packet size {_mtu_of(client)}")
             _LOGGER.info(
                 "BLE WPP auth OK %s fw=%s mode=%s",
                 addr,
@@ -1114,6 +1474,11 @@ async def _connect_and_auth(
                 auth_mode,
             )
             return client, stream, adv_dict, probe_reply
+        except asyncio.CancelledError:
+            # Cancel, timeout of a wider deadline or Home Assistant stopping: never leave the mat linked.
+            trail_note(addr, "cancelled, releasing the Bluetooth link")
+            await _release_client(client, char_uuid, subscribed)
+            raise
         except Exception as err:  # noqa: BLE001
             if is_wpp_auth_rejected(err):
                 err = BleAuthRejectedError(addr, str(err))
@@ -1126,27 +1491,11 @@ async def _connect_and_auth(
                 addr,
                 err,
             )
+            trail_note(addr, f"attempt {attempt} failed: {type(err).__name__}: {str(err)[:160]}")
             if src:
                 failed_sources.add(str(src).upper())
             min_seen = max(min_seen, time.monotonic() - 1.0)
-            if client is not None:
-                if subscribed:
-                    try:
-                        await asyncio.wait_for(client.stop_notify(char_uuid), timeout=2.0)
-                    except Exception:  # noqa: BLE001
-                        pass
-                if client.is_connected:
-                    if isinstance(err, BleChannelNotFoundError):
-                        # A proxy can hand back an old service list: forget it, so the
-                        # second attempt reads the mat's services again.
-                        try:
-                            await asyncio.wait_for(client.clear_cache(), timeout=4.0)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    try:
-                        await asyncio.wait_for(client.disconnect(), timeout=4.0)
-                    except Exception:  # noqa: BLE001
-                        pass
+            await _release_client(client, char_uuid, subscribed, clear_cache=isinstance(err, BleChannelNotFoundError))
             if isinstance(err, BleAuthRejectedError):
                 # Eligible mats can take a new key over their encrypted check-in.
                 note_auth_rejected(hass, addr, clean_secret)
@@ -1155,7 +1504,7 @@ async def _connect_and_auth(
                 raise
             if attempt == 1:
                 await asyncio.sleep(1.0)
-    if isinstance(last_err, BleChannelNotFoundError):
+    if isinstance(last_err, (BleChannelNotFoundError, BleStepTimeoutError, BleAdapterRefusedError)):
         raise last_err
     raise RuntimeError(f"Bluetooth connection to {addr} failed: {last_err}") from last_err
 
@@ -1196,29 +1545,34 @@ async def async_probe_device(
     preferred_source: str = "",
 ) -> dict[str, Any]:
     """Connect and return sanitized device metadata (never leaks raw factory secret)."""
-    client = None
-    try:
-        client, _stream, adv, probe = await _connect_and_auth(
-            hass, address.strip().upper(), kl_secret.strip(), wait_seconds, preferred_source
-        )
-        return {
-            "ok": True,
-            "address": address.strip().upper(),
-            "name": probe.get("name"),
-            "mac": probe.get("mac"),
-            "vid": probe.get("vid"),
-            "pid": probe.get("pid"),
-            "hardware_version": probe.get("hardware_version"),
-            "firmware_version": probe.get("firmware_version"),
-            "bootloader_version": probe.get("bootloader_version"),
-            "rescue_version": probe.get("rescue_version"),
-            "mfg_id": probe.get("mfg_id"),
-            "has_factory_secret": bool(probe.get("secret")),
-            "source": adv.get("source"),
-            "rssi": adv.get("rssi"),
-        }
-    finally:
-        await async_safe_teardown(client)
+    addr = address.strip().upper()
+    async with _ble_session(addr):
+        client = None
+        trail_note(addr, "probe started", reset=True)
+        try:
+            async with _overall_deadline(addr, wait_seconds + CONNECT_BUDGET_S):
+                client, _stream, adv, probe = await _connect_and_auth(
+                    hass, addr, kl_secret.strip(), wait_seconds, preferred_source
+                )
+                return {
+                    "ok": True,
+                    "address": addr,
+                    "name": probe.get("name"),
+                    "mac": probe.get("mac"),
+                    "vid": probe.get("vid"),
+                    "pid": probe.get("pid"),
+                    "hardware_version": probe.get("hardware_version"),
+                    "firmware_version": probe.get("firmware_version"),
+                    "bootloader_version": probe.get("bootloader_version"),
+                    "rescue_version": probe.get("rescue_version"),
+                    "mfg_id": probe.get("mfg_id"),
+                    "has_factory_secret": bool(probe.get("secret")),
+                    "source": adv.get("source"),
+                    "rssi": adv.get("rssi"),
+                }
+        finally:
+            await async_safe_teardown(client)
+            trail_end(addr)
 
 
 async def async_probe_for_onboarding(
@@ -1228,47 +1582,70 @@ async def async_probe_for_onboarding(
     kl_secret: str = "",
     allow_noauth: bool = True,
     min_seen_time: float = 0.0,
-    wait_seconds: int = 45,
+    wait_seconds: int = FIRST_CHECK_WAIT_S,
     preferred_source: str = "",
     scan_wifi: bool = True,
+    deadline_s: float | None = None,
 ) -> dict[str, Any]:
-    """Server-side probe capturing factory secret + optional Wi-Fi scan for onboarding."""
+    """Server-side probe capturing factory secret + optional Wi-Fi scan for onboarding.
+
+    The whole check, the Wi-Fi scan included, has one deadline (the advertisement wait plus
+    `CONNECT_BUDGET_S`, 90 s for the first check), so it cannot hold the mat's lock forever.
+    Cancelling it, or hitting the deadline, always releases the Bluetooth link.
+    """
     addr = address.strip().upper()
-    async with _get_ble_lock(addr):
+    limit = float(deadline_s) if deadline_s is not None else wait_seconds + CONNECT_BUDGET_S
+    async with _ble_session(addr):
         client = None
+        trail_note(addr, "probe started", reset=True)
         try:
-            client, stream, adv, probe = await _connect_and_auth(
-                hass,
-                addr,
-                kl_secret.strip(),
-                wait_seconds,
-                preferred_source,
-                allow_noauth=allow_noauth,
-                min_seen_time=min_seen_time,
-            )
-            wifi_scan: dict[str, Any] = {"current_ssid": "", "networks": []}
-            if scan_wifi:
-                wifi_scan = await scan_wifi_on_stream(stream)
-            return {
-                "ok": True,
-                "address": addr,
-                "mac": normalize_mac(probe.get("mac") or ""),
-                "pid": probe.get("pid"),
-                "mfg_id": probe.get("mfg_id") or "",
-                "firmware_version": probe.get("firmware_version"),
-                "bootloader_version": probe.get("bootloader_version"),
-                "secret": probe.get("secret"),
-                "source": adv.get("source"),
-                "rssi": adv.get("rssi"),
-                "saved_ssid": wifi_scan.get("current_ssid", ""),
-                "aps": wifi_scan.get("networks", []),
-                "probe": probe,
-                "auth_mode": str(probe.get("_auth_mode") or "noauth"),
-                "adv": adv,
-                "wifi_scan": wifi_scan,
-            }
+            async with _overall_deadline(addr, limit):
+                client, stream, adv, probe = await _connect_and_auth(
+                    hass,
+                    addr,
+                    kl_secret.strip(),
+                    wait_seconds,
+                    preferred_source,
+                    allow_noauth=allow_noauth,
+                    min_seen_time=min_seen_time,
+                )
+                wifi_scan: dict[str, Any] = {"current_ssid": "", "networks": []}
+                scan_warning = ""
+                if scan_wifi:
+                    trail_note(addr, "scanning for Wi-Fi networks")
+                    try:
+                        wifi_scan = await scan_wifi_on_stream(stream)
+                    except Exception as scan_err:  # noqa: BLE001
+                        # The mat is identified; a scan that never ended must not throw that away.
+                        _LOGGER.warning("Wi-Fi scan on %s did not finish: %s", addr, scan_err)
+                        trail_note(addr, f"Wi-Fi scan did not finish ({type(scan_err).__name__})")
+                        scan_warning = (
+                            "The mat did not finish listing Wi-Fi networks. Type the network name yourself, "
+                            "or check again to scan once more."
+                        )
+                trail_note(addr, "probe finished")
+                return {
+                    "ok": True,
+                    "address": addr,
+                    "mac": normalize_mac(probe.get("mac") or ""),
+                    "pid": probe.get("pid"),
+                    "mfg_id": probe.get("mfg_id") or "",
+                    "firmware_version": probe.get("firmware_version"),
+                    "bootloader_version": probe.get("bootloader_version"),
+                    "secret": probe.get("secret"),
+                    "source": adv.get("source"),
+                    "rssi": adv.get("rssi"),
+                    "saved_ssid": wifi_scan.get("current_ssid", ""),
+                    "aps": wifi_scan.get("networks", []),
+                    "probe": probe,
+                    "auth_mode": str(probe.get("_auth_mode") or "noauth"),
+                    "adv": adv,
+                    "wifi_scan": wifi_scan,
+                    "scan_warning": scan_warning,
+                }
         finally:
             await async_safe_teardown(client)
+            trail_end(addr)
 
 
 async def _owner_cmd(stream: WppStream, val: bytes) -> bytes:
@@ -1378,52 +1755,57 @@ async def async_configure_target(
     preferred_source: str = "",
 ) -> dict[str, Any]:
     """Configure WPP 0x0170 owner server target and/or trigger reboot in one session."""
-    client = None
-    try:
-        client, stream, adv, probe = await _connect_and_auth(
-            hass, address.strip().upper(), kl_secret.strip(), wait_seconds, preferred_source
-        )
-        base = {
-            "ok": True,
-            "action": action,
-            "source": adv.get("source"),
-            "firmware_version": probe.get("firmware_version"),
-            "bootloader_version": probe.get("bootloader_version"),
-            "mac": normalize_mac(probe.get("mac") or ""),
-        }
-        if action == "read":
-            try:
-                return {**base, **(await _read_owner_target(stream))}
-            except Exception as err:  # noqa: BLE001
-                return {**base, "ok": False, "error": str(err)}
+    addr = address.strip().upper()
+    async with _ble_session(addr):
+        client = None
+        trail_note(addr, f"{action} started", reset=True)
+        try:
+            async with _overall_deadline(addr, wait_seconds + CONNECT_BUDGET_S):
+                client, stream, adv, probe = await _connect_and_auth(
+                    hass, addr, kl_secret.strip(), wait_seconds, preferred_source
+                )
+                base = {
+                    "ok": True,
+                    "action": action,
+                    "source": adv.get("source"),
+                    "firmware_version": probe.get("firmware_version"),
+                    "bootloader_version": probe.get("bootloader_version"),
+                    "mac": normalize_mac(probe.get("mac") or ""),
+                }
+                if action == "read":
+                    try:
+                        return {**base, **(await _read_owner_target(stream))}
+                    except Exception as err:  # noqa: BLE001
+                        return {**base, "ok": False, "error": str(err)}
 
-        if action == "set":
-            rb = await _write_owner_target(stream, host.strip(), transport)
-            return {**base, **rb, "readback_matches": True}
+                if action == "set":
+                    rb = await _write_owner_target(stream, host.strip(), transport)
+                    return {**base, **rb, "readback_matches": True}
 
-        if action == "set_and_reboot":
-            try:
-                initial_owner: dict[str, Any] = await _read_owner_target(stream)
-            except Exception as err:  # noqa: BLE001
-                initial_owner = {"error": str(err)}
-            try:
-                rb = await _write_owner_target(stream, host.strip(), transport)
-            except Exception as err:  # noqa: BLE001
-                return {**base, "ok": False, "initial_owner": initial_owner, "error": str(err)}
-            disconnected = await reboot_on_stream(stream, client, reboot_delay)
-            return {
-                **base,
-                **rb,
-                "initial_owner": initial_owner,
-                "readback_matches": True,
-                "reboot_sent": True,
-                "device_disconnected": disconnected,
-            }
+                if action == "set_and_reboot":
+                    try:
+                        initial_owner: dict[str, Any] = await _read_owner_target(stream)
+                    except Exception as err:  # noqa: BLE001
+                        initial_owner = {"error": str(err)}
+                    try:
+                        rb = await _write_owner_target(stream, host.strip(), transport)
+                    except Exception as err:  # noqa: BLE001
+                        return {**base, "ok": False, "initial_owner": initial_owner, "error": str(err)}
+                    disconnected = await reboot_on_stream(stream, client, reboot_delay)
+                    return {
+                        **base,
+                        **rb,
+                        "initial_owner": initial_owner,
+                        "readback_matches": True,
+                        "reboot_sent": True,
+                        "device_disconnected": disconnected,
+                    }
 
-        disconnected = await reboot_on_stream(stream, client, reboot_delay)
-        return {**base, "reboot_sent": True, "device_disconnected": disconnected}
-    finally:
-        await async_safe_teardown(client)
+                disconnected = await reboot_on_stream(stream, client, reboot_delay)
+                return {**base, "reboot_sent": True, "device_disconnected": disconnected}
+        finally:
+            await async_safe_teardown(client)
+            trail_end(addr)
 
 
 async def stream_ota_image(
@@ -1447,7 +1829,7 @@ async def stream_ota_image(
     if len(pl) != 4 or pl[0] != 0:
         raise RuntimeError(f"0x0401 start rejected: {pl.hex()}")
     offered, batch = struct.unpack_from(">HB", pl, 1)
-    mtu = getattr(client, "mtu_size", None) or 23
+    mtu = _mtu_of(client) or 23
     chunk_size = min(offered, max(20, mtu - 3))
     if not (20 <= chunk_size <= 512) or not (1 <= batch <= 32):
         raise RuntimeError(f"Invalid OTA params offered={offered} batch={batch} mtu={mtu}")
@@ -1463,6 +1845,11 @@ async def stream_ota_image(
         chunk = image[sent : sent + chunk_size]
         is_batch_end = ((packets + 1) % batch == 0) or (sent + len(chunk) >= len(image))
         write_with_resp = True if (not pipelined or is_batch_end) else False
+        # Never use a write mode the characteristic does not have.
+        if not getattr(stream, "can_write_no_response", True):
+            write_with_resp = True
+        elif not getattr(stream, "can_write_response", True):
+            write_with_resp = False
 
         await asyncio.wait_for(
             client.write_gatt_char(stream.char_uuid, chunk, response=write_with_resp),
@@ -1529,8 +1916,9 @@ async def async_flash_firmware(
         raise ValueError(f"Invalid firmware size: {len(image)}")
 
     addr = address.strip().upper()
-    async with _get_ble_lock(addr):
+    async with _ble_session(addr):
         client = None
+        trail_note(addr, "firmware upload started", reset=True)
         last_log_batch = -5
         try:
             client, stream, adv, probe = await _connect_and_auth(
@@ -1589,6 +1977,7 @@ async def async_flash_firmware(
             return res
         finally:
             await async_safe_teardown(client)
+            trail_end(addr)
 
 
 def decode_wifi_security(auth_flags: int) -> tuple[str, bool]:
@@ -1759,9 +2148,14 @@ async def scan_wifi_on_stream(stream: WppStream, *, timeout: float = 25.0) -> di
     best_by_ssid: dict[str, dict[str, Any]] = {}
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Timed out waiting for end of Wi-Fi scan")
-        fr = await stream.wait_frame({0x0102}, timeout=remaining)
+        try:
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for end of Wi-Fi scan")
+            fr = await stream.wait_frame({0x0102}, timeout=remaining)
+        except TimeoutError:
+            if best_by_ssid:
+                break  # the end marker never came, but the networks that did arrive are usable
+            raise
         done = not fr["payload"]
         for t in fr["tlvs"]:
             if t["type"] == 0x0100:
@@ -1848,8 +2242,9 @@ async def async_change_wifi(
     The mat restarts only when the network was joined and saved.
     """
     addr = address.strip().upper()
-    async with _get_ble_lock(addr):
+    async with _ble_session(addr):
         client = None
+        trail_note(addr, "Wi-Fi change started", reset=True)
         try:
             client, stream, adv, probe = await _connect_and_auth(
                 hass,
@@ -1880,6 +2275,7 @@ async def async_change_wifi(
             return res
         finally:
             await async_safe_teardown(client)
+            trail_end(addr)
 
 
 async def async_provision_v103_on_ble(
@@ -1903,8 +2299,9 @@ async def async_provision_v103_on_ble(
 ) -> dict[str, Any]:
     """Safely configure owner target, Wi-Fi, optional kl_secret + setup_ok, and reboot."""
     addr = address.strip().upper()
-    async with _get_ble_lock(addr):
+    async with _ble_session(addr):
         client = None
+        trail_note(addr, "setup started", reset=True)
         try:
             client, stream, adv, probe = await _connect_and_auth(
                 hass,
@@ -1972,6 +2369,7 @@ async def async_provision_v103_on_ble(
             }
         finally:
             await async_safe_teardown(client)
+            trail_end(addr)
 
 
 async def async_scan_wifi(
@@ -1989,8 +2387,9 @@ async def async_scan_wifi(
     ``guard`` runs once the mat is connected and logged in, before the scan starts.
     """
     addr = address.strip().upper()
-    async with _get_ble_lock(addr):
+    async with _ble_session(addr):
         client = None
+        trail_note(addr, "Wi-Fi scan started", reset=True)
         try:
             client, stream, adv, probe = await _connect_and_auth(
                 hass,
@@ -2010,6 +2409,7 @@ async def async_scan_wifi(
             return res
         finally:
             await async_safe_teardown(client)
+            trail_end(addr)
 
 
 async def async_configure_wifi(
@@ -2027,8 +2427,9 @@ async def async_configure_wifi(
 ) -> dict[str, Any]:
     """Connect over BLE WPP, configure Wi-Fi credentials, and optionally reboot."""
     addr = address.strip().upper()
-    async with _get_ble_lock(addr):
+    async with _ble_session(addr):
         client = None
+        trail_note(addr, "Wi-Fi setup started", reset=True)
         try:
             client, stream, adv, probe = await _connect_and_auth(
                 hass, addr, kl_secret.strip(), wait_seconds, preferred_source
@@ -2048,3 +2449,4 @@ async def async_configure_wifi(
             return res
         finally:
             await async_safe_teardown(client)
+            trail_end(addr)

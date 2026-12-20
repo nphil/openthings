@@ -119,7 +119,7 @@
           const wiz = card.shadowRoot.querySelector("openthings-onboarding-wizard");
           const q = (sel) => () => wiz.shadowRoot.querySelector(sel);
           (await waitFor(q("[data-select-ble]")))?.click();
-          if (!["probe_fail", "auth_needed"].includes(scenario)) {
+          if (!["probe_fail", "auth_needed", "probe_hang", "probe_stalled", "probe_refused", "scan_warning"].includes(scenario)) {
             (await waitFor(q('[data-action="start-setup"]')))?.click();
           }
         }
