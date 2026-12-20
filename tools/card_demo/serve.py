@@ -100,6 +100,7 @@ from custom_components.openthings.websocket_api import (  # noqa: E402
     _enrich_beds_with_persons,
     _serialize_device_summary,
     ws_get_sleep_data,
+    ws_get_sleep_history,
 )
 
 WWW = ROOT / "custom_components" / "openthings" / "www"
@@ -531,9 +532,18 @@ _WIFI_JOIN_S = 3.0
 _WIFI_CHECKIN_S = 6.0
 
 
-def _wifi_manager(wifi: str) -> WifiChangeManager:
+def _demo_hass(hub: OpenThingsHub) -> SimpleNamespace:
+    """Just enough of Home Assistant for the real handlers and managers to find the hub."""
+    return SimpleNamespace(
+        config_entries=SimpleNamespace(async_entries=lambda _domain: [SimpleNamespace(runtime_data=hub)]),
+        async_create_task=asyncio.get_running_loop().create_task,
+        states=None,
+    )
+
+
+def _wifi_manager(wifi: str, hub: OpenThingsHub) -> WifiChangeManager:
     if wifi not in _WIFI:
-        _WIFI[wifi] = WifiChangeManager(SimpleNamespace(async_create_task=asyncio.get_running_loop().create_task))
+        _WIFI[wifi] = WifiChangeManager(_demo_hass(hub))
     return _WIFI[wifi]
 
 
@@ -564,7 +574,7 @@ async def _wifi_answer(hub: OpenThingsHub, command: str, msg: dict[str, Any], wi
     if command == "ble_scan_wifi":
         await asyncio.sleep(0.8)
         return {"ok": True, "current_ssid": "Mat Network", "networks": _WIFI_NETWORKS}
-    mgr = _wifi_manager(wifi)
+    mgr = _wifi_manager(wifi, hub)
     if command == "change_wifi_status":
         return mgr.status(msg["mac"])
     wifi_change.async_change_wifi = _fake_change_wifi(hub, wifi)
@@ -625,12 +635,16 @@ async def _answer(
         return await _wifi_answer(hub, command, msg, wifi)
     if command == "get_sleep_data":
         # The real handler, given just enough of Home Assistant to find the hub.
-        hass = SimpleNamespace(
-            config_entries=SimpleNamespace(async_entries=lambda _domain: [SimpleNamespace(runtime_data=hub)]),
-            states=None,
-        )
         reply = _Reply()
-        await ws_get_sleep_data.__wrapped__(hass, reply, {"id": 1, **msg})
+        await ws_get_sleep_data.__wrapped__(_demo_hass(hub), reply, {"id": 1, **msg})
+        if reply.error:
+            raise web.HTTPBadRequest(text=reply.error[1])
+        return reply.result
+    if command == "get_sleep_history":
+        reply = _Reply()
+        await ws_get_sleep_history.__wrapped__(
+            _demo_hass(hub), reply, {"id": 1, "nights": 365, "skip": 14, **msg}
+        )
         if reply.error:
             raise web.HTTPBadRequest(text=reply.error[1])
         return reply.result

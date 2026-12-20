@@ -131,3 +131,97 @@ def test_debug_rows_are_indexed_once_not_per_overview(monkeypatch: Any) -> None:
         hub.get_sleep_overview(mac, nights=365)
         hub.get_night_detail(mac)
     assert seen[0] == 0
+
+
+def _rev_and_ids(hub: OpenThingsHub) -> tuple[str, list[str]]:
+    engine = hub.devices[LEFT].engine
+    from custom_components.openthings.sleep_engine import history_page
+
+    return hub.sleep_history_rev(LEFT, 14), history_page(engine.history_ids(), 365, 14)
+
+
+def _change_between_slices(hub: OpenThingsHub, mutate: Any) -> list[int]:
+    """Run `mutate` once the first executor slice is about to run (the history moves under the page)."""
+    calls = [0]
+    real = hub._run_blocking
+
+    async def hooked(fn: Any, *args: Any) -> Any:
+        calls[0] += 1
+        mutate(calls[0])
+        return await real(fn, *args)
+
+    hub._run_blocking = hooked
+    return calls
+
+
+def test_a_night_added_between_slices_does_not_repeat_or_drop_rows() -> None:
+    hub = _hub()
+    engine = hub.devices[LEFT].engine
+
+    def add_night(call: int) -> None:
+        if call == 1:
+            engine.ingest_maint_csv(_csv(T0 + NIGHTS * DAY))
+
+    calls = _change_between_slices(hub, add_night)
+    page = asyncio.run(hub.async_get_sleep_overview(LEFT, nights=365, skip=14))
+    ids = [r["night_id"] for r in page["nights"]]
+    rev, want = _rev_and_ids(hub)
+    assert calls[0] > 1  # the page really was built in slices
+    assert len(ids) == len(set(ids))
+    assert ids == want[::-1]
+    assert page["history_rev"] == rev
+
+
+def test_a_night_removed_between_slices_restarts_the_page() -> None:
+    hub = _hub()
+    engine = hub.devices[LEFT].engine
+    victim = engine.history_ids()[0]
+
+    def drop_night(call: int) -> None:
+        if call == 1:
+            del engine.nights[victim]
+
+    _change_between_slices(hub, drop_night)
+    page = asyncio.run(hub.async_get_sleep_overview(LEFT, nights=365, skip=14))
+    ids = [r["night_id"] for r in page["nights"]]
+    assert victim not in ids and len(ids) == len(set(ids))
+    assert ids == _rev_and_ids(hub)[1][::-1]
+    assert page["history_rev"] == hub.sleep_history_rev(LEFT, 14)
+
+
+def test_a_history_that_never_settles_still_delivers_a_page_labelled_with_its_own_revision() -> None:
+    hub = _hub()
+    engine = hub.devices[LEFT].engine
+    before = hub.sleep_history_rev(LEFT, 14)
+
+    def keep_adding(call: int) -> None:
+        engine.ingest_maint_csv(_csv(T0 + (NIGHTS + call) * DAY))
+
+    _change_between_slices(hub, keep_adding)
+    page = asyncio.run(hub.async_get_sleep_overview(LEFT, nights=365, skip=14))
+    ids = [r["night_id"] for r in page["nights"]]
+    assert len(ids) == len(set(ids)) and ids
+    assert page["history_rev"] != before  # built from a later history than the first attempt
+    assert page["history_rev"] != hub.sleep_history_rev(LEFT, 14)  # which has moved again since
+
+
+def test_the_cache_key_of_a_night_is_the_one_it_was_planned_with() -> None:
+    hub = _hub()
+    engine = hub.devices[LEFT].engine
+    rows = {"ASLEEP": {T0 + 60 * i: {"wokeup_forest_proba": 10, "score_awake": 1, "score_light": 2,
+                                     "score_deep": 3, "score_rem": 4, "presence": 1} for i in range(90)}}
+    hub._apply_debug_rows(LEFT, rows)
+    oldest = engine.history_ids()[0]
+
+    def edit_oldest(call: int) -> None:
+        if call == 1:
+            night = engine.nights[oldest]
+            night.samples.pop(next(iter(night.samples)))
+            engine._recompute_night(night)
+
+    _change_between_slices(hub, edit_oldest)
+    asyncio.run(hub.async_get_sleep_overview(LEFT, nights=365, skip=14))
+    # Every cached detail entry is for the night as it is now, or absent: a later page recomputes.
+    again = asyncio.run(hub.async_get_sleep_overview(LEFT, nights=365, skip=14))
+    want = hub.get_sleep_overview(LEFT, nights=365, skip=14)
+    assert again["nights"] == want["nights"]

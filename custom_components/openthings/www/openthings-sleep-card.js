@@ -46,6 +46,7 @@ function fmtTime(epoch) {
 // Instant sleep status for one sleeper. Returns null when the data predates the instant-sleep fields
 // (likely_asleep / sleep_signal), so older data renders exactly as before.
 const AFIB_FLAG_PCT = 50;
+const AFIB_MAX_STEP_S = 90; // a longer step between samples is a gap in the recording
 const LOW_CONFIDENCE_NOTE_MIN = 20;
 const hasNums = (arr) => Array.isArray(arr) && arr.some((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
 const numOrNull = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null);
@@ -224,6 +225,25 @@ function isAsleepStage(code) {
 }
 
 // Peak and flagged minutes of the irregular-rhythm probability, asleep minutes only.
+// Runs of flagged asleep minutes as [first, last + 1) sample indexes. A run ends at a gap in the
+// recording, so two flagged minutes hours apart are never drawn as one long episode.
+function afibRuns(series) {
+  const runs = [];
+  const len = Array.isArray(series?.afib) ? series.afib.length : 0;
+  let runStart = -1;
+  for (let i = 0; i <= len; i++) {
+    const v = i < len && isAsleepStage(series.stage?.[i]) ? Number(series.afib[i]) : NaN;
+    const hit = Number.isFinite(v) && v >= AFIB_FLAG_PCT;
+    const gap = hit && runStart >= 0 && Number(series.t?.[i]) - Number(series.t?.[i - 1]) > AFIB_MAX_STEP_S;
+    if (runStart >= 0 && (!hit || gap)) {
+      runs.push([runStart, i]);
+      runStart = -1;
+    }
+    if (hit && runStart < 0) runStart = i;
+  }
+  return runs;
+}
+
 function afibSummary(night, series) {
   if (night && Object.prototype.hasOwnProperty.call(night, "afib_max")) {
     const max = night.afib_max;
@@ -276,7 +296,7 @@ function spotRecordingProblem(samples, startedAt, endedAt) {
   return "";
 }
 
-function formatNightTriggerMeta(activeNight, overview, snap, matFresh = true) {
+function formatNightTriggerMeta(activeNight, overview, snap, matFresh = true, mainNightId = "") {
   if (!activeNight) {
     return { label: "Last Night", isLive: false, isLastNight: true, isEmpty: true };
   }
@@ -285,7 +305,7 @@ function formatNightTriggerMeta(activeNight, overview, snap, matFresh = true) {
   const anchorTs = Number(activeNight.end_ts || activeNight.start_ts || 0);
   const wakeDate = anchorTs ? localDayStart(new Date(anchorTs * 1000)) : today;
   const daysDiff = Math.round((today.getTime() - wakeDate.getTime()) / 86400000);
-  const isLatest = Boolean(overview?.length && overview[0]?.night_id === activeNight.night_id);
+  const isLatest = Boolean(mainNightId && mainNightId === activeNight.night_id);
   const isLive = Boolean(matFresh && activeNight.in_progress && snap?.in_bed);
   const nap = isDaytimeNap(activeNight);
 
@@ -499,7 +519,15 @@ const LIVE_GRID_S = 0.1; // one trace point per 0.1 s
 const LIVE_AMP_FLOOR = { wave: 0.15, pulse: 0.02 };
 
 // Pure helpers, exported so the card's own tests can exercise them.
-export { afibSummary, chartAxis, chartPath, nearestSampleIndex, spotRecordingProblem };
+// The backend accepts a MAC in any form and answers in lowercase colon form; the card keeps
+// every MAC it selects or compares in that one form.
+function normalizeMac(mac) {
+  const raw = String(mac ?? "").trim().toLowerCase();
+  const hex = raw.replace(/[^0-9a-f]/g, "");
+  return hex.length === 12 ? hex.match(/../g).join(":") : raw;
+}
+
+export { afibRuns, afibSummary, chartAxis, chartPath, nearestSampleIndex, normalizeMac, spotRecordingProblem };
 
 export class OpenThingsSleepCard extends HTMLElement {
   constructor() {
@@ -555,6 +583,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._calibSpot = emptySpotState();
     // The mat the spot state above belongs to; opening the studio for another mat starts it over.
     this._calibStateMac = "";
+    this._studioGen = 0; // bumps each time the studio opens or closes: answers to an older one are dropped
     this._calibDraft = {
       dpEnterMin: 250,
       pForestEnter: 580,
@@ -644,7 +673,7 @@ export class OpenThingsSleepCard extends HTMLElement {
   setConfig(config) {
     this._config = { show_header: true, ...(config || {}) };
     if (config?.mac && !this._selectedMac) {
-      this._selectedMac = config.mac;
+      this._selectedMac = normalizeMac(config.mac);
     }
     if (config?.bed_id && !this._selectedBedId) {
       this._selectedBedId = config.bed_id;
@@ -1456,6 +1485,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     const chosenMac = mac || dev?.mac || this._selectedMac || "";
     if (!chosenMac) return;
     this._studioMac = chosenMac;
+    this._studioGen += 1;
     this._studioOpen = true;
     this._drawerOpen = false;
     this._stopCalibTimer();
@@ -1486,7 +1516,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (prof.base_mmhg !== undefined && prof.base_mmhg !== null) {
       this._calibSpot.emptyMmhg = Number(prof.base_mmhg);
     }
-    const studioFresh = matFreshness(fullDev) === "fresh";
+    const studioFresh = matFreshness(this._latestDeviceSummary(chosenMac) || fullDev) === "fresh";
 
     this._calibMeta = {
       connected: false,
@@ -1540,6 +1570,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   _closeStudio(silent = false) {
     this._studioOpen = false;
+    this._studioGen += 1;
     this._calibSpot.recording = false;
     if (this._calibRecTimer) {
       window.clearInterval(this._calibRecTimer);
@@ -1992,6 +2023,16 @@ export class OpenThingsSleepCard extends HTMLElement {
     ctx.restore();
   }
 
+  // A calibration request belongs to the studio session and mat that made it: its answer may be
+  // applied only while both are still the ones on screen.
+  _studioTicket() {
+    return { gen: this._studioGen, mac: this._studioMac };
+  }
+
+  _studioTicketHolds(t) {
+    return this._studioOpen && t.gen === this._studioGen && t.mac === this._studioMac;
+  }
+
   async _setCalibRate(rateHz) {
     const rate = rateHz === 10 ? 10 : 5;
     if (this._calibRateHz === rate) return;
@@ -2013,6 +2054,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   async _captureEmptyBaseline() {
     if (!this._studioMac) return;
+    const ticket = this._studioTicket();
     this._calibMeta.busy = true;
     this._calibMeta.error = "";
     this._calibMeta.notice = "";
@@ -2021,9 +2063,10 @@ export class OpenThingsSleepCard extends HTMLElement {
       if (this._calibMeta.supportsLive && this._hass) {
         const res = await this._hass.callWS({
           type: `${OT_BRAND.wsPrefix}/calibration_command`,
-          mac: this._studioMac,
+          mac: ticket.mac,
           action: "capture_baseline",
         });
+        if (!this._studioTicketHolds(ticket)) return;
         const baseMmhg = res?.ack?.base_mmhg ?? res?.calibration_profile?.base_mmhg ?? null;
         if (baseMmhg !== null) {
           this._calibSpot.emptyMmhg = Number(baseMmhg);
@@ -2036,14 +2079,15 @@ export class OpenThingsSleepCard extends HTMLElement {
         this._calibMeta.notice = `Captured preview baseline at ${this._calibSpot.emptyMmhg.toFixed(1)} mmHg.`;
       }
     } catch (err) {
+      if (!this._studioTicketHolds(ticket)) return;
       this._calibMeta.error = err?.message || "Failed to capture empty baseline.";
-    } finally {
-      this._calibMeta.busy = false;
-      this._render();
     }
+    this._calibMeta.busy = false;
+    this._render();
   }
 
   async _finishSpotRecording() {
+    const ticket = this._studioTicket();
     if (this._calibRecTimer) {
       window.clearInterval(this._calibRecTimer);
       this._calibRecTimer = null;
@@ -2069,7 +2113,7 @@ export class OpenThingsSleepCard extends HTMLElement {
       try {
         const res = await this._hass.callWS({
           type: `${OT_BRAND.wsPrefix}/calibration_command`,
-          mac: this._studioMac,
+          mac: ticket.mac,
           action: "evaluate_spot",
           empty_mmhg: this._calibSpot.emptyMmhg,
           samples: samples.map((s) => ({
@@ -2079,6 +2123,7 @@ export class OpenThingsSleepCard extends HTMLElement {
             ml_pct: s.ml_pct,
           })),
         });
+        if (!this._studioTicketHolds(ticket)) return;
         if (res?.ok === false) {
           this._calibMeta.error = res.message || "The hub could not score this recording.";
           this._render();
@@ -2089,6 +2134,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         // Keep identical local physics evaluation
       }
     }
+    if (!this._studioTicketHolds(ticket)) return;
     if (rec) {
       const spotObj = { id: `spot_${Date.now()}`, label, ...rec };
       this._calibSpot.spots.push(spotObj);
@@ -2143,6 +2189,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   async _saveStudioProfile() {
     if (!this._hass || !this._studioMac || !this._calibMeta.supportsLive) return;
+    const ticket = this._studioTicket();
     this._calibMeta.busy = true;
     this._calibMeta.error = "";
     this._calibMeta.notice = "";
@@ -2154,7 +2201,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     try {
       const res = await this._hass.callWS({
         type: `${OT_BRAND.wsPrefix}/calibration_command`,
-        mac: this._studioMac,
+        mac: ticket.mac,
         action: "save_profile",
         dp_enter_min: Number(this._calibDraft.dpEnterMin),
         p_forest_enter: Number(this._calibDraft.pForestEnter),
@@ -2172,20 +2219,23 @@ export class OpenThingsSleepCard extends HTMLElement {
             }
           : {}),
       });
+      // The registry changed whichever mat is on screen now.
+      await this._fetchDevicesAndAreas();
+      if (!this._studioTicketHolds(ticket)) return;
       this._calibDraftDirty = false;
       this._calibMeta.calibRev = Number(res?.ack?.calib_rev || this._calibMeta.calibRev);
       this._calibMeta.notice = `Calibration saved to mat NVRAM (rev ${this._calibMeta.calibRev}).`;
-      await this._fetchDevicesAndAreas();
     } catch (err) {
+      if (!this._studioTicketHolds(ticket)) return;
       this._calibMeta.error = err?.message || "Failed to write calibration to mat.";
-    } finally {
-      this._calibMeta.busy = false;
-      this._render();
     }
+    this._calibMeta.busy = false;
+    this._render();
   }
 
   async _resetStudioProfile() {
     if (!this._hass || !this._studioMac || !this._calibMeta.supportsLive) return;
+    const ticket = this._studioTicket();
     this._calibMeta.busy = true;
     this._calibMeta.error = "";
     this._calibMeta.notice = "";
@@ -2193,35 +2243,39 @@ export class OpenThingsSleepCard extends HTMLElement {
     try {
       const res = await this._hass.callWS({
         type: `${OT_BRAND.wsPrefix}/calibration_command`,
-        mac: this._studioMac,
+        mac: ticket.mac,
         action: "reset_defaults",
       });
+      await this._fetchDevicesAndAreas();
+      if (!this._studioTicketHolds(ticket)) return;
       this._calibDraftDirty = false;
       this._calibDraft = { dpEnterMin: 250, pForestEnter: 580, exitEmptyTicks: 15, calEnabled: false };
       this._calibSpot.emptyMmhg = null;
       this._calibMeta.calAnchorActive = false;
       this._calibMeta.calibRev = Number(res?.ack?.calib_rev || this._calibMeta.calibRev);
       this._calibMeta.notice = `Factory detection defaults restored (rev ${this._calibMeta.calibRev}).`;
-      await this._fetchDevicesAndAreas();
     } catch (err) {
+      if (!this._studioTicketHolds(ticket)) return;
       this._calibMeta.error = err?.message || "Failed to reset calibration.";
-    } finally {
-      this._calibMeta.busy = false;
-      this._render();
     }
+    this._calibMeta.busy = false;
+    this._render();
   }
 
   async _rearmStudioHttp() {
     if (!this._hass || !this._studioMac) return;
+    const ticket = this._studioTicket();
     this._calibMeta.error = "";
     try {
       await this._hass.callWS({
         type: `${OT_BRAND.wsPrefix}/calibration_command`,
-        mac: this._studioMac,
+        mac: ticket.mac,
         action: "rearm_http",
       });
+      if (!this._studioTicketHolds(ticket)) return;
       this._calibMeta.notice = "Queued X-Yow-Cmd: live for the mat's next HTTPS session check-in.";
     } catch (err) {
+      if (!this._studioTicketHolds(ticket)) return;
       this._calibMeta.error = err?.message || "Could not queue HTTP wake command.";
     }
     this._render();
@@ -2253,8 +2307,8 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (this._lastSyncedSelect === st.state) return;
     this._lastSyncedSelect = st.state;
     const matched = this._matchBedMemberByLabel(st.state);
-    if (matched && matched.mac && matched.mac !== this._selectedMac) {
-      this._selectedMac = matched.mac;
+    if (matched && matched.mac && normalizeMac(matched.mac) !== this._selectedMac) {
+      this._selectedMac = normalizeMac(matched.mac);
       this._selectedNightId = "";
       this._scrubTs = null;
       this._fetchData(true);
@@ -2311,6 +2365,21 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   // The nights the card works with: what every refresh carries (the recent ones) plus the longer
   // history once it has arrived for this mat.
+  // The newest summary of a mat from the last refresh (changing state such as freshness).
+  _latestDeviceSummary(mac) {
+    const want = normalizeMac(mac);
+    const d = this._data;
+    return [d?.device, d?.partner, ...(d?.devices || [])].find((x) => x && normalizeMac(x.mac) === want) || null;
+  }
+
+  // Last night's main sleep, as the backend picked it (never a nap after it).
+  _mainNightId() {
+    const id = this._data?.main_night_id;
+    const nights = this._overviewNights();
+    if (id && nights.some((n) => n.night_id === id)) return id;
+    return nights[0]?.night_id || "";
+  }
+
   _overviewNights() {
     const recent = this._data?.overview?.nights || [];
     const h = this._history;
@@ -2341,7 +2410,13 @@ export class OpenThingsSleepCard extends HTMLElement {
       })
       .then((page) => {
         if (this._historyAsk !== ask) return;
-        this._history = { mac, rev: page?.history_rev || rev, nights: page?.nights || [] };
+        // A page built from another revision than the one asked for may repeat or miss nights:
+        // leave it out, and let the next refresh (which carries the newer revision) ask again.
+        if (page?.history_rev !== rev) {
+          this._historyAsk = null;
+          return;
+        }
+        this._history = { mac, rev, nights: page.nights || [] };
         this._render();
       })
       .catch(() => {
@@ -2359,7 +2434,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   _dataFitsSelection() {
     const mac = this._data?.device?.mac;
-    return !this._selectedMac || !mac || mac === this._selectedMac;
+    return !this._selectedMac || !mac || normalizeMac(mac) === normalizeMac(this._selectedMac);
   }
 
   async _fetchData(force = false) {
@@ -2380,10 +2455,12 @@ export class OpenThingsSleepCard extends HTMLElement {
       // the user already left.
       const overtaken =
         seq !== this._fetchSeq ||
-        ask.mac !== this._selectedMac ||
+        normalizeMac(ask.mac) !== normalizeMac(this._selectedMac) ||
         ask.bedId !== this._selectedBedId ||
         ask.nightId !== this._selectedNightId;
-      if (overtaken || (ask.mac && res?.device?.mac && res.device.mac !== ask.mac)) return;
+      if (overtaken || (ask.mac && res?.device?.mac && normalizeMac(res.device.mac) !== normalizeMac(ask.mac))) {
+        return;
+      }
       this._data = res;
       this._error = "";
       const hwDevices = [res?.device, res?.partner, ...(res?.devices || [])].filter(Boolean);
@@ -3506,17 +3583,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     let afibMarks = "";
     let hasAfibMarks = false;
     if (Array.isArray(series.afib)) {
-      let runStart = -1;
-      const runs = [];
-      for (let i = 0; i <= len; i++) {
-        const v = i < len && isAsleepStage(series.stage?.[i]) ? Number(series.afib[i]) : NaN;
-        const hit = Number.isFinite(v) && v >= AFIB_FLAG_PCT;
-        if (hit && runStart < 0) runStart = i;
-        if (!hit && runStart >= 0) {
-          runs.push([runStart, i]);
-          runStart = -1;
-        }
-      }
+      const runs = afibRuns(series);
       if (runs.length) {
         hasAfibMarks = true;
         afibMarks = runs
@@ -3621,7 +3688,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     const targetNightId = this._selectedNightId || detail?.night_id || overview[0]?.night_id;
     const activeNight = overview.find((n) => n.night_id === targetNightId) || overview[0];
     const matchingDetail = detail && (!activeNight || detail.night_id === activeNight.night_id) ? detail : null;
-    const isLatestNight = !activeNight || (overview[0] && activeNight.night_id === overview[0].night_id);
+    const isLatestNight = !activeNight || activeNight.night_id === this._mainNightId();
 
     const scoreObj =
       this._scoreMode === "recovery"
@@ -3690,7 +3757,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     const ahiVal = activeNight ? activeNight.ahi : snap.apnea_hypopnea_index;
     const insights = scoreObj?.insights || (isLatestNight ? snap.recovery_insights : []) || [];
 
-    const triggerMeta = formatNightTriggerMeta(activeNight, overview, snap, matFreshness(d?.device) === "fresh");
+    const triggerMeta = formatNightTriggerMeta(activeNight, overview, snap, matFreshness(d?.device) === "fresh", this._mainNightId());
     const recentTrend = overview.slice(0, 14);
     const nightLabels = buildNightLabels(recentTrend);
 
@@ -3970,7 +4037,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     const byDay = groupNightsByLocalDay(overview);
     const isCurrentWeek = weekStart.getTime() >= thisWeekStart.getTime();
     const activeDayKey = activeNight ? localDateKey(activeNight.end_ts || activeNight.start_ts) : "";
-    const isLatestSelected = !activeNight || (overview[0] && activeNight.night_id === overview[0].night_id);
+    const isLatestSelected = !activeNight || activeNight.night_id === this._mainNightId();
     const showJumpLastNight = Boolean(overview.length && (!isLatestSelected || !isCurrentWeek));
 
     const r = 13;
@@ -4301,7 +4368,10 @@ export class OpenThingsSleepCard extends HTMLElement {
       `;
     } else if (this._drawerTab === "placement") {
       const snap = this._data?.current || {};
-      const matFr = matFreshness(curFull);
+      // Freshness changes every few seconds: it comes from the newest response, never from the
+      // device list (which only carries registry and configuration).
+      const liveFull = this._latestDeviceSummary(curFull.mac) || curFull;
+      const matFr = matFreshness(liveFull);
       const matFresh = matFr === "fresh";
       const rawPress = snap.bladder_pressure;
       const pressMmhg = !matFresh
@@ -4374,7 +4444,7 @@ export class OpenThingsSleepCard extends HTMLElement {
                   : baseMmhg !== null
                   ? `Idle baseline ${baseMmhg.toFixed(1)} mmHg`
                   : !matFresh
-                  ? matFr === "never_seen" ? "Mat not seen yet" : `Offline, last seen ${fmtAgo(curFull.last_seen)}`
+                  ? matFr === "never_seen" ? "Mat not seen yet" : `Offline, last seen ${fmtAgo(liveFull.last_seen)}`
                   : pressMmhg !== null
                   ? "No empty-bed reference yet"
                   : "Awaiting pressure sample"
@@ -4399,7 +4469,7 @@ export class OpenThingsSleepCard extends HTMLElement {
           <div class="ot-calib-grid num">
             <div class="ot-calib-card">
               <small>Occupancy & Stage</small>
-              <strong>${snap.in_bed ? "In Bed" : "Out of Bed"}</strong>
+              <strong>${!matFresh ? "--" : snap.in_bed ? "In Bed" : "Out of Bed"}</strong>
               <span>Stage: ${esc(stLabel)}</span>
             </div>
             <div class="ot-calib-card">
@@ -5078,7 +5148,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
     root.querySelectorAll("[data-select-mac]").forEach((btn) => {
       const pick = () => {
-        const mac = btn.getAttribute("data-select-mac");
+        const mac = normalizeMac(btn.getAttribute("data-select-mac"));
         this._selectedMac = mac;
         this._selectedNightId = "";
         this._scrubTs = null;
@@ -5154,9 +5224,9 @@ export class OpenThingsSleepCard extends HTMLElement {
       });
     });
     root.querySelector("[data-cal-jump-latest]")?.addEventListener("click", () => {
-      const latest = this._data?.overview?.nights?.[0];
-      if (latest?.night_id) {
-        this._selectNight(latest.night_id, { closeCalendar: true });
+      const latestId = this._mainNightId();
+      if (latestId) {
+        this._selectNight(latestId, { closeCalendar: true });
       } else {
         this._calendarWeekStart = getWeekStartDate(new Date(), this._getWeekStart());
         this._render();
@@ -6308,7 +6378,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         wiz.hass = this._hass;
         wiz.addEventListener("mat-onboarded", () => this._fetchData(true));
         wiz.addEventListener("open-importer", (ev) => {
-          if (ev.detail?.mac) this._selectedMac = ev.detail.mac;
+          if (ev.detail?.mac) this._selectedMac = normalizeMac(ev.detail.mac);
           this._openDrawer("import", "ha");
         });
       }

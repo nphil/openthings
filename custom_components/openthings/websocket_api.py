@@ -341,6 +341,7 @@ async def ws_get_sleep_data(
     # Only the recent nights travel with every refresh; the rest of the year is `get_sleep_history`,
     # fetched when `history_rev` changes.
     overview = await hub.async_get_sleep_overview(dev.mac, nights=OVERVIEW_RECENT_NIGHTS)
+    overview.pop("history_rev", None)  # the long history has its own, see below
 
     # Find matching bed record (so UI renders shared King Left/Right or "+ Add mat")
     active_bed = None
@@ -374,6 +375,7 @@ async def ws_get_sleep_data(
             "overview": overview,
             "history_rev": hub.sleep_history_rev(dev.mac),
             "recent_nights": OVERVIEW_RECENT_NIGHTS,
+            "main_night_id": dev.engine.main_night_id(),
             "ui_settings": dict(hub.ui_settings),
             "storage_status": hub.get_storage_status(),
             "devices": [_serialize_device_summary(d, hass, hub) for d in hub.devices.values()],
@@ -403,10 +405,9 @@ async def ws_get_sleep_history(
     if dev is None or dev.model != MODEL_WSM02:
         connection.send_result(msg["id"], {"nights": []})
         return
+    # `history_rev` is the revision the delivered rows were built from, not a later one.
     page = await hub.async_get_sleep_overview(dev.mac, nights=msg["nights"], skip=msg["skip"])
-    connection.send_result(
-        msg["id"], {**page, "skip": msg["skip"], "history_rev": hub.sleep_history_rev(dev.mac)}
-    )
+    connection.send_result(msg["id"], {**page, "skip": msg["skip"]})
 
 
 @websocket_api.websocket_command(
