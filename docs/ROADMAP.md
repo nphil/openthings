@@ -6,8 +6,8 @@ The short list: what is happening, what waits on the owner, what needs nights an
 
 **Being finished now: one clean baseline release**
 1. **Integration:** every finding of three code reviews (two independent reviewers) is fixed on the release branch; a final check of the round-3 fixes is running. 600 integration tests pass.
-2. **Firmware `118`** (superseding `117`, which was reviewed and never released): everything in `116` plus rollback that never loses a working network, split-header parsing, durable trial completion, report-slot and replay fixes. Emulator only so far; its pre-flash review is running.
-3. **Then:** release, install `118` on the right mat first and on the left mat after a clean night on the right (owner's OK each time, bed empty), then snoring clips and Detailed night data on for both mats. That makes both mats one baseline for the tests that need nights.
+2. **Firmware `119`** (superseding `117` and `118`, which were reviewed and never released): everything in `116` plus rollback that never loses a working network, split-header parsing, durable trial completion, report-slot and replay fixes. Emulator only so far; its pre-flash review is running.
+3. **Then:** release, install `119` on the right mat first and on the left mat after a clean night on the right (owner's OK each time, bed empty), then snoring clips and Detailed night data on for both mats. That makes both mats one baseline for the tests that need nights.
 
 **Field state now**
 - Home Assistant runs the 0.10.19 beta. Both mats were accepted under the new session rules after the restart (2026-12-20 15:28).
@@ -15,7 +15,7 @@ The short list: what is happening, what waits on the owner, what needs nights an
 - The live heart and breathing view streams on both mats within about a second of opening it (bed empty).
 
 **Waiting on the owner**
-1. The OK to install `118`, at the time, with the bed empty.
+1. The OK to install `119`, at the time, with the bed empty.
 2. The 2-minute daytime test of the live heart and breathing view with a pulse reading (reminder set for 2026-12-21 13:00).
 3. Score formula review on 2026-12-27 (B14, including Recovery treating missing breathing data as perfect).
 
@@ -30,7 +30,7 @@ The short list: what is happening, what waits on the owner, what needs nights an
 
 Hardware under test on the reference two-mat bed (one firmware change per mat at a time, never with someone in bed). The public summary of this is the Firmware Status table in [ONBOARDING.md](ONBOARDING.md#firmware-status); change both together.
 
-Current: right `116` (main Wi-Fi since 2026-12-20 15:36), left `109`. Next: `118` on the right mat, then on the left after a clean night. `118` is emulator-tested only; its field gate is a night without a reboot or loss of coverage, presence correct, and one encrypted Wi-Fi change confirmed. Test a rollback to an unreachable hub with a spare mat, never by isolating a mat in use.
+Current: right `116` (main Wi-Fi since 2026-12-20 15:36), left `109`. Next: `119` on the right mat, then on the left after a clean night. `119` is emulator-tested only; its field gate is a night without a reboot or loss of coverage, presence correct, and one encrypted Wi-Fi change confirmed. Test a rollback to an unreachable hub with a spare mat, never by isolating a mat in use.
 
 ### Previous field measurements
 
@@ -89,12 +89,12 @@ Open bugs (tracked here; give a new one the next number, and move a fixed one to
 | B12 | Both mats lose about 0.7 to 1 mmHg per hour when empty | 2026-12-15 | None so far (presence correct at 27 to 29 mmHg empty); a reboot re-inflates | Hardware | Watch |
 | B13 | Detailed night data: snoring intensity on 51 minutes against a much lower count in the normal report; 33 limb movements per hour | 2026-12-13 | "Snoring minutes" on the card overcount several times over; limb movements per hour cannot be compared with clinical numbers | Hub: `debug_streams.derive_night_detail` counts every minute with `snor_intensity > 0` (that is sound level, not snoring). Week review 2026-12-20 (7 nights, left mat): 354 such minutes, but the mat's own snore probability (`snor_forest_output`) was 50 % or more on only 37 of them, and on those it matched the normal report's snoring minutes. Fix: count a minute as snoring only when the probability is 50 % or more, and show intensity only for those minutes. Limb movements: 28 to 55 per hour, mostly in light sleep, weak match with the normal movement score (r = 0.29); fine for comparing nights, not as a medical index. Stage confidence (56 to 57 % average) behaves as a confidence should: 58 % on minutes that match the report's stage, 51 % on the rest. Extra uploads did not reduce coverage: heart rate 92.5 % near upload times against 82.6 % elsewhere, snoring data 100 % every night | Snoring fixed on `main` (`SNORE_PROBABLE_PCT`), ships in the next release; limb movements stay "compare nights only" |
 | B14 | Score formulas: extra light sleep past 7.5 h lowers the Sleep Score; efficiency can read 100 % at about 80 %; Recovery scores well on missing data | 2026-12-13 | Misleading scores | Hub (`sleep_engine.py`) | Deferred by the owner; review due 2026-12-27 |
-| B17 | Sitting up awake in bed is reported as out of bed: the mat itself sent `out_of_bed`, then `in_bed` about 2 min later (right mat, 2026-12-19 09:11 to 09:13, its sleeper awake and propped up after the partner had left). The hub has no fresh pressure at that moment to contradict it, because per-minute rows arrive 10 to 30 min late | 2026-12-19 | `Anyone in bed` went off, so the noise machine switched off with someone still in bed; a false bed exit also ends the stay early | Firmware (our fast presence hook `yow_presence_hook` in `v101_features.c`, used since `v101`: its exit path counts "dead" ticks while the pressure stays up but the stock presence score `p_forest` is low, which is exactly a still sleeper whose heartbeat it lost); the hub for the night report | Fix in firmware `111` and later: on the right mat since 2026-12-19 (now `116`); the left mat gets it with `118`. Needs nights to confirm on both |
+| B17 | Sitting up awake in bed is reported as out of bed: the mat itself sent `out_of_bed`, then `in_bed` about 2 min later (right mat, 2026-12-19 09:11 to 09:13, its sleeper awake and propped up after the partner had left). The hub has no fresh pressure at that moment to contradict it, because per-minute rows arrive 10 to 30 min late | 2026-12-19 | `Anyone in bed` went off, so the noise machine switched off with someone still in bed; a false bed exit also ends the stay early | Firmware (our fast presence hook `yow_presence_hook` in `v101_features.c`, used since `v101`: its exit path counts "dead" ticks while the pressure stays up but the stock presence score `p_forest` is low, which is exactly a still sleeper whose heartbeat it lost); the hub for the night report | Fix in firmware `111` and later: on the right mat since 2026-12-19 (now `116`); the left mat gets it with `119`. Needs nights to confirm on both |
 | B22 | While someone is in bed the card updates slowly: the stock firmware holds minute records (stage known 10 min late, upload every 3 min awake, every 30 min asleep) and sends them all at bed exit | 2026-12-19 | Card and sensors lag while lying awake in bed; they catch up on getting up | Firmware (stock data path) | Open. Today: the live view is real time on a mat Home Assistant can reach (B18). Later: a small per-minute in-bed update from the firmware, weighed against radio time (the microphone is muted while Wi-Fi sends) |
 | B26 | The live heart and breathing view stayed empty on 19 Dec with the right mat in bed, blamed on its network; with the bed empty both mats answer UDP from the hub at once, the right one from its current network, so the network is not the cause | 2026-12-19 | Live view empty while in bed; the move of the right mat to the main network is not needed for this | Firmware live path in bed (Wi-Fi released between syncs) or hub target | Open. With the bed empty both mats stream at once (2026-12-20, right mat from the main Wi-Fi); still to be seen with someone in bed |
 | B27 | Bluetooth key changes relied on the live key sent by the hub | 2026-12-19 | A replacement hub could change the Bluetooth login | Firmware (proof key) | Field-proven for Wi-Fi: the encrypted move of 2026-12-20 used the device-derived admin key. A Bluetooth key change under it is still emulator only |
 | B30 | The Bluetooth join test failed twice after DHCP (`0,0,1,255,255` at 21:03 and 21:49). It reads the factory target independently of the saved owner and stops before testing the hub | 2026-12-19 | The right mat stays on its old network | Firmware `0x2EA94`, [analysis and capture test](FIRMWARE_RESEARCH.md) | `116` and later use the validated owner. The encrypted move (B31) is the default path now; the Bluetooth join path is still unproven on a real mat |
-| B31 | Moving a mat required Bluetooth and risked stranding it on a network without hub access | 2026-12-19 | A failed move required physical recovery | Firmware, hub and card | Field-proven 2026-12-20: right mat moved over the encrypted check-in with no Bluetooth (offer to signed report in 3 min). `118` makes the rollback safe on every path in the emulator; a rollback to an unreachable hub is still to be tested on a spare mat |
+| B31 | Moving a mat required Bluetooth and risked stranding it on a network without hub access | 2026-12-19 | A failed move required physical recovery | Firmware, hub and card | Field-proven 2026-12-20: right mat moved over the encrypted check-in with no Bluetooth (offer to signed report in 3 min). `119` makes the rollback safe on every path in the emulator; a rollback to an unreachable hub is still to be tested on a spare mat |
 
 ### Bed-state scorecard baseline
 
@@ -133,11 +133,11 @@ Other open items:
 
 ## Planned Next (in this order; one firmware change on a mat at a time)
 
-1. **Baseline release** with firmware `118` (see At a Glance), then `118` on both mats and clips plus Detailed night data on for both.
+1. **Baseline release** with firmware `119` (see At a Glance), then `119` on both mats and clips plus Detailed night data on for both.
 2. **Nights on the baseline:** morning reviews in the order of the review steps above; the items under "Needs nights".
 3. **Bed state sensor in the automations**, then the position test with live readings.
 4. **Score formula review** with the owner on 2026-12-27 (B14).
-5. **Admin-key signing of firmware offers and commands** (open since the `116` review): does not fit in the flash left in `118` (26 B in the extension, 322 B in `console_d`, about 250 to 400 B needed); needs space reclaimed first. Reasoning in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).
+5. **Admin-key signing of firmware offers and commands** (open since the `116` review): does not fit in the flash left in `119` (102 B in the extension, 319 B in `console_d`, about 250 to 400 B needed); needs space reclaimed first. Reasoning in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).
 
 ## Long-Term Direction: Fully Own Firmware
 
