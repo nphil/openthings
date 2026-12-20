@@ -196,6 +196,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
         mac = normalize_mac(call.data["mac"])
         fw_path = str(call.data.get("firmware_path") or "").strip()
         if fw_path:
+            if not str(call.data.get("sha256") or "").strip():
+                raise HomeAssistantError("sha256 is required when firmware_path is given")
             roots = [
                 Path(hass.config.path(FIRMWARE_DIR_NAME)),
                 Path(__file__).resolve().parent / "firmware",
