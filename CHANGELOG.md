@@ -51,11 +51,11 @@
 - **Hydration is now a mass sensor in kg** (`Hydration mass`, device class weight). The old percent entity `{mac}_hydration` is removed from the registry on start; its statistics stay in the database under the old id.
 
 ### Firmware
-- **Test build 117** (not flashed) keeps everything in 116 and fixes what its review found: a rollback never deletes or zero-fills the saved networks (a failed move demotes the new one, and a power cut at any write is recovered), Wi-Fi and re-key headers split across two reads are read, a report that failed to upload three times no longer blocks the next one, a failed radio request is reported as its own result (`radio_busy` on the card), and a completed request cannot be replayed after a reboot.
+- **Test build 118** (not flashed; 117 was built and reviewed but never released) keeps everything in 116 and fixes what the reviews found: a rollback never deletes or zero-fills the saved networks (a failed move demotes the new one, and a power cut at any write is recovered), a Bluetooth move to an already saved network returns to the old primary if the hub cannot be reached, a finished move cannot be rolled back because the trial record could not be erased, Wi-Fi and re-key headers split across two reads are read and the reader's state ends with its response, a report that failed to upload three times no longer blocks the next one, a failed radio request is reported as its own result (`radio_busy` on the card), a completed request cannot be replayed after a reboot (and an unreadable history is never overwritten), a write that could not be read back is settled by the table, and a trial left armed by 116 is settled safely.
 
 ## 0.10.19
 
-Beta for testing on the reference bed: everything below is in; firmware 117 and the remaining card fixes follow in the next release.
+Beta for testing on the reference bed: everything below is in; firmware 118 and the remaining card fixes follow in the next release.
 
 ### Security
 - **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing, with one exception: after a Home Assistant crash a mat may continue a session the hub lost, but only from that mat's own last authenticated address and only when the request names that mat; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
