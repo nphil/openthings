@@ -25,6 +25,7 @@ from .sleep_engine import (
     _valid_rr,
     compute_recovery_score,
     compute_withings_score,
+    vitals_coverage,
 )
 
 # Timestamp alignment window between partner mats (seconds).
@@ -1403,8 +1404,10 @@ def build_fused_night_detail(
         "recovery_score": view.recovery_score,
         "crosstalk": view.crosstalk,
         "estimated_sleep_s": sum(estimated) * 60,
+        "vitals_coverage": vitals_coverage(ordered),
         "series": {
             "t": [s.t for s in ordered],
+            "pending": [1 if (s.live_only and s.stage != 15) else 0 for s in ordered],
             "stage": stages,
             "estimated": estimated,
             "hr": [

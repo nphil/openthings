@@ -30,6 +30,28 @@ AFIB_HIGH_PROBA = 50  # afib_proba (0-100) counted as "high" in asleep minutes
 NEW_NIGHT_GAP_S = 45 * 60
 OVERNIGHT_MERGE_MAX_GAP_S = 3 * 3600
 OVERNIGHT_MERGE_MAX_SPAN_S = 14 * 3600
+# A nap after the main night: an empty stretch of at least NAP_MIN_BREAK_S that follows a
+# stay of at least NAP_MIN_MAIN_STAY_S with at least NAP_MIN_MAIN_SLEEP_S of sleep, and
+# that is followed by at least NAP_MIN_SLEEP_S of sleep, ends the night (see _nap_break).
+NAP_MIN_BREAK_S = 30 * 60
+NAP_MIN_MAIN_STAY_S = 6 * 3600
+NAP_MIN_MAIN_SLEEP_S = 4 * 3600
+NAP_MIN_SLEEP_S = 20 * 60
+
+
+def _nap_break(stay_s: int, sleep_before_s: int, break_s: int, sleep_after_s: int) -> bool:
+    """True when an empty stretch ends the main night and what follows is a nap.
+
+    A bathroom trip or a short spell awake in the small hours stays inside the night:
+    the break must come after a long stay with real sleep (the morning wake) and be
+    followed by real sleep, so a blip on the mat after getting up does not count.
+    """
+    return (
+        break_s >= NAP_MIN_BREAK_S
+        and stay_s >= NAP_MIN_MAIN_STAY_S
+        and sleep_before_s >= NAP_MIN_MAIN_SLEEP_S
+        and sleep_after_s >= NAP_MIN_SLEEP_S
+    )
 
 
 def _opt_int(val: Any) -> int | None:
@@ -79,6 +101,32 @@ def _valid_hrv(val: float | None, quality: int | None, stage: int) -> bool:
     return 5.0 <= val <= 250.0
 
 
+def vitals_coverage(ordered: list[MinuteSample]) -> dict[str, Any]:
+    """How much of the asleep minutes carry a heart and breathing rate the mat vouches for.
+
+    A live-only minute (no gain column yet) counts as pending, never as valid, so a
+    figure read in the morning is not too high: the percentages cover the minutes the
+    6-hourly CSV has delivered, and ``pending_min`` says how many are still to come.
+    """
+    asleep = [s for s in ordered if s.stage in (1, 2, 3)]
+    confirmed = [s for s in asleep if not s.live_only]
+    hr_n = sum(1 for s in confirmed if _valid_hr(s.hr, s.hrrr_gain, s.stage))
+    rr_n = sum(1 for s in confirmed if _valid_rr(s.rr, s.hrrr_gain, s.stage))
+
+    def pct(n: int) -> float | None:
+        return round(100.0 * n / len(confirmed), 1) if confirmed else None
+
+    return {
+        "asleep_min": len(asleep),
+        "confirmed_min": len(confirmed),
+        "pending_min": len(asleep) - len(confirmed),
+        "hr_valid_min": hr_n,
+        "hr_valid_pct": pct(hr_n),
+        "rr_valid_min": rr_n,
+        "rr_valid_pct": pct(rr_n),
+    }
+
+
 @dataclass
 class MinuteSample:
     """Single 60-second biometric epoch from WSM02."""
@@ -103,6 +151,9 @@ class MinuteSample:
     afib_proba: int | None = None
     mvt_score: int | None = None
     hrv_quality: int | None = None
+    # 1 while the minute came only from the live per-minute upload: it has no gain column,
+    # so its heart and breathing rates cannot be judged until the 6-hourly CSV replaces it.
+    live_only: int | None = None
 
     def to_compact_dict(self) -> dict[str, Any]:
         """Serialize non-None sample fields compactly."""
@@ -126,6 +177,7 @@ class MinuteSample:
             ("af", self.afib_proba),
             ("mv", self.mvt_score),
             ("hq", self.hrv_quality),
+            ("lv", self.live_only),
         )
         for key, val in fields:
             if val is not None:
@@ -155,6 +207,7 @@ class MinuteSample:
             afib_proba=_opt_int(raw.get("af")),
             mvt_score=_opt_int(raw.get("mv")),
             hrv_quality=_opt_int(raw.get("hq")),
+            live_only=_opt_int(raw.get("lv")),
         )
 
 
@@ -177,6 +230,7 @@ _SAMPLE_COL_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("af", "afib_proba", "int"),
     ("mv", "mvt_score", "int"),
     ("hq", "hrv_quality", "int"),
+    ("lv", "live_only", "int"),
 )
 
 
@@ -1045,6 +1099,11 @@ class SleepEngine:
             return self.nights[self._active_night_id]
         hist_ids = self._ordered_sleep_history_ids()
         if hist_ids:
+            # Last night, not the nap after it (a nap only shows while someone is in it).
+            while len(hist_ids) > 1 and self._is_nap_after(
+                self.nights[hist_ids[-2]], self.nights[hist_ids[-1]]
+            ):
+                hist_ids.pop()
             return self.nights[hist_ids[-1]]
         ids = self._ordered_night_ids()
         if not ids:
@@ -1071,6 +1130,16 @@ class SleepEngine:
             if drop_id == self._active_night_id and ids:
                 continue
             self.nights.pop(drop_id, None)
+
+    def _beyond_retention(self, epoch: int) -> bool:
+        """True when a row would start a night older than all MAX_STORED_NIGHTS kept ones.
+
+        Such a night is pruned the moment it is created, so the row is dropped instead.
+        """
+        if len(self.nights) < MAX_STORED_NIGHTS:
+            return False
+        oldest = min(n.start_ts for n in self.nights.values())
+        return epoch < oldest - NEW_NIGHT_GAP_S
 
     def _first_occupied_ts(self, night: NightSession) -> int | None:
         occ = [t for t, s in night.samples.items() if s.stage != 15]
@@ -1164,7 +1233,6 @@ class SleepEngine:
 
         if event_type == EVENT_IN_BED:
             if not prev_in_bed:
-                self._clear_push_state()
                 self._begin_stay(ts)
             self.in_bed = True
             gap = ts - prev_ts if prev_ts > 0 else NEW_NIGHT_GAP_S + 1
@@ -1177,7 +1245,6 @@ class SleepEngine:
         elif event_type == EVENT_OUT_OF_BED:
             self._end_stay()
             self.in_bed = False
-            self._clear_push_state()
             night = self._latest_night()
             if night is not None and ts >= night.start_ts:
                 ref_end = self._last_occupied_ts(night) or night.end_ts
@@ -1228,6 +1295,10 @@ class SleepEngine:
             return False
         s = night.samples[max(night.samples)]
         if s.stage == 15 or s.t <= self.push_ts or s.t < self.last_presence_ts - 60:
+            return False
+        if s.t < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
+            # Rows of an earlier stay, or of the settling minutes of this one (the mat
+            # pushes a false "asleep" for the minute of every bed entry): no evidence.
             return False
         if self.partner_signal:
             # These minutes describe the partner. Skip them for good, so only a
@@ -1398,13 +1469,19 @@ class SleepEngine:
         self._empty_press_recent = [*self._empty_press_recent[-2:], press]
 
     def _begin_stay(self, ts: int) -> None:
+        """Start of a stay, from an event, a sample row or an import: one place resets the state."""
+        self._clear_push_state()
         self.bed_entry_ts = ts
         self.stay_empty_press = min(self._empty_press_recent) if self._empty_press_recent else None
         self.partner_signal = False
         self.bed_asleep, self.bed_since, self.bed_reason, self.bed_partner_ts = False, ts, "entry", 0
 
     def _end_stay(self) -> None:
-        """Keep the full load of a long stay as a reference for later nights."""
+        """End of a stay, from an event, a sample row or a completed activity.
+
+        Keeps the full load of a long stay as a reference for later nights.
+        """
+        self._clear_push_state()
         loads = [load for _, load in self.stay_loads()]
         full = self.full_load(loads) if len(loads) >= 60 else None
         if full is not None and full > 0:
@@ -1555,6 +1632,8 @@ class SleepEngine:
                 rows_added += 1
                 continue
 
+            if self._beyond_retention(ts):
+                continue
             night = self._ensure_night_for_ts(ts)
             night.samples[ts] = sample
             self._apply_row_presence(ts, sample.stage, night)
@@ -1566,6 +1645,7 @@ class SleepEngine:
 
         self._finalize_stale_nights(max(latest_ts, self.last_presence_ts, self.last_idle_ts))
         self._merge_overnight_splits()
+        self._split_nap_breaks()
 
         if rows_added > 0 or touched:
             self._bump_rev()
@@ -1646,10 +1726,12 @@ class SleepEngine:
                         rows_added += 1
                         continue
                 else:
+                    if self._beyond_retention(ts):
+                        continue
                     night = self._ensure_night_for_ts(ts)
 
                 existing = night.samples.get(ts)
-                sample = existing if existing is not None else MinuteSample(t=ts)
+                sample = existing if existing is not None else MinuteSample(t=ts, live_only=1)
                 for attr, parsed in parsed_fields.items():
                     cur = getattr(sample, attr)
                     if cur is not None and existing is not None and attr != "stage":
@@ -1667,6 +1749,7 @@ class SleepEngine:
             self._recompute_night(self.nights[nid])
         self._finalize_stale_nights(max(self.last_presence_ts, self.last_idle_ts))
         self._merge_overnight_splits()
+        self._split_nap_breaks()
         if rows_added > 0 or touched:
             self._bump_rev()
         return rows_added
@@ -1801,6 +1884,8 @@ class SleepEngine:
             and end_ts >= self.last_presence_ts
         ):
             self.last_presence_ts = end_ts
+            if self.in_bed:
+                self._end_stay()
             self.in_bed = False
 
         self._recompute_night(target)
@@ -1872,13 +1957,12 @@ class SleepEngine:
             if overlap_ids and not overwrite_existing:
                 continue
             if overlap_ids and overwrite_existing:
-                for nid in overlap_ids:
-                    if nid == self._active_night_id and self.in_bed:
-                        continue
-                    self.nights.pop(nid, None)
-                # Skip overwriting an actively running in-bed session
-                if any(nid in self.nights for nid in overlap_ids):
+                # Decide the whole replacement first: an actively running in-bed session
+                # is never overwritten, and then nothing else is deleted either.
+                if self.in_bed and self._active_night_id in overlap_ids:
                     continue
+                for nid in overlap_ids:
+                    self.nights.pop(nid, None)
 
             lt = time.localtime(src.start_ts)
             base_id = src.night_id or time.strftime("%Y-%m-%d_%H%M", lt)
@@ -2192,8 +2276,10 @@ class SleepEngine:
             "completed": night.completed,
             "withings_score": ws,
             "recovery_score": rs,
+            "vitals_coverage": vitals_coverage(ordered),
             "series": {
                 "t": [s.t for s in ordered],
+                "pending": [1 if (s.live_only and s.stage != 15) else 0 for s in ordered],
                 "stage": [
                     0
                     if (sleep_start_ts is not None and s.t < sleep_start_ts and s.stage in (1, 2, 3))
@@ -2283,6 +2369,100 @@ class SleepEngine:
         if finalized:
             self._drop_phantom_nights()
 
+    @staticmethod
+    def _sleep_minutes_s(night: NightSession) -> int:
+        return 60 * sum(1 for s in night.samples.values() if s.stage in (1, 2, 3))
+
+    def _is_nap_after(self, prev: NightSession, nxt: NightSession) -> bool:
+        """True when nxt is a nap that follows the main night prev (see _nap_break)."""
+        if nxt.start_ts - prev.end_ts > OVERNIGHT_MERGE_MAX_GAP_S + NEW_NIGHT_GAP_S:
+            return False
+        prev_occ = [t for t, s in prev.samples.items() if s.stage != 15]
+        nxt_occ = [t for t, s in nxt.samples.items() if s.stage != 15]
+        if not prev_occ or not nxt_occ:
+            return False
+        break_s = min(nxt_occ) - max(prev_occ)
+        if break_s > OVERNIGHT_MERGE_MAX_GAP_S:
+            return False
+        return _nap_break(
+            max(prev_occ) - min(prev_occ),
+            self._sleep_minutes_s(prev),
+            break_s,
+            self._sleep_minutes_s(nxt),
+        )
+
+    def _nap_cut(self, night: NightSession) -> int | None:
+        """First occupied minute of a nap inside night (the break before it), or None."""
+        occ = sorted(t for t, s in night.samples.items() if s.stage != 15)
+        if len(occ) < 2:
+            return None
+        total_sleep = self._sleep_minutes_s(night)
+        sleep_before = 0
+        for prev_t, t in zip(occ, occ[1:]):
+            if night.samples[prev_t].stage in (1, 2, 3):
+                sleep_before += 60
+            if t - prev_t >= NAP_MIN_BREAK_S and _nap_break(
+                prev_t - occ[0], sleep_before, t - prev_t, total_sleep - sleep_before
+            ):
+                return t
+        return None
+
+    def _split_nap_breaks(self) -> bool:
+        """Cut a nap that was merged into the night before it into its own session.
+
+        Minute rows of a nap after a break shorter than NEW_NIGHT_GAP_S join the night
+        before (the night extends 45 min past its last occupied row). Run after every
+        ingest and on load, so a nap is split as soon as it holds enough sleep and a
+        night stored before this rule is repaired.
+        """
+        changed = False
+        for nid in self._ordered_night_ids():
+            night = self.nights[nid]
+            while True:
+                cut = self._nap_cut(night)
+                if cut is None:
+                    break
+                # Firmware totals the minute rows cannot back would be lost by a split.
+                if self._firmware_sleep_s(night) > self._sleep_minutes_s(night) + 15 * 60:
+                    break
+                night = self._split_night_at(night, cut)
+                changed = True
+        if changed:
+            self._prune_nights()
+        return changed
+
+    def _split_night_at(self, night: NightSession, cut: int) -> NightSession:
+        """Split night so that the occupied minute `cut` starts a new session; return it."""
+        before_last = max(t for t, s in night.samples.items() if s.stage != 15 and t < cut)
+        late = {t: s for t, s in night.samples.items() if t >= cut - 300}
+        early = {t: s for t, s in night.samples.items() if t <= before_last + 300}
+        base_id = time.strftime("%Y-%m-%d_%H%M", time.localtime(cut))
+        nap_id = base_id
+        suffix = 1
+        while nap_id in self.nights:
+            nap_id = f"{base_id}_{suffix}"
+            suffix += 1
+        nap = NightSession(
+            night_id=nap_id,
+            start_ts=min(late),
+            end_ts=max(night.end_ts, max(late)),
+            in_progress=night.in_progress,
+            completed=night.completed,
+            samples=late,
+        )
+        night.samples = early
+        night.end_ts = before_last
+        night.in_progress = False
+        night.completed = True
+        night.activity_summary.clear()
+        night.night_events.clear()
+        self.nights[nap_id] = nap
+        if self._active_night_id == night.night_id and self.in_bed:
+            self._active_night_id = nap_id
+        self._recompute_night(night)
+        self._recompute_night(nap)
+        return nap
+
     def _merge_overnight_splits(self) -> bool:
         """Merge adjacent sleep sessions separated by <= 3h within a <= 14h window.
 
@@ -2321,6 +2501,7 @@ class SleepEngine:
                 -300 <= gap_s <= OVERNIGHT_MERGE_MAX_GAP_S
                 and (combined_end - combined_start) <= OVERNIGHT_MERGE_MAX_SPAN_S
                 and not self._merge_would_lose_firmware_totals(prev, nxt)
+                and not self._is_nap_after(prev, nxt)
             ):
                 for ts, sample in nxt.samples.items():
                     if ts not in prev.samples or prev.samples[ts].stage == 15:
@@ -2345,10 +2526,20 @@ class SleepEngine:
 
     @staticmethod
     def _firmware_sleep_s(night: NightSession) -> int:
-        return sum(
-            _opt_int(night.activity_summary.get(k)) or 0
-            for k in ("sleep_light", "sleep_deep", "sleep_rem")
-        )
+        """Firmware sleep total of a night, read as scoring reads it (`_derive_night_metrics`):
+        each stage from `activity_summary`, else from `night_events`."""
+        total = 0
+        for summary_key, event_key in (
+            ("sleep_light", "lightsleepduration"),
+            ("sleep_deep", "deepsleepduration"),
+            ("sleep_rem", "remsleepduration"),
+        ):
+            val = _opt_int(night.activity_summary.get(summary_key))
+            if val is None:
+                val = _opt_int(night.night_events.get(event_key))
+            if val is not None and val > 0:
+                total += val
+        return total
 
     def _merge_would_lose_firmware_totals(self, prev: NightSession, nxt: NightSession) -> bool:
         """True when merging would discard firmware totals that minute samples cannot replace."""
@@ -2435,6 +2626,7 @@ class SleepEngine:
                     for t, s in latest_night.samples.items()
                 )
                 if had_occ or max_ts >= self.last_presence_ts + ROW_EXIT_GRACE_S:
+                    self._end_stay()
                     self.in_bed = False
                     self.last_presence_ts = max_ts
 
@@ -2507,6 +2699,7 @@ class SleepEngine:
         eng._reconcile_trailing_idle()
         eng._drop_phantom_nights()
         eng._merge_overnight_splits()
+        eng._split_nap_breaks()
         for nid in eng._ordered_night_ids():
             eng._recompute_night(eng.nights[nid])
         eng._prune_nights()
