@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Setup no longer hangs on "Checking the mat" with a plain USB Bluetooth adapter (issue 3).** Turning on notifications (15 s), pairing (30 s) and reading the packet size (5 s) each have a time limit, and the whole first check has one deadline (90 s). When one is hit the wizard says which step stalled and that a plain USB adapter may not support the pairing the mat asks for; an ESPHome Bluetooth proxy is the tested way. Cancelling or hitting the deadline always drops the Bluetooth link.
+- **Bluetooth errors are judged by their type before any words in their text.** A pairing refusal, a stalled step or a connector error is no longer reported as "firmware missing" or an account-key problem. A second task for the same mat is refused after 30 s instead of waiting forever.
+- **Packet size on a local adapter.** BlueZ says 23 until asked; the real size is now read first, and the 20-byte writes stay as the fallback.
+- **The Wi-Fi scan can no longer fail the whole first check.** The mat is still identified, the wizard says the scan did not finish, lets you type the network name and offers to check again. Networks that arrived before a missing end marker are kept.
+- **Write modes.** The setup channel and the firmware upload only use write modes the characteristic really has.
+- **Firmware images** in `openthings_firmware` are found by the name pattern `wsm02_yow_<number>.bin` and by their header, and the highest version wins. The "no firmware" message names the recommended version.
+- **Safer setup session.** The Wi-Fi password and the keys are kept out of the session's printout and dropped when setup completes. The wizard waits for the real reload instead of a fixed 1.5 s. Plain HTTP is not offered, and is refused, when it is switched off. `user_id` must be 1 or more.
+- **Services** that talk to a mat or import data (`send_command`, `stage_wifi_ota`, `flash_ble_firmware`, `scan_wifi`, `configure_wifi`, `configure_owner_target`, `import_withings_sleep`) now need an administrator. The data export download does too, and copies the nights on the event loop before packing them.
+- **A hub that fails to start is not published** to services, the wizard or the cards. Home Assistant stopping cancels running checks and setups, so no mat is left on a Bluetooth link.
+- **Live streams** always end by themselves (default 5 minutes, also without the heart-rate view) and when the integration unloads. Mat keys are hidden from Home Assistant's websocket debug log. Diagnostics no longer include the firmware download address with its token. Firmware files are written through a private temp file.
+
+### Added
+- **Cancel on "Checking the mat"**, with the seconds so far. Closing the wizard cancels the check on the server. Answers for a closed, re-opened or other-mat wizard are ignored.
+- **Support report:** a step-by-step record of the newest Bluetooth task (also while it is still running, with the last step and how long ago it was), the adapter type, the bleak, bleak-retry-connector and habluetooth versions, the BlueZ version, and the age of the service table. Snoring clip log lines are counted, not listed.
+
 ## 0.10.18
 
 ### Added

@@ -168,7 +168,11 @@ def test_log_memory_takes_openthings_lines_only_and_stays_small() -> None:
 def test_websocket_command_reports_on_the_mat_being_set_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hub = _hub(tmp_path)
     manager = SimpleNamespace(get_session=lambda _addr: None, last_probe={NEW_BLE: FAILED_CHECK})
+    async def _executor(func: Any, *args: Any) -> Any:
+        return func(*args)
+
     hass = SimpleNamespace(
+        async_add_executor_job=_executor,
         config=SimpleNamespace(location_name="Castle"),
         states=SimpleNamespace(async_all=lambda _domain: [SimpleNamespace(entity_id="person.robin", attributes={"friendly_name": "Robin Hood"}, state="home")]),
     )
@@ -176,6 +180,8 @@ def test_websocket_command_reports_on_the_mat_being_set_up(tmp_path: Path, monke
     monkeypatch.setattr(ws_mod, "_get_onboarding_manager", lambda _hass: manager)
     monkeypatch.setattr(ws_mod.ar, "async_get", lambda _hass: SimpleNamespace(async_list_areas=lambda: [SimpleNamespace(name="Attic")]))
     monkeypatch.setattr(ws_mod, "gatt_seen", lambda _addr: GATT)
+    monkeypatch.setattr(ws_mod, "read_bluez_version", lambda: "5.79")
+    monkeypatch.setattr(ws_mod, "scanner_kinds", lambda _hass: {"local adapter": 1})
     REPORT_LOG.entries.clear()
     REPORT_LOG.entries.append((NOW, "WARNING", "onboarding", "Robin Hood of Castle could not be reached"))
 
@@ -193,3 +199,47 @@ def test_websocket_command_reports_on_the_mat_being_set_up(tmp_path: Path, monke
     text = sent[0]["markdown"]
     assert "Error: `ble_timeout`" in text and "layout 2 of 2 known" in text
     assert "[person] of [home] could not be reached" in text
+
+
+def test_report_shows_a_check_that_is_still_running_with_its_steps_and_no_secret(tmp_path: Path) -> None:
+    """A probe that hangs leaves no log line; the step record says where it is stuck."""
+    trail = {
+        "running": True,
+        "elapsed_s": 47.0,
+        "idle_s": 32.0,
+        "steps": [
+            {"at": 0.0, "text": f"first check of {NEW_BLE}"},
+            {"at": 1.2, "text": "connected through a local adapter, MTU 23"},
+            {"at": 15.0, "text": "Turning on notifications (secret=0123456789abcdef0123456789abcdef)"},
+        ],
+    }
+    environment = {
+        "versions": {"bleak": "3.1.0", "bleak-retry-connector": "4.4.3", "habluetooth": "9.0.0"},
+        "bluez": "5.79",
+        "scanners": {"local adapter": 1},
+    }
+    text = build_support_report(
+        _hub(tmp_path), ha_version="2099.1.0", ble_address=NEW_BLE, trail=trail, environment=environment, now=NOW
+    )
+    assert "still running after 47 s" in text and "32 s ago" in text
+    assert "Turning on notifications" in text and "MTU 23" in text
+    assert "bleak 3.1.0" in text and "BlueZ 5.79" in text and "1 local adapter" in text
+    assert "Nothing recorded yet" not in text
+    for private in (NEW_BLE, "0123456789abcdef0123456789abcdef"):
+        assert private not in text
+
+
+def test_report_counts_snoring_clip_lines_without_their_times_and_dates_the_service_table(tmp_path: Path) -> None:
+    entries = [
+        (NOW - 30, "INFO", "hub", "Snoring clip stored mac=aa:bb:cc:00:00:01 seconds=12"),
+        (NOW - 20, "DEBUG", "hub", "snoring clip retention pass"),
+        (NOW - 10, "WARNING", "hub", "Snoring clip retention pass failed"),
+    ]
+    text = build_support_report(
+        _hub(tmp_path), ha_version="2099.1.0", entries=entries, ble_address=NEW_BLE,
+        gatt={**GATT, "seen_at": NOW - 600}, now=NOW,
+    )
+    assert "Snoring clip stored" not in text and "retention pass\n" not in text
+    assert "retention pass failed" in text, "a warning is a problem report, not a sleep signal"
+    assert "2 snoring clip log lines left out" in text
+    assert "service table was read 10 min ago" in text

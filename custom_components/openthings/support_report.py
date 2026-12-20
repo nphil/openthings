@@ -78,6 +78,8 @@ _PASSWORD = re.compile(
 # Routine log lines that say when someone got into or out of bed, fell asleep or woke up.
 # They are left out of the report; a warning or an error is always kept.
 _LIFE_LINES = ("Event ingested", "Activity ingested", "Partner signal")
+# Lines about snoring clips show when someone slept; below warnings they are left out, only counted.
+_CLIP_LINES = re.compile(r"snor(?:e|ing)[ _-]*clip", re.IGNORECASE)
 _HOME_DIR = re.compile(r"(/home/|/Users/)[^/\s]+")
 # Too common to be private, and replacing them would garble ordinary log text.
 _PLAIN_WORDS = frozenset(
@@ -158,7 +160,7 @@ def _setup_names(setup: Mapping[str, Any]) -> dict[str, str]:
     return names
 
 
-def _setup_lines(setup: Mapping[str, Any] | None, gatt: Mapping[str, Any] | None) -> list[str]:
+def _setup_lines(setup: Mapping[str, Any] | None, gatt: Mapping[str, Any] | None, trail_running: bool = False, now: float = 0.0) -> list[str]:
     lines = ["", "#### Setup of the selected mat", ""]
     if setup:
         if setup.get("stage"):
@@ -187,6 +189,8 @@ def _setup_lines(setup: Mapping[str, Any] | None, gatt: Mapping[str, Any] | None
         else:
             layout = "found by its properties, not a known layout"
         lines.append(f"- Bluetooth setup channel: {f'{chosen} ({layout})' if chosen else 'none found'}")
+        if gatt.get("seen_at"):
+            lines.append(f"- This service table was read {_age(now, gatt['seen_at'])}, by the newest connection to this mat")
         if gatt.get("mtu"):
             lines.append(f"- Bluetooth packet size (MTU): {gatt['mtu']}")
         lines += ["", "Bluetooth services the mat offered:", "", "```text"]
@@ -194,8 +198,44 @@ def _setup_lines(setup: Mapping[str, Any] | None, gatt: Mapping[str, Any] | None
             lines.append(service["service"])
             lines += [f"  {char['uuid']}  {', '.join(char['properties'])}" for char in service["characteristics"]]
         lines.append("```")
-    elif not setup:
+    elif not setup and not trail_running:
         lines.append("- Nothing recorded yet: no check of this mat has run since Home Assistant started.")
+    return lines
+
+
+def _environment_lines(environment: Mapping[str, Any] | None) -> list[str]:
+    if not environment:
+        return []
+    lines = []
+    versions = environment.get("versions") or {}
+    parts = [f"{name} {version}" for name, version in versions.items()]
+    if environment.get("bluez"):
+        parts.append(f"BlueZ {environment['bluez']}")
+    if parts:
+        lines.append(f"- Bluetooth software: {', '.join(parts)}")
+    scanners = environment.get("scanners") or {}
+    if scanners:
+        lines.append("- Bluetooth in Home Assistant: " + ", ".join(f"{n} {kind}" for kind, n in scanners.items()))
+    else:
+        lines.append("- Bluetooth in Home Assistant: no connectable adapter or proxy found")
+    return lines
+
+
+def _trail_lines(trail: Mapping[str, Any] | None) -> list[str]:
+    """Step-by-step account of the newest Bluetooth task on this mat, kept whatever the log level is."""
+    if not trail or not trail.get("steps"):
+        return []
+    steps = list(trail["steps"])
+    if trail.get("running"):
+        status = (
+            f"still running after {trail.get('elapsed_s', 0):.0f} s; the last step was "
+            f"{trail.get('idle_s', 0):.0f} s ago: {steps[-1]['text']}"
+        )
+    else:
+        status = f"ended after {trail.get('elapsed_s', 0):.0f} s"
+    lines = ["", f"#### Bluetooth steps of the newest task ({status})", "", "```text"]
+    lines += [f"+{step['at']:.1f}s  {step['text']}" for step in steps]
+    lines.append("```")
     return lines
 
 
@@ -209,13 +249,17 @@ def build_support_report(
     gatt: Mapping[str, Any] | None = None,
     about_mac: str = "",
     names: Mapping[str, str] | None = None,
+    trail: Mapping[str, Any] | None = None,
+    environment: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> str:
     """The report as Markdown, with private details already replaced by placeholders.
 
     `ble_address` is the mat being set up (with `setup`, its wizard state or first check,
     and `gatt`, what it offered over Bluetooth); `about_mac` a mat that is already set up.
-    `names` maps further private text (people, rooms) to placeholders.
+    `names` maps further private text (people, rooms) to placeholders. `trail` is the step
+    record of the newest Bluetooth task (`ble_ota.setup_trail`), also while it is still
+    running; `environment` the Bluetooth software and adapters in use.
     """
     now = time.time() if now is None else now
     devices = list(hub.devices.values()) if hub is not None else []
@@ -244,6 +288,7 @@ def build_support_report(
         f"- Made {time.strftime('%Y-%m-%d %H:%M', time.gmtime(now))} UTC",
         f"- Mats set up: {len(devices)}" if hub is not None else "- OpenThings is not running (the hub is not loaded)",
     ]
+    head += _environment_lines(environment)
     for number, dev in enumerate(devices, 1):
         facts = [
             _model(dev.model),
@@ -265,7 +310,8 @@ def build_support_report(
         marker = " (this report is about this mat)" if about_mac and normalize_mac(about_mac) == dev.mac else ""
         head.append(f"  - mat {number}: {', '.join(facts)}{marker}")
 
-    body = _setup_lines(setup, gatt) if (ble_address or setup or gatt) else []
+    body = _setup_lines(setup, gatt, bool(trail and trail.get("running")), now) if (ble_address or setup or gatt) else []
+    body += _trail_lines(trail)
     foot = [
         "",
         "Removed before export: device and network addresses, account numbers, names of mats, people, beds, "
@@ -273,10 +319,12 @@ def build_support_report(
         "was in bed or asleep.",
     ]
 
+    entries = list(entries)
+    clip_lines = sum(1 for _c, level, _m, text in entries if level in ("INFO", "DEBUG") and _CLIP_LINES.search(text))
     shown = [
         f"{time.strftime('%m-%d %H:%M:%S', time.gmtime(created))} {level} {module}: {redact(text)[:ENTRY_MAX]}"
-        for created, level, module, text in list(entries)
-        if level not in ("INFO", "DEBUG") or not text.startswith(_LIFE_LINES)
+        for created, level, module, text in entries
+        if level not in ("INFO", "DEBUG") or not (text.startswith(_LIFE_LINES) or _CLIP_LINES.search(text))
     ][-LOG_SHOWN:]
     fixed = redact("\n".join(head + body))
     room = REPORT_MAX - len(fixed) - len(foot[1]) - 200
@@ -284,6 +332,8 @@ def build_support_report(
         del shown[0]  # the oldest entries go first
     if shown:
         log = ["", f"<details><summary>Log: newest {len(shown)} entries (times in UTC)</summary>", "", "```text", *shown, "```", "", "</details>"]
+        if clip_lines:
+            log.append(f"{clip_lines} snoring clip log lines left out (their times would show when someone slept).")
     else:
         log = ["", "Log: no OpenThings entries since Home Assistant started."]
     return "\n".join([fixed, *log, *foot]) + "\n"

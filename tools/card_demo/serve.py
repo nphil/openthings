@@ -27,6 +27,10 @@ URL parameters, all optional and combinable:
         job_paused        setup pauses and asks to unplug and replug the mat; Continue finishes
         job_fail          setup fails while preparing the firmware (Retry keeps failing)
         wifi_fail         setup fails on Wi-Fi (Wi-Fi retry fields); retrying finishes
+        probe_hang        mat check never answers: "Checking the mat" shows the seconds and a Cancel button
+        probe_stalled     mat check fails because the adapter stopped answering (error code ble_stalled)
+        probe_refused     mat check fails because the adapter refused pairing (error code ble_adapter_refused)
+        scan_warning      mat check passed, but the Wi-Fi scan never ended: type the name, or check again
         job_cancelled     setup was cancelled
         complete          setup done, with the old-Withings-history panel
     manual=1              with scenario: only open the wizard, do not click through it
@@ -73,7 +77,12 @@ from homeassistant.const import __version__ as HA_VERSION  # noqa: E402
 
 from custom_components.openthings import wifi_change  # noqa: E402
 from custom_components.openthings.calibration import admin_key, siphash24  # noqa: E402
-from custom_components.openthings.ble_ota import BleAuthRequiredError, BleChannelNotFoundError  # noqa: E402
+from custom_components.openthings.ble_ota import (  # noqa: E402
+    BleAdapterRefusedError,
+    BleAuthRequiredError,
+    BleChannelNotFoundError,
+    BleStepTimeoutError,
+)
 from custom_components.openthings.const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MODEL_WSM02  # noqa: E402
 from custom_components.openthings.firmware_images import FirmwareBuildError  # noqa: E402
 from custom_components.openthings.hub import OpenThingsHub  # noqa: E402
@@ -251,7 +260,7 @@ def _discover(hub: OpenThingsHub, scenario: str = "") -> dict[str, Any]:
 DEMO_BLE = "AA:BB:CC:00:00:20"
 DEMO_WIFI_MAC = "AA:BB:CC:00:00:30"
 _WIZARD_COMMANDS = {
-    "onboarding_probe", "onboarding_start", "onboarding_status", "onboarding_resume", "onboarding_cancel",
+    "onboarding_probe", "onboarding_cancel_probe", "onboarding_start", "onboarding_status", "onboarding_resume", "onboarding_cancel",
     "import_sources", "import_from_ha_withings",
 }
 # One setup run at a time: which story is playing, when it began, and how far in it already is.
@@ -364,6 +373,7 @@ UNKNOWN_GATT = [
      "characteristics": [{"uuid": "00000061-5749-5448-0041-000000000000", "properties": ["read", "write"]}]},
 ]
 _LAST_PROBE: dict[str, dict[str, Any]] = {}
+_PROBE_CANCELLED = asyncio.Event()
 
 
 def _probe(msg: dict[str, Any], scenario: str, hub: OpenThingsHub) -> dict[str, Any]:
@@ -385,16 +395,22 @@ def _probe_result(msg: dict[str, Any], scenario: str, hub: OpenThingsHub) -> dic
     if scenario == "probe_fail":
         offered = [char["uuid"] for service in UNKNOWN_GATT for char in service["characteristics"]]
         return _probe_failure(addr, BleChannelNotFoundError(addr, offered))
+    if scenario == "probe_stalled":
+        return _probe_failure(addr, BleStepTimeoutError("Turning on notifications", 15))
+    if scenario == "probe_refused":
+        return _probe_failure(addr, BleAdapterRefusedError("Pairing", "BleakDBusError: org.bluez.Error.AuthenticationFailed"))
     if scenario == "auth_needed" and len(str(msg.get("kl_secret", "")).strip()) != 32:
         return _probe_failure(addr, BleAuthRequiredError(addr))
     keyed = scenario == "auth_needed"
+    warned = scenario == "scan_warning"
     return {
+        "scan_warning": "The mat did not finish listing Wi-Fi networks. Type the network name yourself, or check again to scan once more." if warned else "",
         "ok": True, "needs_auth": False, "ble_address": addr, "wifi_mac": DEMO_WIFI_MAC, "model": MODEL_WSM02, "model_code": "WSM02",
         "model_label": "Withings Sleep", "mfg_id": "", "source": "demo", "rssi": -54,
         "auth_mode": "kl_secret" if keyed else "noauth", "has_factory_secret": not keyed,
         "firmware_version": 6201, "bootloader_version": 6, "needs_flash": True, "firmware_ready": True,
         "target_firmware_version": 105, "saved_ssid": "",
-        "aps": [{"ssid": "Demo Wi-Fi", "rssi": -48}, {"ssid": "Demo Guest", "rssi": -71}],
+        "aps": [] if warned else [{"ssid": "Demo Wi-Fi", "rssi": -48}, {"ssid": "Demo Guest", "rssi": -71}],
         "beds": _enrich_beds_with_persons(None, hub.list_beds()), "lan_host": "192.0.2.10",
     }
 
@@ -599,6 +615,13 @@ async def _answer(
         if report == "fail":
             raise web.HTTPBadRequest(text="The OpenThings hub is not loaded.")
         return _support_report(hub, msg, scenario)
+    if command == "onboarding_probe" and scenario == "probe_hang":
+        _PROBE_CANCELLED.clear()
+        await _PROBE_CANCELLED.wait()  # a real stuck check answers only when it is cancelled
+        return {"ok": False, "needs_auth": False, "ble_address": str(msg.get("ble_address") or DEMO_BLE), "error_code": "cancelled"}
+    if command == "onboarding_cancel_probe":
+        _PROBE_CANCELLED.set()
+        return {"ok": True, "cancelled": True}
     if command in _WIZARD_COMMANDS:
         return _wizard_answer(command, msg, scenario, hub)
     if command == "set_ui_setting":

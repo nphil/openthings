@@ -70,7 +70,7 @@ async def async_get_config_entry_diagnostics(
                     "in_bed": dev.engine.in_bed,
                     "hardware_settings": dict(dev.hardware_settings),
                     "dual_mat_fusion": snap.get("crosstalk") if dev.model == MODEL_WSM02 else None,
-                    "wifi_ota": {k: v for k, v in ota.items() if k != "token"}
+                    "wifi_ota": {k: v for k, v in ota.items() if k not in ("token", "url")}
                     if ota
                     else None,
                 }

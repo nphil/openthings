@@ -248,6 +248,9 @@ def test_init_port_bind_not_ready_device_removal_and_path_traversal(tmp_path: Pa
         raise AssertionError("Expected ConfigEntryNotReady")
     except ConfigEntryNotReady:
         pass
+    # A hub that did not start is not published to services, the wizard or the cards.
+    assert fake_entry.runtime_data is None
+    assert "e_fail" not in fake_hass.data.get(DOMAIN, {})
 
     # Shared bed removal blocked while 2 mats active; individual device removal cleans options
     dev_a = {

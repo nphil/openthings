@@ -10,6 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -97,11 +100,24 @@ def _read_if_matches(path: Path, sha256: str) -> bytes | None:
     return data if _sha256(data) == sha256 else None
 
 
+_WRITE_LOCK = threading.Lock()
+
+
 def _write(path: Path, data: bytes) -> None:
+    """Write a file so nobody ever reads half of it: a private temp file, then one atomic rename.
+
+    Two builds of the same image at once (two wizards) each get their own temp file.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    with _WRITE_LOCK:
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp_name, path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
 
 
 async def _async_get_stock(hass: HomeAssistant, folder: Path, recipe: dict[str, Any]) -> bytes:

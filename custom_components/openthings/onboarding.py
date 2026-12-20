@@ -8,6 +8,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 from typing import Any
@@ -19,13 +20,21 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 
 from .ble_ota import (
+    BleAdapterRefusedError,
     BleAuthRequiredError,
+    BleBusyError,
     BleChannelNotFoundError,
+    BleSetupTimeoutError,
+    BleStepTimeoutError,
     async_flash_firmware,
     async_probe_for_onboarding,
     async_provision_v103_on_ble,
+    bluez_error_name,
     derive_wifi_mac_from_ble,
     discover_ble_mats,
+    is_bt_layer_error,
+    is_bt_security_error,
+    trail_note,
 )
 from .const import (
     BED_SIDE_LEFT,
@@ -60,12 +69,20 @@ from .firmware_images import RECOMMENDED_FIRMWARE, FirmwareBuildError, async_ens
 
 _LOGGER = logging.getLogger(__name__)
 
-FIRMWARE_CANDIDATE_FILENAMES = (
-    "wsm02_yow_105.bin",
-    "wsm02_yow_104.bin",
-    "wsm02_yow_103.bin",
-    "wsm02_yow_latest.bin",
-)
+FIRMWARE_FILE_PATTERN = re.compile(r"^wsm02_yow_(\d+)\.bin$")
+RELOAD_WAIT_S = 20.0  # longest wait for the integration to reload after the mat is saved
+RELOAD_POLL_S = 0.2
+
+
+def is_wsm02_image(raw: bytes) -> bool:
+    """Whether `raw` looks like a WSM02 firmware container.
+
+    A real container starts with its own total length (little-endian); the legacy
+    `WSM2` marker is still accepted. Anything under 4 KB is not an image.
+    """
+    if len(raw) < 0x1000:
+        return False
+    return raw[:4] == b"WSM2" or int.from_bytes(raw[:4], "little") == len(raw)
 
 
 def is_custom_firmware_ready(current_fw: int | None, target_fw: int) -> bool:
@@ -93,32 +110,37 @@ class FirmwareArtifact:
 
 def _scan_firmware_sync(search_dirs: list[Path]) -> tuple[FirmwareArtifact | None, bytes | None]:
     """Synchronously locate and validate a local WSM02 YOW firmware image."""
+    best: tuple[FirmwareArtifact, bytes] | None = None
     for folder in search_dirs:
         if not folder.is_dir():
             continue
-        for fname in FIRMWARE_CANDIDATE_FILENAMES:
-            fpath = folder / fname
-            if not fpath.is_file():
-                continue
+        named = [
+            (int(match.group(1)), path)
+            for path in folder.iterdir()
+            if (match := FIRMWARE_FILE_PATTERN.match(path.name)) is not None
+        ]
+        # Highest number first; the first file that really is an image is this folder's pick.
+        for _number, fpath in sorted(named, key=lambda item: item[0], reverse=True):
             try:
                 raw = fpath.read_bytes()
             except OSError:
                 continue
-            if len(raw) < 0x100 or (raw[:4] != b"WSM2" and len(raw) <= 0x1000):
+            if not is_wsm02_image(raw):
                 continue
-            ver = int.from_bytes(raw[8:12], "little") if len(raw) >= 12 else 0
-            sha = hashlib.sha256(raw).hexdigest()
-            return (
-                FirmwareArtifact(
-                    path=str(fpath),
-                    filename=fpath.name,
-                    size=len(raw),
-                    version=ver,
-                    sha256=sha,
-                ),
-                raw,
-            )
-    return None, None
+            ver = int.from_bytes(raw[8:12], "little")
+            if best is None or ver > best[0].version:
+                best = (
+                    FirmwareArtifact(
+                        path=str(fpath),
+                        filename=fpath.name,
+                        size=len(raw),
+                        version=ver,
+                        sha256=hashlib.sha256(raw).hexdigest(),
+                    ),
+                    raw,
+                )
+            break
+    return best if best is not None else (None, None)
 
 
 async def async_find_local_firmware(
@@ -177,6 +199,8 @@ def _format_owner_host(hub: Any, transport: str) -> str:
     host = str(getattr(hub, "lan_host", "") or "").strip().lower()
     if not host:
         raise RuntimeError("Hub LAN host is not configured")
+    if transport == "http" and not getattr(hub, "enable_http", True):
+        raise RuntimeError("Plain HTTP is switched off in the OpenThings options; use the secure (HTTPS) setting")
     if ":" in host:
         return host
     if transport == "http":
@@ -186,7 +210,64 @@ def _format_owner_host(hub: Any, transport: str) -> str:
     return host if port == 443 else f"{host}:{port}"
 
 
-def classify_onboarding_error(exc: Exception, stage: str = "") -> tuple[str, str, str]:
+_ADAPTER_ADVICE = (
+    "The tested way to reach the mat is an ESPHome Bluetooth proxy placed within a few metres of it: "
+    "it does not depend on the Bluetooth adapter of this computer. If you want to keep using this "
+    "adapter, put it on a USB 2 port with an extension cable, away from USB 3 devices, restart Bluetooth "
+    "on the host and click Retry."
+)
+
+
+def _bluetooth_cause(exc: BaseException) -> BaseException | None:
+    """The Bluetooth-layer error behind `exc` (itself or an explicit `raise ... from` cause), if any."""
+    seen = 0
+    current: BaseException | None = exc
+    while current is not None and seen < 6:
+        # "Device was not found" is the mat being out of range, answered with the not-seen advice.
+        if is_bt_layer_error(current) and "NotFound" not in type(current).__name__:
+            return current
+        current = current.__cause__
+        seen += 1
+    return None
+
+
+def _classify_bluetooth_error(err: BaseException, stage: str) -> tuple[str, str, str]:
+    """Answer for an error from the Bluetooth stack: judged by its type before any words in its text."""
+    where = stage or "setup"
+    if isinstance(err, BleSetupTimeoutError):
+        return (
+            "ble_stalled",
+            f"The Bluetooth check ran for {err.seconds:.0f} s without finishing. It stopped at: {err.last_step}.",
+            "The mat was seen, but the Bluetooth adapter stopped answering partway. " + _ADAPTER_ADVICE
+            + " If it repeats, use Copy report for GitHub: it lists every step with its time.",
+        )
+    if isinstance(err, BleStepTimeoutError):
+        return (
+            "ble_stalled",
+            f"{err.step} got no answer from the Bluetooth adapter.",
+            "The mat is in range, but the adapter did not finish this step (it is usually waiting for a pairing "
+            "that nobody can confirm). " + _ADAPTER_ADVICE
+            + " If it repeats, use Copy report for GitHub: it lists every step with its time.",
+        )
+    if isinstance(err, BleAdapterRefusedError) or is_bt_security_error(err):
+        name = bluez_error_name(err)
+        return (
+            "ble_adapter_refused",
+            f"The Bluetooth adapter refused the secure connection to the mat during {where}"
+            + (f" ({name})." if name else "."),
+            "This is not a problem with the mat or with its key, and resetting the mat will not help. "
+            "A plain USB adapter may not support the pairing this mat asks for. " + _ADAPTER_ADVICE,
+        )
+    detail = str(err).strip() or type(err).__name__
+    return (
+        "ble_adapter_error",
+        f"The Bluetooth adapter reported an error during {where}: {detail[:240]}",
+        "The mat could not be reached through the adapter. " + _ADAPTER_ADVICE
+        + " If it repeats, use Copy report for GitHub.",
+    )
+
+
+def classify_onboarding_error(exc: BaseException, stage: str = "") -> tuple[str, str, str]:
     """Classify a setup failure into (code, message, what to do next).
 
     The cause decides, checked from the most specific to the most general: an error
@@ -213,8 +294,25 @@ def classify_onboarding_error(exc: Exception, stage: str = "") -> tuple[str, str
             "Use Copy report for GitHub and open an issue, so support for it can be added.",
         )
 
+    if isinstance(exc, BleBusyError):
+        return (
+            "ble_busy",
+            "An earlier Bluetooth task on this mat is still running.",
+            "Wait a minute and click Retry. If it keeps happening, close this wizard, wait for the earlier check to stop "
+            "(it gives up by itself within two minutes) and open it again.",
+        )
+    bt_err = _bluetooth_cause(exc)
+    if bt_err is not None:
+        return _classify_bluetooth_error(bt_err, stage)
+
     msg = str(exc)
     low = msg.lower()
+    if "does not accept writes" in low:
+        return (
+            "ble_channel_unwritable",
+            "The mat offered a Bluetooth setup channel that cannot be written to.",
+            "Resetting the mat will not help. Use Copy report for GitHub: it lists the Bluetooth services the mat offered.",
+        )
     if "password" in low or "auth_err" in low or "assoc_fail" in low or "wifi" in low or "wi-fi error" in low:
         return (
             "wifi_failed",
@@ -281,8 +379,8 @@ class OnboardingSession:
     ble_address: str
     wifi_mac: str = ""
     name: str = ""
-    secret: str = ""
-    kl_secret: str = ""
+    secret: str = field(default="", repr=False)
+    kl_secret: str = field(default="", repr=False)
     user_id: int = 1
     user_name: str = "User"
     person_entity_id: str = ""
@@ -293,7 +391,7 @@ class OnboardingSession:
     partner_mac: str = ""
     area_id: str = ""
     ssid: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
     preferred_source: str = ""
     owner_transport: str = "https"
 
@@ -392,6 +490,8 @@ class OpenThingsOnboardingManager:
         self.sessions: dict[str, OnboardingSession] = {}
         # Result of the newest pre-flight check per Bluetooth address, for the support report.
         self.last_probe: dict[str, dict[str, Any]] = {}
+        # The first check that is running now, per Bluetooth address, so it can be cancelled.
+        self._probe_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
     def _emit_update(self, session: OnboardingSession) -> None:
         session.updated_at = time.time()
@@ -458,6 +558,7 @@ class OpenThingsOnboardingManager:
             "recommended_source": scan.get("recommended_source", ""),
             "beds": beds,
             "firmware_ready": firmware is not None,
+            "http_enabled": bool(getattr(hub, "enable_http", True)),
             "firmware": (
                 {
                     "filename": firmware.filename,
@@ -483,13 +584,61 @@ class OpenThingsOnboardingManager:
         preferred_source: str = "",
         scan_wifi: bool = True,
     ) -> dict[str, Any]:
-        """Connect over BLE for pre-flight verification (supports NOAUTH & kl_secret)."""
+        """Connect over BLE for pre-flight verification (supports NOAUTH & kl_secret).
+
+        The check runs as its own task, so `async_cancel_probe` (the wizard's Cancel button, or
+        closing the wizard) can stop it and release the Bluetooth link at once.
+        """
         addr = ble_address.strip().upper()
-        result = await self._probe_candidate(
-            addr, kl_secret=kl_secret, preferred_source=preferred_source, scan_wifi=scan_wifi
+        running = self._probe_tasks.get(addr)
+        if running is not None and not running.done():
+            running.cancel()  # an abandoned earlier check must not make the new one wait
+            await asyncio.wait({running}, timeout=10)
+        task = self.hass.async_create_task(
+            self._probe_candidate(
+                addr, kl_secret=kl_secret, preferred_source=preferred_source, scan_wifi=scan_wifi
+            )
         )
+        self._probe_tasks[addr] = task
+        try:
+            result = await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                task.cancel()  # this caller is being cancelled (shutdown): stop the check too
+                raise
+            code, msg, hint = classify_onboarding_error(asyncio.CancelledError(), "preflight")
+            result = {
+                "ok": False,
+                "needs_auth": False,
+                "ble_address": addr,
+                "error_code": code,
+                "error": msg,
+                "action_hint": hint,
+                "firmware_ready": False,
+            }
+        finally:
+            if self._probe_tasks.get(addr) is task:
+                del self._probe_tasks[addr]
         self.last_probe[addr] = result
         return result
+
+    async def async_shutdown(self) -> None:
+        """Stop every running first check and setup and wait until their Bluetooth links are released."""
+        tasks = [t for t in self._probe_tasks.values() if not t.done()]
+        tasks += [s.task for s in self.sessions.values() if s.task is not None and not s.task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=10)
+
+    def async_cancel_probe(self, ble_address: str) -> bool:
+        """Stop the first check of a mat if one is running; returns whether one was."""
+        task = self._probe_tasks.get(ble_address.strip().upper())
+        if task is None or task.done():
+            return False
+        task.cancel()
+        return True
 
     async def _probe_candidate(
         self, addr: str, *, kl_secret: str, preferred_source: str, scan_wifi: bool
@@ -548,6 +697,7 @@ class OpenThingsOnboardingManager:
             "target_firmware_version": target_ver,
             "saved_ssid": probe.get("saved_ssid") or "",
             "aps": probe.get("aps") or [],
+            "scan_warning": probe.get("scan_warning") or "",
             "beds": hub.list_beds() if hub is not None else [],
             "lan_host": hub.lan_host if hub is not None else "",
         }
@@ -662,10 +812,21 @@ class OpenThingsOnboardingManager:
         session.resume_event.set()
         if session.task is not None and not session.task.done():
             session.task.cancel()
+            await asyncio.wait({session.task}, timeout=10)  # answer once the Bluetooth link is released
         session.stage = "cancelled"
         session.status_label = "Cancelled"
         self._emit_update(session)
         return session.to_public_dict()
+
+    async def _wait_for_reload(self, old_hub: Any, mac: str, known_before: bool) -> None:
+        """Wait until the reloaded integration holds the mat; give up after RELOAD_WAIT_S and carry on."""
+        deadline = time.monotonic() + RELOAD_WAIT_S
+        while time.monotonic() < deadline:
+            cur_hub, _ = _get_current_hub(self.hass)
+            if cur_hub is not None and mac in cur_hub.devices and (cur_hub is not old_hub or not known_before):
+                return
+            await asyncio.sleep(RELOAD_POLL_S)
+        _LOGGER.warning("The OpenThings integration had not reloaded %.0f s after the mat was saved", RELOAD_WAIT_S)
 
     async def _run_job(self, session: OnboardingSession) -> None:
         hub, config_entry = _get_current_hub(self.hass)
@@ -742,12 +903,13 @@ class OpenThingsOnboardingManager:
                 session.set_check("firmware_ready", "pass", f"Already runs OpenThings firmware {session.current_fw}")
 
             # ------------------------------------------------------------------
-            # Stage 2: BLE OTA Flash (skipped if already on >= v103 or checkpointed)
+            # Stage 2: BLE OTA Flash (skipped if the mat already runs OpenThings firmware or it was flashed before)
             # ------------------------------------------------------------------
             if needs_flash:
                 if fw_art is None or fw_bytes is None:
-                    raise RuntimeError(
-                        "Mat needs v103 firmware flash, but wsm02_yow_103.bin was not found in openthings_firmware/."
+                    raise FirmwareBuildError(
+                        "The mat needs the OpenThings firmware, but no firmware image is available: "
+                        f"none in the openthings_firmware folder and the recommended version ({RECOMMENDED_FIRMWARE}) could not be built."
                     )
                 stage = "flashing"
                 session.stage = "flashing"
@@ -953,12 +1115,14 @@ class OpenThingsOnboardingManager:
             if not replaced:
                 devices.append(dev_cfg)
 
+            known_before = session.wifi_mac in hub.devices
             self.hass.config_entries.async_update_entry(
                 config_entry,
                 options={**config_entry.options, CONF_DEVICES: devices},
             )
-            # Wait briefly for entry reload to create device registry entry + new hub
-            await asyncio.sleep(1.5)
+            # Wait for the integration to reload with the mat in it (a new hub object, or the mat
+            # showing up in the hub), not for a fixed time.
+            await self._wait_for_reload(hub, session.wifi_mac, known_before)
             dev_reg = dr.async_get(self.hass)
             if target_area:
                 reg_dev = find_registry_device(dev_reg, session.wifi_mac)
@@ -1009,6 +1173,9 @@ class OpenThingsOnboardingManager:
                     "Added; the mat will report at its next check-in (a few minutes)",
                 )
 
+            session.password = ""
+            session.secret = ""
+            session.kl_secret = ""  # the hub's saved mat holds the keys; the session does not keep a copy
             session.stage = "complete"
             session.status_label = "Setup complete"
             session.overall_pct = 100
@@ -1018,41 +1185,50 @@ class OpenThingsOnboardingManager:
             session.action_hint = ""
             self._emit_update(session)
 
+        except asyncio.CancelledError as exc:
+            # Cancel (or Home Assistant stopping): record it, so no check stays "running", then let it propagate.
+            self._stop_session(session, exc, stage)
+            raise
         except Exception as exc:  # noqa: BLE001
-            code, msg, hint = classify_onboarding_error(exc, stage)
-            if code != "cancelled":
-                _LOGGER.warning(
-                    "Setup of %s stopped at step %s: %s (%s)",
-                    session.ble_address,
-                    stage,
-                    msg,
-                    code,
-                    exc_info=exc if code == "unexpected_error" else None,
-                )
-            if code == "cancelled":
-                session.stage = "cancelled"
-                session.status_label = "Cancelled"
-            else:
-                session.stage = "failed"
-                session.status_label = "Setup paused on error"
-            session.error_code = code
-            session.error = msg
-            session.action_hint = hint
-            if code in {"wifi_failed", "ap_not_found"}:
-                session.set_check("wifi_provisioned", "fail", msg)
-            elif code in {"auth_required", "auth_rejected"}:
-                session.set_check("auth_ready", "fail", msg)
-            elif stage in {"flashing", "waiting_reboot", "waiting_replug"}:
-                session.set_check("firmware_ready", "fail", msg)
-            else:
-                session.set_check("ble_reachable", "warn", msg)
-            for chk_key, chk_val in session.checks.items():
-                if chk_val.get("status") == "running":
-                    session.checks[chk_key] = {
-                        "status": "warn",
-                        "detail": "Stopped before it finished",
-                    }
-            self._emit_update(session)
+            self._stop_session(session, exc, stage)
+
+    def _stop_session(self, session: OnboardingSession, exc: BaseException, stage: str) -> None:
+        """Record how a setup run ended early: cancelled, or failed with a classified, plain error."""
+        code, msg, hint = classify_onboarding_error(exc, stage)
+        if code != "cancelled":
+            _LOGGER.warning(
+                "Setup of %s stopped at step %s: %s (%s)",
+                session.ble_address,
+                stage,
+                msg,
+                code,
+                exc_info=exc if code == "unexpected_error" else None,
+            )
+        trail_note(session.ble_address, f"setup stopped at {stage}: {code}")
+        if code == "cancelled":
+            session.stage = "cancelled"
+            session.status_label = "Cancelled"
+        else:
+            session.stage = "failed"
+            session.status_label = "Setup paused on error"
+        session.error_code = code
+        session.error = msg
+        session.action_hint = hint
+        if code in {"wifi_failed", "ap_not_found"}:
+            session.set_check("wifi_provisioned", "fail", msg)
+        elif code in {"auth_required", "auth_rejected"}:
+            session.set_check("auth_ready", "fail", msg)
+        elif stage in {"flashing", "waiting_reboot", "waiting_replug"}:
+            session.set_check("firmware_ready", "fail", msg)
+        elif code != "cancelled":
+            session.set_check("ble_reachable", "warn", msg)
+        for chk_key, chk_val in session.checks.items():
+            if chk_val.get("status") == "running":
+                session.checks[chk_key] = {
+                    "status": "warn",
+                    "detail": "Cancelled" if code == "cancelled" else "Stopped before it finished",
+                }
+        self._emit_update(session)
 
 
 MAX_FIRMWARE_UPLOAD_BYTES = 0xFA000  # 1,024,000 byte ceiling matching WSM02 slot
@@ -1063,7 +1239,7 @@ def _save_validated_firmware_sync(dest_dir: Path, raw: bytes) -> dict[str, Any]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     ver = int.from_bytes(raw[8:12], "little")
     sha256 = hashlib.sha256(raw).hexdigest()
-    filename = f"wsm02_yow_{ver}.bin" if 100 <= ver < 1000 else FIRMWARE_CANDIDATE_FILENAMES[0]
+    filename = f"wsm02_yow_{ver}.bin"
     target = dest_dir / filename
     tmp_path = dest_dir / f".{filename}.{secrets.token_hex(6)}.tmp"
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -1128,10 +1304,7 @@ class OpenThingsFirmwareUploadView(HomeAssistantView):
 
         if raw_bytes is None:
             return web.json_response({"ok": False, "error": "Missing multipart firmware file"}, status=400)
-        # A real WSM02 container starts with its own total length (little-endian);
-        # the legacy b"WSM2" marker is still accepted.
-        header_ok = raw_bytes[:4] == b"WSM2" or int.from_bytes(raw_bytes[:4], "little") == len(raw_bytes)
-        if len(raw_bytes) < 0x1000 or not header_ok:
+        if not is_wsm02_image(raw_bytes):
             return web.json_response(
                 {"ok": False, "error": "Invalid WSM02 firmware image (bad container header or smaller than 4 KB)"},
                 status=400,

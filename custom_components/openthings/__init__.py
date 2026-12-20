@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from functools import partial
 import json
 import logging
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,8 @@ import voluptuous as vol
 
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.service import async_register_admin_service
@@ -54,9 +55,11 @@ from .importers import (
 )
 from .onboarding import OpenThingsFirmwareUploadView, async_find_local_firmware
 from .rekey import RekeyError
-from .websocket_api import ONBOARDING_MANAGER_KEY, async_register_websocket_api
+from .websocket_api import ONBOARDING_MANAGER_KEY, async_end_live_subscriptions, async_register_websocket_api
 
 _LOGGER = logging.getLogger(__name__)
+
+STOP_HOOK_KEY = f"{DOMAIN}_stop_hook"
 
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
@@ -337,7 +340,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             overwrite_existing=overwrite,
         )
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "send_command",
         handle_send_command,
@@ -363,7 +367,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
         handle_rekey_bluetooth,
         schema=vol.Schema({vol.Required("mac"): str}),
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "stage_wifi_ota",
         handle_stage_wifi_ota,
@@ -376,7 +381,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             }
         ),
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "flash_ble_firmware",
         handle_flash_ble_firmware,
@@ -391,7 +397,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             }
         ),
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "scan_wifi",
         handle_scan_wifi,
@@ -403,7 +410,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             }
         ),
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "configure_wifi",
         handle_configure_wifi,
@@ -420,7 +428,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             }
         ),
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "configure_owner_target",
         handle_configure_owner_target,
@@ -440,7 +449,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             }
         ),
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "import_withings_sleep",
         handle_import_withings_sleep,
@@ -462,7 +472,17 @@ def _async_register_services(hass: HomeAssistant) -> None:
     )
 
 
+async def _async_release_bluetooth(hass: HomeAssistant, _event: Event) -> None:
+    """Home Assistant is stopping: stop every running first check and setup, so no mat is left on a Bluetooth link."""
+    mgr = hass.data.get(ONBOARDING_MANAGER_KEY)
+    if mgr is not None:
+        await mgr.async_shutdown()
+
+
 async def _async_register_domain_components(hass: HomeAssistant) -> None:
+    if not hass.data.get(STOP_HOOK_KEY):
+        hass.data[STOP_HOOK_KEY] = True
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, partial(_async_release_bluetooth, hass))
     _async_register_services(hass)
     async_register_websocket_api(hass)
     await _async_register_frontend_assets(hass)
@@ -520,8 +540,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenThingsConfigEntry) -
         device_configs=list(cfg.get(CONF_DEVICES) or []),
     )
     hub.config_fingerprint = reload_fingerprint(cfg)
-    entry.runtime_data = hub
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
 
     await hub.async_load_storage()
     try:
@@ -530,6 +548,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenThingsConfigEntry) -
         raise ConfigEntryNotReady(
             f"OpenThings could not bind local listener ports ({err})"
         ) from err
+    # Only a hub that started is published to the rest of the integration (services, wizard, cards).
+    entry.runtime_data = hub
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -538,6 +559,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenThingsConfigEntry) -
 
 async def async_unload_entry(hass: HomeAssistant, entry: OpenThingsConfigEntry) -> bool:
     """Unload OpenThings platforms and shut down local servers."""
+    async_end_live_subscriptions(hass)
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     hub = getattr(entry, "runtime_data", None)
     if hub is not None:
