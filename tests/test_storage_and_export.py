@@ -6,6 +6,7 @@ import gzip
 import json
 from pathlib import Path
 import tempfile
+import threading
 import zipfile
 
 from custom_components.openthings.importers.withings_sleep import _parse_export_bytes_sync
@@ -132,11 +133,13 @@ def test_redundant_store_corruption_recovery():
         assert src == "primary"
         assert loaded == p2
 
-        # Corrupt primary -> recovers transparently from bak1 (p1)
+        # Corrupt primary -> recovers the NEWEST valid copy (today's snapshot holds p2),
+        # not the older backup (p1); the load says it did not come from the primary.
         store.primary_path.write_bytes(b"corrupted-not-gzip-bytes")
         loaded_bak, src_bak = store.load_sync()
-        assert src_bak == "backup"
-        assert loaded_bak == p1
+        assert src_bak.startswith("snapshot:")
+        assert loaded_bak == p2
+        assert store.last_load_ambiguous is True
 
         # Tamper checksum inside primary AND corrupt bak1 -> recovers from daily snapshot (p2)
         raw_p2, _ = encode_envelope_gz(p2)
@@ -148,6 +151,71 @@ def test_redundant_store_corruption_recovery():
         loaded_snap, src_snap = store.load_sync()
         assert src_snap.startswith("snapshot:")
         assert loaded_snap == p2
+
+
+def test_recovery_takes_the_newest_valid_copy_not_the_backup(tmp_path: Path) -> None:
+    """The corrupt-primary case that used to bring back the previous write (item 4)."""
+    store = RedundantSleepStore(tmp_path)
+    payloads = [{"devices": {"aa:bb": {"v": n}}} for n in (1, 2, 3)]
+    for p in payloads:
+        store.save_sync(p)
+    assert store.last_revision == 3
+    # Primary (v3) is lost; bak1 holds v2 and today's snapshot holds v3.
+    store.primary_path.write_bytes(b"\x00broken")
+    fresh = RedundantSleepStore(tmp_path)
+    loaded, src = fresh.load_sync()
+    assert loaded == payloads[2] and src.startswith("snapshot:")
+    assert fresh.last_load_ambiguous is True and fresh.last_revision == 3
+    # The primary was repaired, and the next load is a plain primary load.
+    again = RedundantSleepStore(tmp_path)
+    assert again.load_sync() == (payloads[2], "primary") and again.last_load_ambiguous is False
+    # Saving after a recovery continues the numbering instead of restarting it.
+    assert fresh.save_sync({"devices": {}})["revision"] == 4
+
+
+def test_a_newer_snapshot_beats_an_older_valid_primary(tmp_path: Path) -> None:
+    store = RedundantSleepStore(tmp_path)
+    store.save_sync({"v": 1})
+    old_primary = store.primary_path.read_bytes()
+    store.save_sync({"v": 2})
+    store.primary_path.write_bytes(old_primary)  # a stale but perfectly valid primary
+    loaded, src = RedundantSleepStore(tmp_path).load_sync()
+    assert loaded == {"v": 2} and src.startswith("snapshot:")
+
+
+def test_load_sweeps_temp_files_left_by_a_crash(tmp_path: Path) -> None:
+    store = RedundantSleepStore(tmp_path)
+    store.save_sync({"v": 1})
+    (tmp_path / ".hub_state.json.gz.123.deadbeef.tmp").write_bytes(b"half")
+    (tmp_path / "snapshots" / ".2026-12-20.json.gz.99.tmp").write_bytes(b"half")
+    keep = tmp_path / ".debug_streams_other.tmp"
+    keep.write_bytes(b"not ours")
+    RedundantSleepStore(tmp_path).load_sync()
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")) == [keep.name]
+    assert not list((tmp_path / "snapshots").glob("*.tmp"))
+
+
+def test_overlapping_saves_are_serialized_and_numbered_in_order(tmp_path: Path) -> None:
+    store = RedundantSleepStore(tmp_path)
+    errors: list[BaseException] = []
+
+    def worker(n: int) -> None:
+        try:
+            for i in range(8):
+                store.save_sync({"writer": n, "i": i})
+        except BaseException as err:  # noqa: BLE001
+            errors.append(err)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert store.last_revision == 32, "every one of the 32 writes got its own number"
+    loaded, src = RedundantSleepStore(tmp_path).load_sync()
+    assert src == "primary" and loaded["i"] == 7
+    assert not list(tmp_path.rglob("*.tmp"))
 
 
 def test_standard_export_and_lossless_reimport():
