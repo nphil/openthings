@@ -67,7 +67,10 @@ from .const import (
     NONCE_SOURCES,
     NONCE_TTL_S,
     SCALE_MEASURE_TYPES,
+    SESSION_CLOCK_SKEW_S,
     SESSION_LIMIT,
+    SESSION_MAX_AGE_S,
+    SESSION_REVOKED_LIMIT,
     SESSIONS_PER_MAT,
     SIGNAL_DEVICE_NEW,
     SLEEP_PUSH_MIN_FIRMWARE,
@@ -128,6 +131,7 @@ except ImportError:  # pragma: no cover - allows standalone hub testing
 _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 WIFI_OTA_TTL_S = 7200
+WIFI_OTA_ACTIVE_GRACE_S = 600  # a staged update with a chunk served this recently is never expired
 
 # A WSM02 firmware container (the layout the build tools in firmware/ produce and check).
 _FW_IDENTITY = 0x500001
@@ -226,8 +230,8 @@ class OpenThingsDevice:
     mac: str
     name: str
     model: int = MODEL_WSM02
-    secret: str = ""
-    kl_secret: str = ""
+    secret: str = field(default="", repr=False)
+    kl_secret: str = field(default="", repr=False)
     ble_mac: str = ""
     user_id: int = 1
     user_name: str = "User"
@@ -514,6 +518,10 @@ class OpenThingsHub:
         # its issue time; a nonce works once. Sessions are sid -> mat MAC, oldest first.
         self._nonces: OrderedDict[str, deque[tuple[str, float]]] = OrderedDict()
         self._sessions: dict[str, str] = {}
+        # Provenance of session ids (see `_session_owner`): a key only this hub holds, kept in
+        # storage, and the ids deliberately ended (mat's delete, dropped for a newer one).
+        self._session_key: bytes = secrets.token_bytes(32)
+        self._revoked_sessions: dict[str, None] = {}
         self._pending_cmds: dict[str, str] = {}
         # One-shot `clips_on` / `clips_off` per mat; kept apart from `_pending_cmds` so it
         # never replaces (or is replaced by) reboot/ble/live. Delivered on the next response.
@@ -1901,21 +1909,26 @@ class OpenThingsHub:
         self.clear_wifi_ota(mac)
         self._wifi_ota_expired[mac] = int(staged["target_version"])
 
+    @staticmethod
+    def _wifi_ota_is_expired(staged: dict[str, Any]) -> bool:
+        """The one decision both the 60 s tick and the download handler use: staged longer than
+        `WIFI_OTA_TTL_S` ago, and no chunk served in the last `WIFI_OTA_ACTIVE_GRACE_S` (a transfer
+        under way is finished, however late it started)."""
+        staged_at = float(staged.get("staged_at", 0.0))
+        if staged_at <= 0 or time.time() - staged_at <= WIFI_OTA_TTL_S:
+            return False
+        return time.monotonic() - float(staged.get("last_served_mono", -1e9)) >= WIFI_OTA_ACTIVE_GRACE_S
+
     def _expire_staged_updates(self) -> None:
         """Drop a staged update nobody fetched within `WIFI_OTA_TTL_S` (called by the 60 s tick).
 
         A staged image only waits in memory; one that never reached the mat must not linger and
         be offered days later. A transfer in progress is left alone.
         """
-        now = time.time()
-        mono = time.monotonic()
         for mac, staged in list(self._wifi_ota.items()):
-            if now - float(staged.get("staged_at", now)) <= WIFI_OTA_TTL_S:
-                continue
-            if mono - float(staged.get("last_served_mono", -1e9)) < 600:
-                continue
-            self._expire_wifi_ota(mac, staged)
-            self._notify_update(mac)
+            if self._wifi_ota_is_expired(staged):
+                self._expire_wifi_ota(mac, staged)
+                self._notify_update(mac)
 
     def wifi_ota_install_status(self, mac: str) -> str:
         """`idle`, `staged`, `waiting_for_empty_bed`, `downloading` or `expired` (update entity)."""
@@ -2147,8 +2160,51 @@ class OpenThingsHub:
                 mac: dev.to_storage_dict(max_nights=max_nights)
                 for mac, dev in self.devices.items()
             },
-            "sessions": dict(list(self._sessions.items())[-32:]),
+            "session_state": {
+                "v": 2,
+                "key": self._session_key.hex(),
+                "live": dict(list(self._sessions.items())[-32:]),
+                "revoked": list(self._revoked_sessions),
+            },
         }
+
+    def _load_session_state(self, data: dict[str, Any]) -> None:
+        """Restore the sessions the hub issued, or migrate a store written before they had provenance.
+
+        Version 2 carries the hub's session key (so ids issued but not yet saved at a crash can
+        still be told from invented ones), the live ids and the revoked ones. A store from
+        0.10.18 or earlier has a bare `sessions` map without any of that; it is not carried over:
+        those mats are asked to log in again once, which they do by themselves.
+        """
+        state = data.get("session_state")
+        if isinstance(state, dict) and state.get("v") == 2:
+            try:
+                key = bytes.fromhex(str(state.get("key") or ""))
+            except ValueError:
+                key = b""
+            if len(key) == 32:
+                self._session_key = key
+            live = state.get("live")
+            if isinstance(live, dict):
+                for sid, raw_mac in live.items():
+                    mac = normalize_mac(raw_mac)
+                    if isinstance(sid, str) and sid and mac in self.devices and sid not in self._revoked_sessions:
+                        self._sessions[sid] = mac
+            revoked = state.get("revoked")
+            if isinstance(revoked, list):
+                for sid in revoked:
+                    if isinstance(sid, str) and sid:
+                        self._revoked_sessions[sid] = None
+                        self._sessions.pop(sid, None)
+                self._prune_revoked()
+        elif isinstance(data.get("sessions"), dict) and data["sessions"]:
+            _LOGGER.info(
+                "Stored session ids from an older version are not carried over (%d); "
+                "mats log in again at their next check-in",
+                len(data["sessions"]),
+            )
+        if not (isinstance(state, dict) and state.get("v") == 2):
+            self._schedule_save()  # the new session key must reach the disk before ids rely on it
 
     def set_ui_setting(self, key: str, value: Any) -> dict[str, Any]:
         if key == "week_start":
@@ -2218,12 +2274,7 @@ class OpenThingsHub:
             if ws_pref in ("monday", "sunday"):
                 self.ui_settings["week_start"] = ws_pref
 
-        saved_sessions = data.get("sessions")
-        if isinstance(saved_sessions, dict):
-            for sid, raw_mac in saved_sessions.items():
-                mac = normalize_mac(raw_mac)
-                if isinstance(sid, str) and sid and mac in self.devices:
-                    self._sessions[sid] = mac
+        self._load_session_state(data)
 
         saved_devices = data.get("devices")
         if not isinstance(saved_devices, dict):
@@ -2761,15 +2812,65 @@ class OpenThingsHub:
                     return True
         return False
 
+    # -- session ids: who issued them, and which were ended on purpose --
+
+    def _session_tag(self, mac: str, head: str) -> str:
+        return hmac.new(self._session_key, f"{mac}:{head}".encode(), hashlib.sha256).digest()[:7].hex()
+
+    def _new_session_id(self, mac: str) -> str:
+        """30 hex characters (the mat's buffer is 31 bytes): issue time, random part, and a tag
+        only this hub can compute for this mat. The tag is the proof that the hub issued the id."""
+        head = f"{int(time.time()):08x}{secrets.token_hex(4)}"
+        return head + self._session_tag(mac, head)
+
+    def _session_owner(self, sid: str) -> OpenThingsDevice | None:
+        """The mat this hub issued ``sid`` to, if it is still honoured, else None.
+
+        Honoured means the tag verifies, the id is younger than `SESSION_MAX_AGE_S` and it was not
+        ended on purpose. This is what lets a session whose save the 30 s delay had not yet written
+        survive a crash, without letting a deleted or dropped id, an invented one or one from an
+        older version come back.
+        """
+        if len(sid) != 30 or any(c not in "0123456789abcdef" for c in sid) or sid in self._revoked_sessions:
+            return None
+        age = time.time() - int(sid[:8], 16)
+        if age > SESSION_MAX_AGE_S or age < -SESSION_CLOCK_SKEW_S:
+            return None
+        head, tag = sid[:16], sid[16:]
+        for dev in self.devices.values():
+            if hmac.compare_digest(self._session_tag(dev.mac, head), tag):
+                return dev
+        return None
+
+    def _prune_revoked(self) -> None:
+        """Forget revoked ids once they are too old to be honoured anyway, and bound the rest."""
+        cutoff = time.time() - SESSION_MAX_AGE_S - SESSION_CLOCK_SKEW_S
+        for sid in list(self._revoked_sessions):
+            try:
+                issued = int(sid[:8], 16) if len(sid) == 30 else None
+            except ValueError:
+                issued = None
+            if issued is not None and issued < cutoff:
+                del self._revoked_sessions[sid]
+        while len(self._revoked_sessions) > SESSION_REVOKED_LIMIT:
+            del self._revoked_sessions[next(iter(self._revoked_sessions))]
+
+    def _revoke_session(self, sid: str) -> None:
+        self._sessions.pop(sid, None)
+        self._revoked_sessions.pop(sid, None)
+        self._revoked_sessions[sid] = None
+        self._prune_revoked()
+
     def _remember_session(self, sid: str, mac: str) -> None:
-        """Record ``sid`` for ``mac``; each mat and the table as a whole keep a bounded number."""
+        """Record ``sid`` for ``mac``; each mat and the table as a whole keep a bounded number.
+        An id dropped to stay within the bounds is revoked, not left for recovery to restore."""
         self._sessions.pop(sid, None)
         self._sessions[sid] = mac
         mine = [s for s, m in self._sessions.items() if m == mac]
         for old in mine[:-SESSIONS_PER_MAT]:
-            self._sessions.pop(old, None)
+            self._revoke_session(old)
         while len(self._sessions) > SESSION_LIMIT:
-            self._sessions.pop(next(iter(self._sessions)), None)
+            self._revoke_session(next(iter(self._sessions)))
 
     def _resolve_device_by_session(
         self,
@@ -2780,10 +2881,11 @@ class OpenThingsHub:
         """The mat that owns this request, or None (the caller then answers 2555 and the mat logs in again).
 
         Every request of a mat carries the ``sessionid`` the hub issued at its login (a form field,
-        or the ``Session-Id`` header of a binary upload). A session the hub no longer knows (a
-        crash before it was saved) is accepted only from the address of that mat's last
-        authenticated check-in and only when the request names the same mat (its MAC or user id);
-        it is then remembered again. Nothing else identifies a mat.
+        or the ``Session-Id`` header of a binary upload). A session in the hub's table identifies
+        its mat. One that is not (a crash before the 30 s save, or a restart) is honoured only if
+        the hub can show it issued it (`_session_owner`: its tag verifies, it is recent, it was not
+        ended on purpose); it is then remembered again. The address and the MAC or user id the
+        request names prove nothing and are not consulted.
         """
         sid = params.get("sessionid", "").strip()
         if not sid:
@@ -2791,25 +2893,12 @@ class OpenThingsHub:
         mac = self._sessions.get(sid)
         if mac and mac in self.devices:
             return self.devices[mac]
-        source = self._source(request)
-        if not source:
+        dev = self._session_owner(sid)
+        if dev is None:
             return None
-        claimed = normalize_mac(params.get("auth") or params.get("mac") or "")
-        uid = _opt_int(params.get("userid"))
-        if not claimed and uid is None:
-            return None
-        matches = [
-            d
-            for d in self.devices.values()
-            if d.last_ip == source
-            and (expected_model is None or d.model == expected_model)
-            and (d.mac == claimed if claimed else d.user_id == uid)
-        ]
-        if len(matches) != 1:
-            return None
-        _LOGGER.info("Session of mat=%s not known any more; continued from its address", matches[0].mac)
-        self._remember_session(sid, matches[0].mac)
-        return matches[0]
+        _LOGGER.info("Session of mat=%s was not saved before the restart; honoured (issued by this hub)", dev.mac)
+        self._remember_session(sid, dev.mac)
+        return dev
 
     def _touch_device(self, dev: OpenThingsDevice, request: web.Request, t0: float) -> None:
         dev.last_seen = time.time()
@@ -2844,7 +2933,7 @@ class OpenThingsHub:
                 return _json_keepalive_response({"status": 2555})
 
             # Keep sessionid <= 30 chars so WSM02's 31-byte buffer never truncates it.
-            sid = secrets.token_hex(15)
+            sid = self._new_session_id(dev.mac)
             self._remember_session(sid, dev.mac)
 
             fw = _opt_int(params.get("currentfw"))
@@ -2945,10 +3034,11 @@ class OpenThingsHub:
 
         if action == "delete":
             sid = params.get("sessionid", "").strip()
-            mac = self._sessions.pop(sid, None)
-            dev = None
-            if mac and mac in self.devices:
-                dev = self.devices[mac]
+            mac = self._sessions.get(sid)
+            dev = self.devices.get(mac) if mac else self._session_owner(sid)
+            if dev is not None:
+                # Only an id the hub issued is recorded as ended; nobody can fill the list with guesses.
+                self._revoke_session(sid)
                 self._touch_device(dev, request, t0)
                 self._notify_update(dev.mac)
                 self._schedule_save()
@@ -3306,8 +3396,7 @@ class OpenThingsHub:
         staged = self._wifi_ota.get(mac) if mac else None
         if staged is None or not mac:
             return web.Response(status=404, text="Not found")
-        staged_at = float(staged.get("staged_at", 0.0))
-        if staged_at > 0 and (time.time() - staged_at) > WIFI_OTA_TTL_S:
+        if self._wifi_ota_is_expired(staged):
             self._expire_wifi_ota(mac, staged)
             self._notify_update(mac)
             return web.Response(status=404, text="Not found")
