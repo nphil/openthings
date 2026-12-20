@@ -67,6 +67,7 @@ The live view needs the mat to send data to Home Assistant on **UDP port 8446**.
 - **Different networks (a guest or IoT Wi-Fi, a separate VLAN)**: move the mat to Home Assistant's network with **Change Wi-Fi**, or allow UDP port 8446 from the mat to Home Assistant in the router or firewall.
 - **Same network**: something blocks that port, or the Wi-Fi keeps devices apart (client isolation or guest mode). Allow UDP 8446 or turn the isolation off for the mat.
 - **Mat powered off or not on Wi-Fi**: after the wait the view says the mat has not checked in; check that the mat has power and Wi-Fi.
+- **"Needs the encrypted port" (`needs_tls`)**: the mat checks in over plain HTTP (port 8085), and the live key is only ever sent over TLS, so the live view stays off for that mat. Home Assistant logs "checks in over plain HTTP" once for it. Nothing else is affected. Set the mat up to use the encrypted port (8445).
 
 Normal sleep data uses the hub's HTTPS or HTTP port, which is why a mat on such a network still reports every night while only the live view stays empty.
 

@@ -10,7 +10,7 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
         │  UDP 8446 (WSM02 v104 SipHash-2-4 OTL1 control <-> OTT1 live calibration telemetry)
         ▼
   OpenThingsHub (hub.py)
-   ├── Nonce/HMAC session validation (constant-time hmac.compare_digest)
+   ├── Nonce/HMAC login, hub-issued sessions (see "How a Mat Authenticates")
    ├── Per-device SleepEngine (sleep_engine.py) with mutation _rev snapshot cache
    ├── Dual-Mat Cross-Correlation Fusion (dual_mat_fusion.py) for shared Left/Right beds
    ├── Isolated UDP Calibration Buffer (zero SleepEngine / HA state / Recorder writes)
@@ -21,6 +21,18 @@ WSM02 / WBS05 / SCT01 (Wi-Fi)
         ├──► WebSocket API (websocket_api.py) & Calibration Stream (subscribe_calibration)
         └──► Sleep Card, Placement Studio & Onboarding Wizard (www/*.js)
 ```
+
+## How a Mat Authenticates
+
+The stock firmware's request builders (checked against the vendor image's strings and the capture notes in [FIRMWARE_DEBUG_STREAMS.md](FIRMWARE_DEBUG_STREAMS.md)) give every state-bearing request a `sessionid`: `/v2/event` (`action=fire&sessionid=..&type=..&epoch=..&userid=..`), `/v2/measure` (`storewamhf`), `/maint` (`action=store&source=1&type=..&sessionid=..&mac=..&data=..`), `/v2/activity` and `/session` `action=delete`; a binary `/maint` upload carries it as the `Session-Id` header. The OpenThings builds 105 to 116 keep those builders. A check-in is `/once` (a nonce), then `/session action=new&auth=<mac>&hash=<digest>` on the same connection, then the requests above with the session id the hub returned. The mat reuses that id across connections.
+
+What the hub does with it (`hub.py`):
+
+- **`/once` only hands out a nonce.** Nothing is attached to it: no command, no offer, no key. Nobody has proven who they are at that point, so a one-shot (a queued reboot, a Wi-Fi offer) must not be spent on whoever asked. Commands and offers go out on the `/session new` response and on later authenticated responses. Nonces are kept per source address (8 per address, 64 addresses, 10 minutes), so one address cannot flush another's, and a nonce is spent by the first correct answer; repeating a captured login fails.
+- **Every data and command endpoint needs a session the hub issued** (`_resolve_device_by_session`). A request with no `sessionid`, or one the hub does not know, is answered `2555` (the protocol's "open a new session"), changes nothing, consumes no pending command and attaches no `X-Yow-*` header. The `MAC`, `auth` or `userid` fields alone never identify a mat.
+- **One exception, for a hub crash.** Sessions are saved at least every 30 s and reloaded after a restart. A session lost in a crash is accepted again only from the address of that mat's last authenticated request, and only when the request names that same mat (`mac`/`auth`, or its unique `userid`); it is then remembered again.
+- **Bounded tables.** At most 8 sessions per mat and 128 in all; the oldest is dropped first.
+- **The live key is TLS only.** `X-Yow-Live-Key`, `X-Yow-Live-Target` and the `live` command (also the one a live subscription starts) are sent only on the encrypted port. On plain HTTP a queued `live` command stays queued, a one-time warning names the mat, and `get_live_link` reports `needs_tls`. Everything else a mat does over plain HTTP still works; the hub cannot see a mat's transport in its logs, so check the warning to know which mat is on plain HTTP.
 
 ## Non-Blocking Startup & CPU Efficiency
 
@@ -106,6 +118,8 @@ Settings > Firmware > Change Wi-Fi starts `openthings/change_wifi` (admin) and p
 ## Live Link Status (why the live view can be empty)
 
 The mat only receives the live command in the reply to its next check-in (header `X-Yow-Cmd: live` with the key and the hub's UDP target), then streams UDP frames to port 8446. `hub.get_live_link(mac)` tells which part is missing, from a per-mat watch created with the first subscriber: `idle`, `waiting_checkin` (command not dispatched yet), `armed` (dispatched, under 15 s), `streaming`, `stalled` (frames came, then stopped for 15 s) and `unreachable` (dispatched at least 15 s ago and not one frame since the watch began). `unreachable` carries the UDP port, the mat's and the hub's `/24` (`a.b.c.x`) and whether they differ. It is a heuristic: it cannot tell a blocked port from a mat that stopped listening, so the card words it as "does not let it send" and lists both fixes.
+
+`needs_tls` means the mat last checked in over plain HTTP: the live command and key are never sent there (see "How a Mat Authenticates").
 
 `subscribe_calibration` returns the state as `link` in its first result and status event, and sends `{event: "link", ...}` whenever it changes (checked once a second while subscribed). The card shows it in a block of the live view only when no frame has arrived for 5 s.
 
