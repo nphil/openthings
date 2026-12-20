@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from custom_components.openthings.const import (
     NONCE_PER_SOURCE,
     NONCE_SOURCES,
     SESSION_LIMIT,
+    SESSION_MAX_AGE_S,
     SESSIONS_PER_MAT,
 )
 from custom_components.openthings.hub import OpenThingsHub
@@ -179,55 +181,186 @@ def test_every_request_a_real_mat_sends_is_accepted(tmp_path: Path, fw: int, sec
     asyncio.run(go())
 
 
+class MemStore:
+    """What Home Assistant's storage gives the hub back after a restart."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+
+    async def async_load(self) -> dict[str, Any]:
+        return self.payload
+
+    async def async_save(self, _data: Any) -> None:
+        return None
+
+    def async_delay_save(self, *_a: Any) -> None:
+        return None
+
+
+async def restarted(tmp_path: Path, payload: dict[str, Any]) -> OpenThingsHub:
+    again = make_hub(tmp_path)
+    again._store = MemStore(payload)
+    await again.async_load_storage()
+    return again
+
+
+def header_only_upload(sid: str, *, remote: str, secure: bool) -> Req:
+    """The firmware's binary debug upload: the session id only in the `Session-Id` header."""
+    return Req(
+        query={"action": "store", "source": "1", "type": "4", "format": "bin"},
+        headers={"Session-Id": sid, "Content-Type": "application/x-binary", "Binary-Param": "data"},
+        body=b"hdr\n1,2,3\n", remote=remote, secure=secure, content_type="application/x-binary",
+    )
+
+
 def test_the_session_survives_a_home_assistant_restart(tmp_path: Path) -> None:
     async def go() -> None:
         hub = make_hub(tmp_path)
         sid, _ = await login(hub, remote=IP_A, secure=True)
-        payload = hub._build_storage_payload()
+        again = await restarted(tmp_path, hub._build_storage_payload())
 
-        class Store:
-            async def async_load(self) -> dict[str, Any]:
-                return payload
+        # Restored from storage, before any request is made: the identity is the hub's own record.
+        assert again._sessions[sid] == MAT_A
+        assert again._session_owner(sid) is again.devices[MAT_A]
 
-            async def async_save(self, _data: Any) -> None:
-                return None
-
-            def async_delay_save(self, *_a: Any) -> None:
-                return None
-
-        again = make_hub(tmp_path)
-        again._store = Store()
-        await again.async_load_storage()
         now = int(time.time())
         assert status(await call(again, "_handle_event", event(sid, 74, now, remote=IP_A, secure=True))) == 0
         assert again.devices[MAT_A].engine.in_bed is True
+        # The binary debug upload, which names its session only in a header, is the first request.
+        assert status(await call(again, "_handle_maint", header_only_upload(sid, remote=IP_A, secure=True))) == 0
 
     asyncio.run(go())
 
 
-def test_a_session_lost_in_a_crash_continues_only_from_the_mats_own_address(tmp_path: Path) -> None:
+def test_a_session_issued_but_not_yet_saved_survives_a_crash(tmp_path: Path) -> None:
+    """The 30 s save had not run: the hub proves it issued the id by its tag, from any address."""
+
+    async def go() -> None:
+        hub = make_hub(tmp_path)
+        before_login = hub._build_storage_payload()  # the last save that reached the disk
+        sid, _ = await login(hub, remote=IP_A, secure=True)
+        again = await restarted(tmp_path, before_login)
+        assert sid not in again._sessions
+        now = int(time.time())
+
+        # Header-only first, from the mat's address, then a form request from a changed address.
+        assert status(await call(again, "_handle_maint", header_only_upload(sid, remote=IP_A, secure=False))) == 0
+        assert again._sessions[sid] == MAT_A
+        again._sessions.clear()
+        assert status(await call(again, "_handle_event", event(sid, 74, now, remote=IP_B, secure=True))) == 0
+        assert again.devices[MAT_A].engine.in_bed is True and again.devices[MAT_B].engine.in_bed is False
+
+    asyncio.run(go())
+
+
+def test_an_id_the_hub_did_not_issue_proves_nothing(tmp_path: Path) -> None:
     async def go() -> None:
         hub = make_hub(tmp_path)
         sid, _ = await login(hub, remote=IP_A, secure=True)
-        hub._sessions.clear()  # a crash before the 30 s save: the mat still uses `sid`
-        now = int(time.time())
-
-        # From another address, or naming no mat, the old session proves nothing.
-        assert status(await call(hub, "_handle_event", event(sid, 74, now, remote=STRANGER, secure=True))) == 2555
-        assert status(await call(hub, "_handle_event", Req(
-            {"action": "fire", "sessionid": sid, "type": 74, "epoch": now}, remote=IP_A, secure=True))) == 2555
-        # Naming another mat's user id from this address does not make it that mat.
-        assert status(await call(hub, "_handle_event", event(sid, 74, now, remote=IP_A, secure=True, uid=43))) == 2555
-        assert hub.devices[MAT_A].engine.in_bed is False and hub.devices[MAT_B].engine.in_bed is False
-
-        # The mat itself, from its address, continues and the session is known again.
-        assert status(await call(hub, "_handle_event", event(sid, 74, now, remote=IP_A, secure=True))) == 0
-        assert hub._sessions[sid] == MAT_A
-        # The firmware's CSV upload names the mat by `mac` instead of `userid`.
         hub._sessions.clear()
+        now = int(time.time())
+        forged = sid[:-1] + ("0" if sid[-1] != "0" else "1")
+        invented = "ab" * 15
+        for bad in (forged, invented, "stale_sid", sid[:29]):
+            assert status(await call(hub, "_handle_event", event(bad, 74, now, remote=IP_A, secure=True))) == 2555, bad
+            assert status(await call(hub, "_handle_maint", header_only_upload(bad, remote=IP_A, secure=True))) == 2555
+        # A named mat and its own address add nothing to an id that is not the hub's.
         assert status(await call(hub, "_handle_maint", Req(
-            {"action": "store", "source": 1, "type": 4, "sessionid": sid, "mac": MAT_A, "data": "userid,start_time\n"},
-            remote=IP_A, secure=False))) == 0
+            {"action": "store", "source": 1, "type": 4, "sessionid": invented, "mac": MAT_A, "data": "x"},
+            remote=IP_A, secure=False))) == 2555
+        assert hub.devices[MAT_A].engine.in_bed is False
+        assert not hub._revoked_sessions, "refused guesses are not recorded"
+        # A session of another hub (another key) is no better.
+        other = make_hub(tmp_path)
+        foreign, _ = await login(other, remote=IP_A, secure=True)
+        assert status(await call(hub, "_handle_event", event(foreign, 74, now, remote=IP_A, secure=True))) == 2555
+
+    asyncio.run(go())
+
+
+def test_a_deleted_session_is_never_brought_back_by_recovery(tmp_path: Path) -> None:
+    async def go() -> None:
+        hub = make_hub(tmp_path)
+        sid, _ = await login(hub, remote=IP_A, secure=True)
+        now = int(time.time())
+        assert status(await call(hub, "_handle_session", Req(
+            {"action": "delete", "sessionid": sid}, remote=IP_A, secure=True))) == 0
+        assert sid not in hub._sessions
+
+        # Neither with the table emptied (same process) nor after a restart from the saved state.
+        hub._sessions.clear()
+        assert status(await call(hub, "_handle_event", event(sid, 74, now, remote=IP_A, secure=True))) == 2555
+        saved = await restarted(tmp_path, hub._build_storage_payload())
+        assert status(await call(saved, "_handle_event", event(sid, 74, now, remote=IP_A, secure=True))) == 2555
+        assert status(await call(saved, "_handle_maint", header_only_upload(sid, remote=IP_A, secure=True))) == 2555
+        assert saved.devices[MAT_A].engine.in_bed is False
+
+        # The mat logs in again the normal way and carries on.
+        sid2, _ = await login(saved, remote=IP_A, secure=True)
+        assert sid2 != sid
+        assert status(await call(saved, "_handle_event", event(sid2, 74, now, remote=IP_A, secure=True))) == 0
+
+    asyncio.run(go())
+
+
+def test_a_session_dropped_for_newer_ones_or_grown_old_is_not_recovered(tmp_path: Path) -> None:
+    async def go() -> None:
+        hub = make_hub(tmp_path)
+        sids = [(await login(hub, remote=IP_A, secure=True))[0] for _ in range(SESSIONS_PER_MAT + 2)]
+        now = int(time.time())
+        hub._sessions.clear()
+        assert status(await call(hub, "_handle_event", event(sids[0], 74, now, remote=IP_A, secure=True))) == 2555
+        assert status(await call(hub, "_handle_event", event(sids[-1], 74, now, remote=IP_A, secure=True))) == 0
+
+        # Past its age, an id the table no longer holds is refused (a real, tagged id with an old stamp).
+        head = f"{now - SESSION_MAX_AGE_S - 60:08x}{'cd' * 4}"
+        old = head + hub._session_tag(MAT_A, head)
+        assert status(await call(hub, "_handle_event", event(old, 74, now, remote=IP_A, secure=True))) == 2555
+        head = f"{now - SESSION_MAX_AGE_S + 600:08x}{'cd' * 4}"
+        fresh_enough = head + hub._session_tag(MAT_A, head)
+        assert status(await call(hub, "_handle_event", event(fresh_enough, 74, now, remote=IP_A, secure=True))) == 0
+        # A stamp from the future is no better.
+        head = f"{now + 3600:08x}{'cd' * 4}"
+        future = head + hub._session_tag(MAT_A, head)
+        assert status(await call(hub, "_handle_event", event(future, 75, now, remote=IP_A, secure=True))) == 2555
+
+    asyncio.run(go())
+
+
+def test_a_store_from_0_10_18_is_migrated_not_trusted(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async def go() -> None:
+        hub = make_hub(tmp_path)
+        payload = hub._build_storage_payload()
+        del payload["session_state"]
+        payload["sessions"] = {"a" * 30: MAT_A, "b" * 30: MAT_B}  # what that release wrote
+
+        caplog.set_level(logging.INFO, logger="custom_components.openthings")
+        again = await restarted(tmp_path, payload)
+        assert not again._sessions, "legacy ids are not imported as live sessions"
+        assert "not carried over (2)" in caplog.text
+        now = int(time.time())
+        assert status(await call(again, "_handle_event", event("a" * 30, 74, now, remote=IP_A, secure=True))) == 2555
+
+        # Normal reconnection: /once, /session, then everything is accepted; and the next save is v2.
+        sid, _ = await login(again, remote=IP_A, secure=True)
+        assert status(await call(again, "_handle_event", event(sid, 74, now, remote=IP_A, secure=True))) == 0
+        saved = again._build_storage_payload()
+        assert "sessions" not in saved and saved["session_state"]["v"] == 2
+        assert saved["session_state"]["live"] == {sid: MAT_A}
+
+    asyncio.run(go())
+
+
+def test_the_session_key_and_revocations_are_saved_and_not_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async def go() -> None:
+        caplog.set_level(logging.DEBUG, logger="custom_components.openthings")
+        hub = make_hub(tmp_path)
+        sid, _ = await login(hub, remote=IP_A, secure=True)
+        await call(hub, "_handle_session", Req({"action": "delete", "sessionid": sid}, remote=IP_A, secure=True))
+        state = hub._build_storage_payload()["session_state"]
+        assert state["revoked"] == [sid] and state["key"] == hub._session_key.hex()
+        assert hub._session_key.hex() not in caplog.text
+        assert hub._session_key.hex() not in repr(hub.devices[MAT_A]) and SECRET_A not in repr(hub.devices[MAT_A])
 
     asyncio.run(go())
 

@@ -60,3 +60,15 @@ def test_a_mat_that_never_checked_in_shows_unknown_not_a_remembered_state(tmp_pa
     hub.devices[MAC].last_seen = 1_700_000_000.0
     hub.devices[MAC].engine.ingest_event(74, 1_700_000_000)
     assert sensor.is_on is not None
+
+
+def test_the_instant_wake_needs_a_build_that_can_be_woken_and_not_the_vendor_image(tmp_path: Path) -> None:
+    from custom_components.openthings.const import BLE_UDP_WAKE_MIN_FIRMWARE
+    from custom_components.openthings.wifi_change import can_wake_instantly
+
+    hub = make_hub(tmp_path)
+    dev = hub.devices[MAC]
+    dev.last_ip = "192.0.2.10"
+    for firmware, expected in ((BLE_UDP_WAKE_MIN_FIRMWARE - 1, False), (BLE_UDP_WAKE_MIN_FIRMWARE, True), (116, True), (6201, False)):
+        dev.firmware_version = firmware
+        assert can_wake_instantly(hub, MAC) is expected, firmware
