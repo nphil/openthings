@@ -12,7 +12,12 @@ from typing import Any
 import pytest
 
 from custom_components.openthings.const import MODEL_SCT01, MODEL_WSM02
-from custom_components.openthings.hub import WIFI_OTA_TTL_S, OpenThingsHub, validate_wsm02_container
+from custom_components.openthings.hub import (
+    WIFI_OTA_ACTIVE_GRACE_S,
+    WIFI_OTA_TTL_S,
+    OpenThingsHub,
+    validate_wsm02_container,
+)
 from tests.fwimage import make_container
 from tests.test_hub_auth import Req, body_of, call, login, status
 
@@ -233,3 +238,28 @@ def test_the_update_entity_says_where_the_update_stands(tmp_path: Path) -> None:
 
     hub.devices[LEFT].firmware_version = 6201  # the vendor image is offered the recommended build
     assert entity.latest_version == str(RECOMMENDED_FIRMWARE)
+
+
+def test_the_tick_and_the_download_agree_on_when_a_staged_update_has_expired(tmp_path: Path) -> None:
+    """A transfer under way is finished, whichever of the two meets the old stage first."""
+
+    async def go() -> None:
+        hub = make_hub(tmp_path)
+        image = make_container(116, 0x4000)
+        token = hub.stage_wifi_ota(LEFT, image, expected_sha256=digest(image))["token"]
+        first = await hub._handle_firmware_download(DownloadReq(token, rng="bytes=0-4095"))
+        assert first.status == 206
+
+        staged = hub._wifi_ota[LEFT]
+        staged["staged_at"] = time.time() - WIFI_OTA_TTL_S - 1  # started just before the deadline
+        resp = await hub._handle_firmware_download(DownloadReq(token, rng="bytes=4096-8191"))
+        assert resp.status == 206, "the mat is mid-transfer: no 404"
+        await hub._check_mat_staleness(None)  # type: ignore[arg-type]
+        assert hub.get_wifi_ota_status(LEFT) is not None
+
+        staged["last_served_mono"] = time.monotonic() - WIFI_OTA_ACTIVE_GRACE_S - 1  # it stalled
+        assert hub._wifi_ota_is_expired(staged)
+        resp = await hub._handle_firmware_download(DownloadReq(token, rng="bytes=8192-12287"))
+        assert resp.status == 404 and hub.wifi_ota_install_status(LEFT) == "expired"
+
+    asyncio.run(go())

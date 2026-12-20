@@ -118,6 +118,9 @@ NONCE_SOURCES = 64  # addresses that may hold nonces at once; the least recently
 NONCE_TTL_S = 600  # a mat uses its nonce within seconds, on the same connection
 SESSION_LIMIT = 128  # open sessions in all; the oldest is dropped first
 SESSIONS_PER_MAT = 8
+SESSION_MAX_AGE_S = 3 * 86400  # a session id the hub no longer remembers is honoured for this long at most
+SESSION_REVOKED_LIMIT = 1024  # deleted or dropped session ids kept (they outlive their age anyway)
+SESSION_CLOCK_SKEW_S = 300
 
 # WSM02 debug streams: session `ind.stp` value that makes the mat upload its seven
 # per-minute debug records (only bit 4; bits 21/22 must stay clear). Never send another value.
