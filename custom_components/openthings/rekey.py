@@ -59,6 +59,10 @@ MAX_SENT_STAMPS = 32  # proofs sent per pending key that a report may still refe
 # A mat keeps one session across many check-ins, so the offer rides on any TLS response; it is
 # repeated at most this often, which leaves the mat a sync to apply the key and report back.
 OFFER_INTERVAL_S = 150
+# Offers the mat never answered (no report of any kind) before the hub gives up. A mat that
+# restarted while applying the key never reports, so this also ends any restart loop. 6 offers
+# at OFFER_INTERVAL_S is about 15 minutes of check-ins.
+MAX_UNANSWERED_OFFERS = 6
 MAX_FAILURE_REPORTS = 5  # failed outcomes the mat may report before the hub stops trying
 AUTO_COOLDOWN_S = 3600
 _AUTO_REQUESTS_KEY = f"{DOMAIN}.rekey_auto_requests"
@@ -78,6 +82,7 @@ OUTCOMES = {
 APPLIED = 1
 _TERMINAL_MESSAGES = {
     "account_not_found": "The mat has no Bluetooth login account to update. Firmware 114 repairs this.",
+    "no_answer": "The mat did not answer the key change after several check-ins. Nothing was changed on the Home Assistant side; try again, and if it repeats copy a report for GitHub.",
     "account_ambiguous": "The mat has more than one Bluetooth login account. No key was changed. Firmware 114 repairs this.",
     "no_user": "The mat has no user yet, so it cannot create a Bluetooth login account. Let it check in once and try again.",
     "readback_mismatch": "The mat could not verify the stored Bluetooth key. OpenThings kept its current key.",
@@ -201,7 +206,7 @@ class RekeyManager:
             self._pending[norm] = rec
             _LOGGER.info("Bluetooth key change queued mac=%s reason=%s", norm, reason)
         elif rec["state"] == FAILED:
-            rec.update(state=PENDING, failures=0, reason=reason, last="", sent=[])
+            rec.update(state=PENDING, failures=0, unanswered=0, reason=reason, last="", sent=[])
             _LOGGER.info("Bluetooth key change restarted mac=%s reason=%s", norm, reason)
         self._save()
         return self.status(norm)
@@ -249,7 +254,18 @@ class RekeyManager:
         now = time.time()
         if now - float(rec.get("offered_at", 0.0)) < OFFER_INTERVAL_S:
             return None
+        if int(rec.get("unanswered", 0)) >= MAX_UNANSWERED_OFFERS:
+            rec["state"] = FAILED
+            rec["last"] = "no_answer"
+            _LOGGER.warning(
+                "Bluetooth key change mat=%s stopped: %d offers without any report from the mat",
+                dev.mac,
+                MAX_UNANSWERED_OFFERS,
+            )
+            self._save()
+            return None
         rec["offered_at"] = now
+        rec["unanswered"] = int(rec.get("unanswered", 0)) + 1
         live = derive_live_key(dev.mac, dev.secret)
         if not live:
             return None
@@ -278,6 +294,7 @@ class RekeyManager:
         if rec is None or rec["state"] != PENDING or not _eligible(dev):
             return
         name = OUTCOMES.get(outcome, f"unknown_{outcome}")
+        rec["unanswered"] = 0
         if outcome == APPLIED:
             if ts not in rec["sent"]:
                 _LOGGER.info("Bluetooth key report mat=%s ignored (answers a proof this hub did not send)", dev.mac)

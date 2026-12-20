@@ -138,6 +138,7 @@ def test_the_waiting_text_is_honest_about_both_paths() -> None:
 def _offer_every_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """Most tests look at one offer per response; pacing has its own test."""
     monkeypatch.setattr(rekey, "OFFER_INTERVAL_S", 0)
+    monkeypatch.setattr(rekey, "MAX_UNANSWERED_OFFERS", 10_000)
 
 
 def _open_headers(hub: OpenThingsHub, mac: str = MAT, *, secure: bool = True):
@@ -595,3 +596,32 @@ def test_offers_are_paced_and_carry_the_same_key(tmp_path: Path, monkeypatch: py
     assert key1 == key2 and ts2 > ts1, "a repeated offer is the same key with a newer time stamp"
     _upload(hub, _report(MAT, 1, ts1))
     assert hub.devices[MAT].kl_secret == key1, "a report for the earlier offer still confirms"
+
+
+def test_offers_stop_when_the_mat_never_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mat that restarts while applying never reports; the hub must not offer forever."""
+    monkeypatch.setattr(rekey, "MAX_UNANSWERED_OFFERS", 6)
+    hub = _hub(tmp_path)
+    dev = hub.devices[MAT]
+    hub.rekey.request(MAT, "admin_request")
+    offers = [hub.rekey.header_for(dev, True) for _ in range(9)]
+    assert sum(1 for o in offers if o) == 6
+    status = hub.rekey.status(MAT)
+    assert status["state"] == "failed" and status["last_outcome"] == "no_answer"
+    assert dev.kl_secret == OLD_KEY
+    hub.rekey.request(MAT, "admin_request")
+    assert hub.rekey.status(MAT)["state"] == "pending", "an admin can start it again"
+    assert hub.rekey.header_for(dev, True), "and offers resume"
+
+
+def test_any_report_resets_the_unanswered_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rekey, "MAX_UNANSWERED_OFFERS", 6)
+    hub = _hub(tmp_path)
+    dev = hub.devices[MAT]
+    hub.rekey.request(MAT, "admin_request")
+    for _ in range(5):
+        value = hub.rekey.header_for(dev, True)
+    ts, _key, _tag = _proof_parts(value)
+    _upload(hub, _report(MAT, 3, ts))  # a retryable failure still proves the mat is alive
+    assert all(hub.rekey.header_for(dev, True) for _ in range(5))
+    assert hub.rekey.status(MAT)["state"] == "pending"
