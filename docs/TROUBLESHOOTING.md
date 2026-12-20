@@ -92,7 +92,7 @@ When flashing a paired mat without a 5-second pinhole reset (`auth_mode == "kl_s
 
 - **Run Dry Preview First**: Check `entities_matched` in the Preview box. Disabled sensors in Home Assistant are intentionally excluded so Recorder never accumulates orphaned statistics.
 - **Native Withings OAuth Expired**: If `Cloud API` mode reports an auth error, re-authenticate your native HA `withings` integration first or switch Import Mode to **Recorder history only** / **GDPR `.zip` upload**.
-- **Check Graph Time Range**: Imported summary points appear on your Sleep Score / Duration / HR / HRV sensor History & Statistics graphs at their historical timestamps (`min`, `max`, `mean`), while the Sleep Card overview displays the most recent 30 nights.
+- **Check Graph Time Range**: Imported summary points appear on your Sleep Score / Duration / HR / HRV sensor History & Statistics graphs at their historical timestamps (`min`, `max`, `mean`), while the Sleep Card loads the newest 14 nights with every refresh and the older nights (up to a year) as a separate history page, fetched again only when an older night changes.
 
 ## Sleep Data and Sensors
 

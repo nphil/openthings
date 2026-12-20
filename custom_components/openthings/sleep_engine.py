@@ -1230,6 +1230,16 @@ class SleepEngine:
             key=lambda nid: (self.nights[nid].start_ts, nid),
         )
 
+    def main_night_id(self) -> str | None:
+        """Id of last night's main sleep: the newest history night that is not a nap after another."""
+        hist_ids = self._ordered_sleep_history_ids()
+        # Last night, not the nap after it (a nap only shows while someone is in it).
+        while len(hist_ids) > 1 and self._is_nap_after(
+            self.nights[hist_ids[-2]], self.nights[hist_ids[-1]]
+        ):
+            hist_ids.pop()
+        return hist_ids[-1] if hist_ids else None
+
     def _latest_night(self) -> NightSession | None:
         if (
             self.in_bed
@@ -1238,14 +1248,9 @@ class SleepEngine:
             and self._is_real_night(self.nights[self._active_night_id])
         ):
             return self.nights[self._active_night_id]
-        hist_ids = self._ordered_sleep_history_ids()
-        if hist_ids:
-            # Last night, not the nap after it (a nap only shows while someone is in it).
-            while len(hist_ids) > 1 and self._is_nap_after(
-                self.nights[hist_ids[-2]], self.nights[hist_ids[-1]]
-            ):
-                hist_ids.pop()
-            return self.nights[hist_ids[-1]]
+        main_id = self.main_night_id()
+        if main_id is not None:
+            return self.nights[main_id]
         ids = self._ordered_night_ids()
         if not ids:
             return None
