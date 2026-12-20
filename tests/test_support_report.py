@@ -105,7 +105,7 @@ def test_report_keeps_what_helps_and_removes_what_is_private(tmp_path: Path) -> 
         assert secret.lower() not in low, secret
 
     assert f"OpenThings {VERSION}, Home Assistant 2026.12.2" in text
-    assert "mat 1: WSM02, firmware 105, last seen 5 min ago, bed side left, 0 nights stored" in text
+    assert "mat 1: WSM02, firmware 105, last seen 5 min ago, connection unknown, bed side left, 0 nights stored" in text
     assert "Error: `ble_timeout`" in text and "no answer from [new mat bluetooth]" in text
     assert f"Bluetooth setup channel: {WPP_CHAR_UUIDS[1]} (layout 2 of 2 known)" in text
     assert "00000020-5749-5448-003f-000000000000" in text, "the service table is what a new hardware layout is diagnosed from"

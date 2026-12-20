@@ -254,6 +254,8 @@ def _serialize_device_summary(
         "sleep_push_evidence": [dict(e) for e in dev.sleep_push_evidence],
         "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
         "last_seen": dev.last_seen,
+        # True: the mat's last check-in used TLS; False: plain HTTP (no live view); None: not yet seen.
+        "last_secure": dev.last_secure,
         # "never_seen" | "stale" | "fresh": what the card may call live. A mat that has not
         # reported is never shown as asleep, in bed or live whatever its last stored state was.
         "freshness": (

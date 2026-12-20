@@ -294,6 +294,7 @@ def build_support_report(
             _model(dev.model),
             f"firmware {dev.firmware_version if dev.firmware_version is not None else 'unknown'}",
             f"last seen {_age(now, dev.last_seen)}",
+            "connection " + {True: "TLS", False: "plain HTTP"}.get(dev.last_secure, "unknown"),
         ]
         if dev.model == MODEL_WSM02:
             facts += [f"bed side {dev.bed_side}", f"{len(dev.engine.nights)} nights stored"]
