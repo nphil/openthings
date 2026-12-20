@@ -858,7 +858,7 @@ def _reply(hub, stamp, code):
     hub.wifi_remote.handle_report(dev, head + struct.pack("<Q", siphash24(admin_key(MAT_A, dev.secret), head)))
 
 
-@pytest.mark.parametrize(("version", "outcome"), [(115, 1), (116, 1), (116, 8), (117, 11)])
+@pytest.mark.parametrize(("version", "outcome"), [(115, 1), (116, 1), (116, 8), (118, 11)])
 def test_card_waits_for_the_signed_move_not_a_recent_checkin(tmp_path, monkeypatch, ble_calls, version, outcome):
     hub = _hub(tmp_path)
     dev = hub.devices[MAT_A]
