@@ -477,8 +477,9 @@ def test_ws_set_hardware_setting_and_ota_security(tmp_path: Path) -> None:
                 async with s.get(f"{base}/fw/{staged['token']}") as r_ok:
                     assert r_ok.status == 200
                     assert r_ok.headers.get("X-Content-Type-Options") == "nosniff"
-                # Force TTL expiry
+                # Force TTL expiry of a transfer that has gone quiet (one just served would be finished)
                 hub._wifi_ota["aa:bb:cc:dd:ee:66"]["staged_at"] = time.time() - (WIFI_OTA_TTL_S + 10)
+                hub._wifi_ota["aa:bb:cc:dd:ee:66"]["last_served_mono"] = time.monotonic() - 3600
                 async with s.get(f"{base}/fw/{staged['token']}") as r_exp:
                     assert r_exp.status == 404
         finally:
