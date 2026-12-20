@@ -48,6 +48,7 @@ from custom_components.openthings.const import (
 )
 from custom_components.openthings.diagnostics import async_get_config_entry_diagnostics
 from custom_components.openthings.hub import WIFI_OTA_TTL_S, OpenThingsHub
+from tests.fwimage import make_container
 from custom_components.openthings.onboarding import (
     MAX_FIRMWARE_UPLOAD_BYTES,
     OpenThingsFirmwareUploadView,
@@ -460,12 +461,12 @@ def test_ws_set_hardware_setting_and_ota_security(tmp_path: Path) -> None:
 
     # Malformed & expired Wi-Fi OTA tokens return 404, valid returns nosniff
     async def _check_ota() -> None:
-        buf = bytearray(8192)
-        buf[0:4] = b"WSM2"
-        struct.pack_into("<I", buf, 8, 104)
+        image = make_container(104, 8192)
         await hub.async_start()
         try:
-            staged = hub.stage_wifi_ota("aa:bb:cc:dd:ee:66", bytes(buf), transport="http")
+            staged = hub.stage_wifi_ota(
+                "aa:bb:cc:dd:ee:66", image, expected_sha256=hashlib.sha256(image).hexdigest(), transport="http"
+            )
             base = f"http://127.0.0.1:{hub.bound_http_port}"
             async with aiohttp.ClientSession() as s:
                 async with s.get(f"{base}/fw/bad_token!!") as r_bad:

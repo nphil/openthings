@@ -5,8 +5,12 @@
 ### Security
 - **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
 - **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
+- **Firmware staging is strict.** `openthings.stage_wifi_ota` now accepts only a complete, checksummed WSM02 image of an OpenThings build (not the vendor image) whose SHA-256 is known: given by you, or a build Home Assistant ships a recipe for. A file with no digest, a truncated or modified file, or one for another device is refused.
+- **Snoring clip statistics are no longer in the normal log.** The line with duration, loudness and clipping per clip is written at debug level only.
 
 ### Fixed
+- **A firmware update waits for an empty bed.** The service used to bypass the entity's bed check, and an offer could be made while someone slept. The check now runs when staging, offering and starting the download, on both sides of the bed; a held offer is not used up, and a transfer already under way is finished.
+- **A staged update no longer lingers.** One the mat has not fetched within 2 hours is dropped, and the update entity says `expired`.
 - **A wrong clock on a mat can no longer freeze the bed state.** An in-bed or out-of-bed event stamped in the future is now treated as "now", and a future stamp already stored is corrected when Home Assistant starts, so real events are accepted again.
 - **Firmware gates no longer count the vendor image as new.** A stock mat (firmware 6201) is not treated as supporting live calibration or snoring clips.
 

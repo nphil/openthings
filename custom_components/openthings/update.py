@@ -14,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import MODEL_WSM02
+from .const import CUSTOM_FIRMWARE_LIMIT, MODEL_WSM02
 from .entity import OpenThingsEntity, register_platform_devices
 from .firmware_images import (
     RECOMMENDED_FIRMWARE,
@@ -28,19 +28,6 @@ from .hub import OpenThingsHub
 PARALLEL_UPDATES = 1
 
 RELEASE_URL = "https://github.com/nphil/openthings/blob/main/docs/ONBOARDING.md#firmware-status"
-
-
-def occupied_bed_blocker(hub: OpenThingsHub, mac: str) -> str | None:
-    """Name of a mat on the same bed that has someone on it, else None.
-
-    The mat reboots at the end of an update, so nobody may be in that bed.
-    """
-    dev = hub.devices[mac]
-    for other in hub.devices.values():
-        same_bed = other.mac == mac or (dev.bed_id and other.bed_id == dev.bed_id)
-        if same_bed and other.model == MODEL_WSM02 and other.engine.in_bed:
-            return other.name
-    return None
 
 
 class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
@@ -64,7 +51,8 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
     _attr_release_url = RELEASE_URL
     _attr_release_summary = (
         "Installs over Wi-Fi at the mat's next check-in (about 2 minutes on an empty bed), "
-        "then the mat reboots. Refused while someone is in the bed."
+        "then the mat reboots. Refused while someone is in the bed; an update already staged "
+        "waits for an empty bed and is dropped after 2 hours if the mat has not fetched it."
     )
 
     def __init__(self, hub: OpenThingsHub, mac: str, installable: list[int]) -> None:
@@ -76,6 +64,8 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
         return {
             "recommended_version": str(RECOMMENDED_FIRMWARE),
             "installable_versions": [str(v) for v in self._installable],
+            # idle, staged, waiting_for_empty_bed, downloading or expired
+            "install_status": self.hub.wifi_ota_install_status(self.mac),
         }
 
     @property
@@ -88,7 +78,10 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
         fw = self.device.firmware_version
         if not fw:
             return None
-        # A mat on a newer (experimental) build is never offered a downgrade.
+        # A mat on a newer (experimental) build is never offered a downgrade; the vendor image
+        # (6201) is not "newer" than anything, so it is offered the recommended build.
+        if int(fw) >= CUSTOM_FIRMWARE_LIMIT:
+            return str(RECOMMENDED_FIRMWARE)
         return str(max(int(fw), RECOMMENDED_FIRMWARE))
 
     @property
@@ -111,13 +104,8 @@ class OpenThingsFirmwareUpdate(OpenThingsEntity, UpdateEntity):
                     + ", ".join(str(v) for v in self._installable)
                 )
             target = int(version)
-        blocker = occupied_bed_blocker(self.hub, self.mac)
-        if blocker is not None:
-            raise HomeAssistantError(
-                f"Someone is in the bed ({blocker}). The mat reboots during a firmware "
-                "update, so try again when the bed is empty."
-            )
         try:
+            self.hub.check_bed_empty(self.mac)  # fail before building anything; staging checks again
             _path, image = await async_ensure_firmware(self.hass, target)
             recipe = await self.hass.async_add_executor_job(load_recipe, target)
             self.hub.stage_wifi_ota(self.mac, image, expected_sha256=recipe["outputSha256"])
