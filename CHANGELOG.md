@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.10.15
+
+### Safety
+- **A Bluetooth key change stops after 6 offers the mat never answers** (about 15 minutes of check-ins), so a mat that restarted while applying it can never be held in a restart loop. Any report from the mat resets the count; an administrator can start the change again.
 
 ### Fixed
 - **A mat that lost its Bluetooth login account can be repaired.** Offline analysis of the stock firmware explains the "no account" result of firmware 113 on the right mat: the mat deletes every Bluetooth login account whose id is not in the `accountids` the hub sends, and it keeps demanding a login while it has a user. The Bluetooth key change now explains the new "no user yet" outcome and points the 113 failures at firmware 114.
