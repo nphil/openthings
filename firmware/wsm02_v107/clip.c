@@ -112,8 +112,7 @@ typedef int (*parse_fn_t)(const void *, int32_t *);
 #include "admin_v112.h"
 
 enum {
-    V112_REPORT_BYTES = 20,
-    V112_REPORT_TRIES = 3
+    V112_REPORT_BYTES = 20
 };
 
 typedef struct {

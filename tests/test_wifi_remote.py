@@ -195,7 +195,7 @@ def test_a_moved_report_ends_the_request_and_remembers_only_the_network_name(tmp
     [(2, "proof_rejected", 0, 0, "did not accept"), (3, "write_failed", 0, 0, "could not save"), (5, "bad_format", 0, 0, "could not read"),
      (6, "join_failed", 2, 0, "check the password"), (6, "join_failed", 3, 0, "could not find"), (7, "no_dhcp", 0, 1, "no address"),
      (10, "interrupted", 0, 0, "bed empty"), (42, "unknown_42", 0, 0, "unknown result"),
-     (8, "hub_unreachable", 0, 0, "reach this hub"), (9, "lost", 0, 0, "back on its old one")],
+     (11, "radio_busy", 0, 0, "radio was busy"), (8, "hub_unreachable", 0, 0, "reach this hub"), (9, "lost", 0, 0, "back on its old one")],
 )
 def test_every_failure_is_explained_and_the_old_network_is_never_mentioned_as_gone(
     tmp_path: Path, outcome: int, name: str, wifi: int, dhcp: int, words: str
