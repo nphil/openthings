@@ -31,11 +31,12 @@ URL parameters, all optional and combinable:
         complete          setup done, with the old-Withings-history panel
     manual=1              with scenario: only open the wizard, do not click through it
     report=fail|slow      "Copy report for GitHub" answers with an error, or after 3 seconds
-    wifi=success|occupied|wrong_password
+    wifi=success|occupied|wrong_password|remote|rollback
                           with drawer=device: "Change Wi-Fi" in the settings drawer, run by the real
                           backend (guard, job, plain errors) with the Bluetooth step faked:
                           success joins in 3 s and the mat checks in 6 s later; occupied has someone in
-                          the bed (button disabled with the reason); wrong_password fails on the join
+                          the bed (button disabled with the reason); wrong_password fails on the join;
+                          remote and rollback emulate 116 reports after the encrypted offer
     live=waiting|unreachable|ok
                           open the live heart rate and breathing view: waiting (the mat has not checked
                           in yet), unreachable (told to stream, no data after 15 s, the mat on another
@@ -55,6 +56,7 @@ import datetime as dt
 import math
 import os
 import random
+import struct
 import sys
 import tempfile
 import time
@@ -70,6 +72,7 @@ sys.path.insert(0, str(ROOT))
 from homeassistant.const import __version__ as HA_VERSION  # noqa: E402
 
 from custom_components.openthings import wifi_change  # noqa: E402
+from custom_components.openthings.calibration import admin_key, siphash24  # noqa: E402
 from custom_components.openthings.ble_ota import BleAuthRequiredError, BleChannelNotFoundError  # noqa: E402
 from custom_components.openthings.const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MODEL_WSM02  # noqa: E402
 from custom_components.openthings.firmware_images import FirmwareBuildError  # noqa: E402
@@ -510,7 +513,7 @@ def _fake_change_wifi(hub: OpenThingsHub, wifi: str):
             dev.last_seen = saved_at + _WIFI_CHECKIN_S
 
         asyncio.get_running_loop().create_task(check_in())
-        return {"ok": True, "saved": True, "ip": "192.0.2.77"}
+        return {"ok": True, "saved": True, "target_ip": "192.0.2.10"}
 
     return run
 
@@ -524,7 +527,24 @@ async def _wifi_answer(hub: OpenThingsHub, command: str, msg: dict[str, Any], wi
         return mgr.status(msg["mac"])
     wifi_change.async_change_wifi = _fake_change_wifi(hub, wifi)
     try:
-        return await mgr.async_start(hub, msg["mac"], msg["ssid"], msg["password"])
+        job = await mgr.async_start(hub, msg["mac"], msg["ssid"], msg["password"], bluetooth=msg.get("bluetooth", False))
+        if job["stage"] == "waiting_offer":
+            async def report():
+                dev = hub.devices[msg["mac"]]
+                await asyncio.sleep(_WIFI_JOIN_S)
+                header = hub.wifi_remote.header_for(dev)
+                if not header:
+                    return
+                await asyncio.sleep(_WIFI_CHECKIN_S)
+                code = 8 if wifi == "rollback" else 1
+                if code == 1:
+                    dev.last_ip = "192.0.2.77"
+                body = b"YWFS" + bytes([1, code, 0, 0]) + bytes.fromhex(header)[:4]
+                tag = siphash24(admin_key(dev.mac, dev.secret), body)
+                hub.wifi_remote.handle_report(dev, body + struct.pack("<Q", tag))
+
+            asyncio.get_running_loop().create_task(report())
+        return job
     except WifiChangeError as err:
         raise web.HTTPBadRequest(text=" ".join(p for p in (err.message, err.hint) if p)) from err
 
@@ -546,6 +566,7 @@ async def _answer(
     """The card's WebSocket commands, answered from the demo hub."""
     command = str(msg.get("type", "")).split("/", 1)[-1]
     for dev in hub.devices.values():
+        dev.firmware_version = 116 if wifi in ("remote", "rollback") else 105
         if dev.engine.in_bed != (wifi == "occupied"):
             dev.engine.in_bed = wifi == "occupied"
             dev.engine._rev += 1  # the hub caches snapshots by this revision

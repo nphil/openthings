@@ -89,6 +89,7 @@ from .sleep_engine import (
     compute_withings_score,
 )
 from .rekey import REPORT_MAGIC as REKEY_REPORT_MAGIC, RekeyManager
+from .wifi_remote import REPORT_MAGIC as WIFI_REPORT_MAGIC, WifiRemoteManager
 from .storage import DebugStreamStore, MatReportStore, RedundantSleepStore, build_sleep_export
 from .snore_clips import (
     KEEP_SECONDS as CLIP_KEEP_SECONDS,
@@ -367,6 +368,7 @@ class OpenThingsHub:
         # only after that, because the mat checks its proof under the live key.
         self._live_key_sent: set[str] = set()
         self.rekey = RekeyManager(self)
+        self.wifi_remote = WifiRemoteManager(self)
         self._wifi_ota: dict[str, dict[str, Any]] = {}
         # MACs whose hardware settings changed since their last session (in-memory only).
         self._settings_refresh: set[str] = set()
@@ -1630,6 +1632,10 @@ class OpenThingsHub:
             kl = self.rekey.header_for(dev, dev.mac in self._live_key_sent)
             if kl:
                 headers["X-Yow-Kl"] = kl
+            # Wi-Fi change (firmware 115+), same rules: TLS only.
+            wifi = self.wifi_remote.header_for(dev)
+            if wifi:
+                headers["X-Yow-Wifi"] = wifi
         if (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
             target_ip = self._resolve_target_ipv4(request)
             if target_ip:
@@ -2517,6 +2523,9 @@ class OpenThingsHub:
         elif mtype == 9 and body[:4] == REKEY_REPORT_MAGIC:
             if getattr(request, "secure", False):
                 self.rekey.handle_report(dev, body)
+        elif mtype == 9 and body[:4] == WIFI_REPORT_MAGIC:
+            if getattr(request, "secure", False):
+                self.wifi_remote.handle_report(dev, body)
         elif (
             mtype == 4
             and dev.hardware_settings.get("debug_streams", False)

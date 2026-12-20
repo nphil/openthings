@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 v106 low-latency & live-calibration firmware from stock v6201."""
+"""Build WSM02 firmware variants 106 through 116 from stock v6201."""
 
 import argparse
 import hashlib
@@ -185,17 +185,23 @@ def build(source, variant="109"):
     and the re-key header (YOW_V112, admin_v112.h), reporting version 112, with a state slot of 0xD8 bytes;
     "113": the 112 image with re-key writing and verifying the existing Bluetooth login account key;
     "114": the 113 image whose re-key heals the account table: it writes the account whose id is the mat's
-    current user (item 0x48), inserting it when missing.
+    current user (item 0x48), inserting it when missing;
+    "115": the 114 image that also changes the Wi-Fi network over the encrypted check-in (admin_v112.h, v115 part)
+    and checks the admin headers under a key it derives itself, with a state slot of 0x14C bytes and two more
+    console-only code regions as holes (constants.HOLES_V115);
+    "116": use the verified owner for the Bluetooth join test, protect both moves with a trial,
+    suppress stock password prints and allow a signed check-in nudge.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
     holes_on = variant != "v106"
     clip = variant in C.CLIP_SHIFTS
     validate_source(source)
+    holes = C.holes_for(variant)
     if holes_on:
-        for name, start, end, digest in C.HOLES:
+        for name, start, end, digest in holes:
             require(sha(source[C.app_offset(start) : C.app_offset(end)]) == digest, f"stock bytes of hole {name}")
-        for name, va, stock in C.HOLE_COMMANDS:
+        for name, va, stock in C.hole_commands_for(variant):
             require(u32(source, C.app_offset(va)) == stock, f"stock console handler {name}")
     hole_blobs, clip_syms, hole_used = {}, {}, []
     clip_defs, clip_cflags = [], []
@@ -208,9 +214,13 @@ def build(source, variant="109"):
             v112.append("-DYOW_V113")
         elif variant == "114":
             v112 += ["-DYOW_V113", "-DYOW_V114"]
+        elif variant in C.V115:
+            v112 += ["-DYOW_V113", "-DYOW_V114", "-DYOW_V115"]
+            if variant == "116":
+                v112.append("-DYOW_V116")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
-            [(start, end) for _, start, end, _ in C.HOLES],
+            [(start, end) for _, start, end, _ in holes],
             cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFTS[variant]}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u", *presence, *v112],
         )
         names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook", "yow_clip_idle")
@@ -218,6 +228,8 @@ def build(source, variant="109"):
             names += C.PRESENCE_V111_SYMBOLS
         if v112:
             names += C.V112_SYMBOLS
+            if variant in C.V115:
+                names += C.V115_SYMBOLS
         require(set(names) <= clip_syms.keys(), "recorder symbols")
         clip_defs = [(n, clip_syms[n] | 1) for n in names]
         clip_cflags = ["-DYOW_CLIP", *presence, *v112]
@@ -275,6 +287,22 @@ def build(source, variant="109"):
     url_wrapper_va = inject("url_wrapper", url_wrapper, 2)
     patch(C.URL_HOOK_VA, thumb_bl(C.URL_HOOK_VA, url_wrapper_va))
     patch(C.URL_HOOK_POST_VA, bytes.fromhex(C.URL_HOOK_POST_NEW))
+
+    if variant == "116":
+        # WPP 0x0103: use the same validated owner as /once, not default-bank item 2.
+        # On validation failure owner_url_target returns an empty name (lwIP rejects it).
+        checked_bytes(source, 0x2EA94, "0220eff71fff02aa234924481cf01af9")
+        patch(0x2EA94, assemble("add r0, sp, #8") + thumb_bl(0x2EA96, url_entry) + bytes.fromhex("00bf") * 5)
+        # The original tail call saves without checking flash. Pass cfg and result, then
+        # return via the existing epilogue at 0x2EBB4. Keep the literal pool at 0x2EBE0.
+        checked_bytes(source, 0x2EBD4, "304612b0bde8f04127f07bbb")
+        patch(0x2EBD4, assemble("mov r0, r6\nmov r1, r4") + thumb_bl(0x2EBD8, clip_syms["yow_v116_ble_save"])
+              + bytes.fromhex("eae700bf"))
+        # Remove stock serial prints of the passphrase or WPA key, including the table dump.
+        for site, old in ((0xDABC, "3df00cf9"), (0x2C436, "1ef04ffc"), (0x2D096, "1df01ffe"),
+                          (0x30F16, "f7f783fb"), (0x30F40, "f7f76efb"), (0x2D0AC, "1df014be")):
+            checked_bytes(source, site, old)
+            patch(site, bytes.fromhex("704700bf" if site == 0x2D0AC else "00bf00bf"))
 
     receive_target_va = (cursor + 3) & -4
     receive, receive_symbols = compile_and_link(
@@ -476,9 +504,9 @@ def build(source, variant="109"):
     if holes_on:
         # v107: neutralise the console commands whose code lives in a hole, then trap-fill every hole
         stub_va = inject("console_stub", C.STUB_BYTES, 2)
-        for _, va, _ in C.HOLE_COMMANDS:
+        for _, va, _ in C.hole_commands_for(variant):
             patch(va, struct.pack("<I", stub_va | 1))
-        for _, start, end, _ in C.HOLES:
+        for _, start, end, _ in holes:
             patch(start, TRAP_HALFWORD * ((end - start) // 2))
         for address, blob in hole_blobs.items():
             patch(address, blob)
@@ -544,7 +572,7 @@ def build(source, variant="109"):
         offset = C.app_offset(C.CM_SYNC_HOOK_VA)
         instruction(out[offset : offset + 4], C.CM_SYNC_HOOK_VA, "bl", f"#{clip_syms['yow_clip_sync_hook']:#x}")
     if holes_on:
-        for name, va, _ in C.HOLE_COMMANDS:
+        for name, va, _ in C.hole_commands_for(variant):
             require(u32(out, C.app_offset(va)) == stub_va | 1, f"console stub {name}")
 
     off_hfs = C.app_offset(C.HIGHFREQSYNC_PERIOD_VA)
@@ -591,7 +619,7 @@ def build(source, variant="109"):
                 "used": hole_used[i] if clip else 0,
                 "trap": (end - start) - (hole_used[i] if clip else 0),
             }
-            for i, (name, start, end, _) in enumerate(C.HOLES)
+            for i, (name, start, end, _) in enumerate(holes)
         ]
         if holes_on
         else [],
@@ -654,7 +682,7 @@ def make_recipe(source, output, version=None):
 
 
 def main():
-    """CLI entrypoint to build wsm02_yow_109.bin, 108, 107t or the identical v106 image."""
+    """Build the selected variant and its companion metadata and recipe."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--variant", choices=sorted(C.VERSIONS), default="109")

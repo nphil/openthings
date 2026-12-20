@@ -69,6 +69,7 @@ from .onboarding import (
 )
 from .rekey import RekeyError
 from .support_report import NEW_ISSUE_URL, REPORT_LOG, build_support_report, install_report_log
+from .wifi_remote import supports_wifi_remote
 from .wifi_change import (
     BLE_STEP_WAIT_S,
     WifiChangeError,
@@ -221,6 +222,7 @@ def _serialize_device_summary(
     return {
         "mac": dev.mac,
         "ble_mac": dev.ble_mac,
+        "wifi_remote": supports_wifi_remote(dev),
         "name": dev.name,
         "model": dev.model,
         "model_code": MODEL_CODES.get(dev.model, f"ID-{dev.model}"),
@@ -644,6 +646,7 @@ async def ws_ble_configure_wifi(
         vol.Required("type"): f"{DOMAIN}/change_wifi",
         vol.Required("mac"): str,
         vol.Required("ssid"): str,
+        vol.Optional("bluetooth", default=False): bool,
         vol.Optional("password", default=""): str,
         vol.Optional("preferred_source", default=""): str,
     }
@@ -666,6 +669,7 @@ async def ws_change_wifi(
             msg["ssid"],
             msg["password"],
             preferred_source=msg["preferred_source"],
+            bluetooth=msg.get("bluetooth", False),
         )
     except WifiChangeError as err:
         connection.send_error(msg["id"], err.code, " ".join(part for part in (err.message, err.hint) if part))

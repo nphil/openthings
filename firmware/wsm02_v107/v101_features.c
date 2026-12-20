@@ -559,6 +559,17 @@ V101_FN int yow_wifim_cleanup(int sync_rc) {
 
     uint8_t cmd = st->pending_cmd;
     if (cmd != 0u) {
+#ifdef YOW_V116
+        /* A reboot, Bluetooth window or live stream takes precedence over a simultaneous
+         * network change. Drop the staged request instead of moving on an unrelated sync. */
+        if (st->wf_dirty) {
+            for (uint32_t i = 0; i < sizeof(st->wf_buf); ++i) st->wf_buf[i] = 0u;
+            st->wf_dirty = st->wf_n = 0u;
+            st->wf_rts = st->wf_ts;
+            st->wf_tries = st->wf_d0 = st->wf_d1 = 0u;
+            st->wf_rep = 10u; /* V116_WF_INTERRUPTED */
+        }
+#endif
         st->pending_cmd = 0;
         st->used_standby = 0;
         st->standby_retried = 0;
@@ -592,6 +603,17 @@ V101_FN int yow_wifim_cleanup(int sync_rc) {
             return 3;
         }
     }
+#ifdef YOW_V115
+    if (cmd == 0u && yow_v115_cleanup(sync_rc) != 0) {
+        /* Wi-Fi was left for the change and released: the stock cold retry runs the sync again, on the new
+         * network if it was saved and on the old one if not. */
+        st->mic_tail_blocks = 20u;
+        st->used_standby = 0;
+        st->standby_retried = 0;
+        SESSION_TS_VAR = 0;
+        return 1;
+    }
+#endif
 
     uint32_t now = CALL_SYS_NOW();
     uint8_t keep_live = (

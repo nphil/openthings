@@ -887,7 +887,7 @@ class OpenThingsOnboardingManager:
                 wait_seconds=60,
             )
             if not prov_res.get("saved"):
-                err_name = prov_res.get("error") or "Wi-Fi association failed"
+                err_name = prov_res.get("message") or prov_res.get("error") or "Wi-Fi association failed"
                 raise RuntimeError(f"Wi-Fi error ({err_name})")
 
             if use_new_kl:
