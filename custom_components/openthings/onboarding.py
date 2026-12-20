@@ -1291,7 +1291,7 @@ MAX_FIRMWARE_UPLOAD_BYTES = 0xFA000  # 1,024,000 byte ceiling matching WSM02 slo
 
 
 def _save_validated_firmware_sync(dest_dir: Path, raw: bytes) -> dict[str, Any]:
-    """Atomically write validated WSM2 firmware image to <config>/openthings_firmware/custom/."""
+    """Atomically write a validated WSM2 image to <config>/openthings_firmware/custom/, replacing earlier uploads."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     ver = int.from_bytes(raw[8:12], "little")
     sha256 = hashlib.sha256(raw).hexdigest()
@@ -1306,6 +1306,10 @@ def _save_validated_firmware_sync(dest_dir: Path, raw: bytes) -> dict[str, Any]:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+    # Only the last upload stays, so "use my file" always means the file that was just uploaded.
+    for other in dest_dir.iterdir():
+        if other != target and FIRMWARE_FILE_PATTERN.match(other.name) is not None:
+            other.unlink(missing_ok=True)
     return {
         "ok": True,
         "filename": target.name,

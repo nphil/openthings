@@ -9,6 +9,7 @@
 - **`openthings.stage_wifi_ota` with a `firmware_path` now always needs `sha256`.** Without a file name the recommended or local image is still staged as before (a shipped build's digest is known to the hub).
 
 ### Added
+- **Uploading firmware again replaces the earlier upload.** Only the last file stays in `openthings_firmware/custom/`, so "Use my file" flashes exactly the file you uploaded last, whatever its version. The choice is cleared each time the wizard opens. To stage such a file on a set-up mat use `firmware_path: custom/<name>`.
 - **A firmware file you uploaded is used only when you choose it.** The wizard's "Advanced" section stores it in `openthings_firmware/custom/`, checks it as strictly as an update does (complete image, checksums, an OpenThings version from 100 to 999) and offers a **Use my file** tick; `openthings/onboarding_start` takes `use_custom_firmware`.
 - **Each mat's connection is visible.** `openthings/list_devices` and the diagnostics carry `last_secure` (true for TLS, false for plain HTTP, null before the first check-in), the support report's mat line says `connection TLS`, `plain HTTP` or `unknown`, and the "Session opened" log line ends in `tls=yes` or `tls=no`.
 
@@ -22,7 +23,7 @@
 - **A delayed scale or thermometer upload after an update cannot overwrite a newer reading.** Values saved before the update get the time of their last measurement.
 - **Setup always uses the recommended firmware unless you choose your own.** A build that another mat's update cached (for example 116) was picked automatically by a later setup; now only the recommended build is, and discovery and the first check no longer download or build firmware (that could hold them for up to a minute).
 - **The first check of a mat has one real deadline: 85 s from the click.** The wait for an earlier check, the mat's lock, the advertisement wait, connecting, the Wi-Fi scan and the cleanup all count, the last 10 s are kept for disconnecting, and the server always answers before the wizard's own 100 s limit. Discovery no longer waits for the firmware to be prepared.
-- **The first check cannot lose an identified mat to a slow Wi-Fi scan.** The scan has its own time slice inside the deadline and is skipped when too little time is left; the wizard then asks for the network name.
+- **The first check cannot lose an identified mat to a slow Wi-Fi scan.** The scan has its own time slice and its own hard stop, outside the limit on connecting, so nothing can cut it off and discard the mat; it is skipped when under 5 s are left. In both cases the wizard asks for the network name.
 - **Cancel followed by an immediate retry waits for the Bluetooth link to come down.** Each link has one bounded cleanup that a second cancel cannot interrupt, and the mat's lock is handed on only after the disconnect.
 - **A rejected first-check call no longer shows "Mat checked".** The wizard clears the old result before each attempt, treats a failed call as a failed check and shows Retry and Back.
 - **A timeout names the step that stalled, and an adapter error is not hidden by a later "mat not seen".** The first attempt's Bluetooth error is reported when the second attempt finds no advertisement.
@@ -40,7 +41,7 @@
 - Fused heart-rate variability is part of the shared-bed current snapshot.
 - **The device list no longer claims OpenThings features for a mat on the vendor's own firmware** (live view, snoring clips and sleep push were offered for version 6201 too).
 - **A pending Wi-Fi change always ends.** Every change has an absolute limit (about 25 minutes) that does not depend on which hub serves it, it is checked before anything is offered to the mat, and a job that ends while no hub is serving (during a reload) still discards the pending change and its password.
-- **A Wi-Fi result is found whenever the card asks.** A finished change (changed, or failed with the mat's report codes, time and address) is handed to a card that was not watching, whether the mat's report came before or after the card asked; a change dropped at a restart keeps its first time across further restarts.
+- **A Wi-Fi result is found whenever the card asks within an hour.** A finished change (changed, or failed with the mat's report codes, time and address) is handed to a card that was not watching, whether the mat's report came before or after the card asked; a change dropped at a restart keeps its first time across further restarts.
 - **A Bluetooth Wi-Fi trial is "delivered", not "unsent".** The job waits for the mat's report at once, no longer says nothing was sent when the bed becomes occupied, and the check-in wait follows the hub that replaces a reloaded one.
 
 ### Changed

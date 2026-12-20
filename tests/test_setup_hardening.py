@@ -316,6 +316,27 @@ def test_first_check_keeps_the_mat_when_the_wifi_scan_never_ends(monkeypatch: py
     assert mat.is_connected is False
 
 
+def test_a_scan_that_starts_with_little_time_left_and_never_ends_keeps_the_mat(monkeypatch: pytest.MonkeyPatch) -> None:
+    mat = _FakeMat(*LAYOUT_2)
+    _connect(monkeypatch, mat)
+    monkeypatch.setattr(ble_mod, "SCAN_SLICE_S", 20.0)
+    monkeypatch.setattr(ble_mod, "MIN_SCAN_S", 0.05)
+    monkeypatch.setattr(ble_mod, "TEARDOWN_RESERVE_S", 0.1)
+
+    async def _scan_hangs(_stream: Any, **_k: Any) -> Any:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ble_mod, "scan_wifi_on_stream", _scan_hangs)
+    # About 0.4 s are left for the scan (the band between the minimum and the full slice): its own stop
+    # comes after the overall limit would have, and must not throw the identification away.
+    res = asyncio.run(
+        ble_mod.async_probe_for_onboarding(None, ADDRESS, wait_seconds=0, deadline_at=time.monotonic() + 0.5)
+    )
+    assert res["ok"] is True and res["firmware_version"] == 6201
+    assert res["aps"] == [] and "Type the network name" in res["scan_warning"]
+    assert mat.is_connected is False
+
+
 def test_a_mat_identified_close_to_the_deadline_still_reaches_manual_wifi_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     mat = _FakeMat(*LAYOUT_2)
     _connect(monkeypatch, mat)

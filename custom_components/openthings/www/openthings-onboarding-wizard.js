@@ -173,6 +173,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._probe = null;
     this._job = null;
     this._klSecret = "";
+    this._fwNotice = "";
+    this._useCustomFw = false; // a file chosen in an earlier opening is never used silently
     this._hideReport();
     this._importSources = null;
     this._importBusy = false;
