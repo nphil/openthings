@@ -170,9 +170,9 @@ def test_the_offer_rides_only_on_tls_replies_and_is_repeated_with_a_newer_stamp(
 
 def test_two_offers_in_the_same_second_still_step_the_stamp_forward(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hub = _hub(tmp_path)
-    hub.wifi_remote.request(MAT, SSID, PASSWORD)
     t = [1_800_000_000.0]
     _now(monkeypatch, t)
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
     first = _offer(hub)
     hub.wifi_remote._pending[MAT]["offered_at"] = 0.0
     assert _offer(hub) == first + 1
@@ -218,9 +218,9 @@ def test_every_failure_is_explained_and_the_old_network_is_never_mentioned_as_go
 
 def test_a_clock_problem_is_retried_a_few_times_then_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hub = _hub(tmp_path)
-    hub.wifi_remote.request(MAT, SSID, PASSWORD)
     t = [1_800_000_000.0]
     _now(monkeypatch, t)
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
     for _ in range(wifi_remote.MAX_CLOCK_RETRIES):
         ts = _offer(hub)
         hub.wifi_remote.handle_report(hub.devices[MAT], _report(4, ts))
@@ -259,9 +259,9 @@ def test_reports_that_are_forged_stale_or_for_nothing_the_hub_sent_change_nothin
 
 def test_a_mat_that_never_answers_ends_the_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hub = _hub(tmp_path)
-    hub.wifi_remote.request(MAT, SSID, PASSWORD)
     t = [1_800_000_000.0]
     _now(monkeypatch, t)
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
     for _ in range(wifi_remote.MAX_UNANSWERED_OFFERS):
         assert _offer(hub)
         t[0] += wifi_remote.OFFER_INTERVAL_S + 1
@@ -572,3 +572,79 @@ def test_a_rekey_report_is_signed_by_the_admin_key_and_a_live_key_report_only_co
     ts = old.rekey._pending[MAT]["sent"][-1]
     old.rekey.handle_report(old.devices[MAT], _rekey_report(derive_live_key(MAT, SECRET), ts))
     assert old.rekey.status(MAT)["state"] == "confirmed"
+
+
+# --- absolute expiry, and a restart's decision that is written down once (round 3: H8, M5) --------
+
+
+def test_nothing_past_its_limit_is_delivered_and_the_password_goes_with_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = _hub(tmp_path)
+    t = [1_800_000_000.0]
+    _now(monkeypatch, t)
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
+    t[0] += wifi_remote.PENDING_MAX_S
+    assert hub.wifi_remote.header_for(hub.devices[MAT]) is None, "the bed is empty and the mat is eligible, but the change is past its limit"
+    status = hub.wifi_remote.status(MAT)
+    assert (status["state"], status["outcome"]) == ("failed", "no_checkin")
+    assert MAT not in hub.wifi_remote._pending and PASSWORD not in repr(hub.wifi_remote._last)
+
+
+def test_an_offered_change_that_runs_out_ends_as_no_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = _hub(tmp_path)
+    t = [1_800_000_000.0]
+    _now(monkeypatch, t)
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
+    assert _offer(hub)
+    t[0] += wifi_remote.PENDING_MAX_S
+    status = hub.wifi_remote.status(MAT)
+    assert (status["state"], status["outcome"], status["offers"]) == ("failed", "no_report", 1)
+
+
+def test_a_change_cancelled_while_no_hub_served_is_dropped_by_the_next_hub(tmp_path: Path) -> None:
+    hub = _hub(tmp_path)
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
+    hub.wifi_remote._pending[MAT].update(cancelled=True, password=b"")
+    assert hub.wifi_remote.header_for(hub.devices[MAT]) is None
+    assert hub.wifi_remote.status(MAT)["state"] == "none" and not hub.wifi_remote._pending
+
+
+def test_a_restart_past_the_limit_ends_the_change_with_the_limit_as_its_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _Store()
+    before, after = _hub(tmp_path), _hub(tmp_path / "after")
+    for hub in (before, after):
+        hub.wifi_remote._store = store
+    t = [1_800_000_000.0]
+    _now(monkeypatch, t)
+    before.wifi_remote.request(MAT, SSID, PASSWORD)
+    assert _offer(before)
+    limit = before.wifi_remote._pending[MAT]["expires_at"]
+    t[0] = limit + 60
+
+    async def go() -> None:
+        await after.wifi_remote.async_load()
+        status = after.wifi_remote.status(MAT)
+        assert (status["state"], status["outcome"], status["finished_at"]) == ("failed", "no_report", limit)
+        assert MAT not in after.wifi_remote._pending
+
+    asyncio.run(go())
+
+
+def test_a_change_dropped_at_restart_keeps_its_first_time_across_another_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _Store()
+    writer, first, second = _hub(tmp_path), _hub(tmp_path / "first"), _hub(tmp_path / "second")
+    for hub in (writer, first, second):
+        hub.wifi_remote._store = store
+    t = [1_800_000_000.0]
+    _now(monkeypatch, t)
+    writer.wifi_remote.request(MAT, SSID, PASSWORD)  # saved, never offered
+
+    async def go() -> None:
+        await first.wifi_remote.async_load()  # restart 1 decides: dropped
+        assert first.wifi_remote.status(MAT)["finished_at"] == t[0]
+        assert MAT not in (store.data or {}).get("pending", {}), "written at once, not only at the next save"
+        t[0] += 7200
+        await second.wifi_remote.async_load()  # restart 2 only reads it back
+        status = second.wifi_remote.status(MAT)
+        assert (status["outcome"], status["finished_at"]) == ("restarted", 1_800_000_000.0)
+
+    asyncio.run(go())

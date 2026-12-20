@@ -22,6 +22,9 @@
 - **Scale and thermometer measurements are applied in time order**, and "last measurement" is separate from "last contact".
 - Fused heart-rate variability is part of the shared-bed current snapshot.
 - **The device list no longer claims OpenThings features for a mat on the vendor's own firmware** (live view, snoring clips and sleep push were offered for version 6201 too).
+- **A pending Wi-Fi change always ends.** Every change has an absolute limit (about 25 minutes) that does not depend on which hub serves it, it is checked before anything is offered to the mat, and a job that ends while no hub is serving (during a reload) still discards the pending change and its password.
+- **A Wi-Fi result is found whenever the card asks.** A finished change (changed, or failed with the mat's report codes, time and address) is handed to a card that was not watching, whether the mat's report came before or after the card asked; a change dropped at a restart keeps its first time across further restarts.
+- **A Bluetooth Wi-Fi trial is "delivered", not "unsent".** The job waits for the mat's report at once, no longer says nothing was sent when the bed becomes occupied, and the check-in wait follows the hub that replaces a reloaded one.
 
 ### Changed
 - **Faster card refresh.** A refresh no longer recomputes a year of fused nights: the card gets the newest 14 nights with the current data and loads older ones separately (`get_sleep_history` with `skip`, only when `history_rev` changes). Fused nights are cached per revision and heavy work runs off the event loop. On a synthetic 365-night, two-mat dataset with detailed data a refresh went from about 2.6 s on the event loop to about 15 ms warm.
