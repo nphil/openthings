@@ -484,8 +484,7 @@ def test_the_offer_survives_the_real_aiohttp_response_shape(tmp_path: Path) -> N
     hub.wifi_remote.request(MAT, "N" * 32, "p" * 63)  # the longest offer
     hub.rekey.request(MAT, "admin_request")
     hub._pending_cmds[MAT] = "ble"
-    nonce = "0123456789abcdef"
-    hub._nonces.append(nonce)
+    nonce = hub._issue_nonce("192.0.2.7")  # the address _Opened sends from
 
     class _Opened:
         secure = True
