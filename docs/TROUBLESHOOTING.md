@@ -35,9 +35,13 @@ The mat answered, but none of its Bluetooth services is one OpenThings can talk 
 Open **Settings > Firmware > Change Wi-Fi** on the card (admin only; the mat must have been set up through the wizard once, so OpenThings holds its Bluetooth address and key).
 
 1. Keep the mat within a few metres of a Home Assistant Bluetooth adapter or proxy. A set-up mat only turns on Bluetooth when asked: scanning and joining ask it, and it answers at its next check-in, usually within 4 minutes (the card shows a clock). To skip the wait, unplug the mat's power for 3 seconds and plug it back in; it answers within about 20 seconds. You can also skip the scan and type the network name.
-2. Pick the network from the list or type its name (2.4 GHz only), enter the password and click **Join network and restart mat**.
+2. Pick the network from the list or type its name (2.4 GHz only), enter the password and click **Join network**. The mat restarts by itself to switch networks; you do not restart it.
 3. The mat joins, restarts, and OpenThings waits up to 3 minutes for it to check in again. The card then shows the new address.
 
+- **"The mat did not answer the wake request: no Bluetooth signal from it in N seconds"**: the mat never started advertising after the request. Unplug its power for 3 seconds, plug it back in and try again within a minute.
+- **"Home Assistant saw the mat's Bluetooth signal but could not connect ... best signal was -81 dBm (weak)"**: the signal reached Home Assistant but a connection did not hold, even after 3 tries that each woke the mat again. Move the mat closer to a Bluetooth adapter or proxy (the log line `connecting through source=... rssi=...` shows which one was used), then try again within a minute.
+- **"... rejected the Bluetooth login"**: OpenThings holds a different key than the mat. Run the Setup Wizard for this mat again.
+- **"The Bluetooth link dropped ... before the mat confirmed the change"**: the mat was connected and may have switched network anyway. Wait 3 minutes and see whether it appears again; if not, try again.
 - **The button is greyed out, "Someone is in this bed"**: the mat restarts when it changes network, which would cut the sleep tracking. This covers the mat and its partner on the same bed. Try again with the bed empty.
 - **"The Wi-Fi password was not accepted" / "cannot see that Wi-Fi network"**: the mat tried the network before saving it and was not restarted, so it is still on its old network. Check the name, the password and that it is a 2.4 GHz network.
 - **"Cannot reach Home Assistant from there"**: the mat joined but could not reach this Home Assistant from the new network (often a guest or isolated network). Pick the network Home Assistant is on.

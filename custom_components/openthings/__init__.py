@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -466,7 +468,34 @@ async def _async_register_domain_components(hass: HomeAssistant) -> None:
     await _async_register_frontend_assets(hass)
 
 
+def reload_fingerprint(cfg: Mapping[str, Any]) -> str:
+    """The settings that need a reload when they change: everything but each device's Bluetooth key.
+
+    A confirmed key change is written to the entry while the hub is running and already
+    holds the key, so it must not tear down every OpenThings entity for half a minute.
+    """
+    devices = [
+        {k: v for k, v in dict(dev).items() if k != CONF_KL_SECRET}
+        for dev in cfg.get(CONF_DEVICES) or []
+    ]
+    return json.dumps(
+        {**{k: v for k, v in cfg.items() if k != CONF_DEVICES}, CONF_DEVICES: devices},
+        sort_keys=True,
+        default=str,
+    )
+
+
 async def _async_update_listener(hass: HomeAssistant, entry: OpenThingsConfigEntry) -> None:
+    hub = getattr(entry, "runtime_data", None)
+    cfg = {**entry.data, **entry.options}
+    if hub is not None and hub.config_fingerprint == reload_fingerprint(cfg):
+        # Only stored Bluetooth keys differ: hand them to the running hub instead of reloading.
+        for dev_cfg in cfg.get(CONF_DEVICES) or []:
+            dev = hub.devices.get(normalize_mac(dev_cfg.get(CONF_MAC, "")))
+            key = str(dev_cfg.get(CONF_KL_SECRET) or "").strip()
+            if dev is not None and key:
+                dev.kl_secret = key
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 
@@ -490,6 +519,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenThingsConfigEntry) -
         enable_http=bool(cfg.get(CONF_ENABLE_HTTP, DEFAULT_ENABLE_HTTP)),
         device_configs=list(cfg.get(CONF_DEVICES) or []),
     )
+    hub.config_fingerprint = reload_fingerprint(cfg)
     entry.runtime_data = hub
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
 

@@ -690,7 +690,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         <div class="ot-foot"><button class="ot-btn ot-btn-primary" data-action="wifi-close">Done</button></div>`;
     } else if (job?.state === "failed") {
       inner = `
-        <div class="ot-alert-mini ot-err-txt" role="alert">${esc(job.error)}${job.hint ? ` ${esc(job.hint)}` : ""}</div>
+        <div class="ot-alert-mini ot-err-txt" role="alert">${esc(job.error)}${job.hint && !job.error.includes(job.hint) ? ` ${esc(job.hint)}` : ""}</div>
         <div class="ot-muted-text">If it keeps failing, use Copy report for GitHub below.</div>
         <div class="ot-foot">
           <button class="ot-btn ot-btn-soft" data-action="wifi-close">Close</button>
@@ -702,17 +702,18 @@ export class OpenThingsSleepCard extends HTMLElement {
         .join("");
       const canStart = !blocked && !w.busy && !w.scanning && w.ssid.trim();
       inner = `
-        <div class="ot-muted-text">The mat only works on 2.4 GHz Wi-Fi. It sends its data to Home Assistant on your home network, not to the Withings cloud. Pick the network Home Assistant is on, so live data can reach it. The mat restarts, and OpenThings waits up to 3 minutes for it to check in again.</div>
+        <div class="ot-muted-text">The mat only works on 2.4 GHz Wi-Fi. It sends its data to Home Assistant on your home network, not to the Withings cloud. Pick the network Home Assistant is on, so live data can reach it. OpenThings then waits up to 3 minutes for it to check in again.</div>
         ${blocked ? `<div class="ot-alert-mini ot-err-txt" role="status">${esc(blocked)}</div>` : ""}
         ${w.aps.length ? `<div class="ot-field"><label for="ot-wifi-pick">Networks the mat can see</label><select id="ot-wifi-pick" class="ot-input"><option value="">Choose a network...</option>${options}</select></div>` : ""}
         ${w.scanning ? `<div class="ot-muted-text" role="status" data-wifi="scan">${this._wifiScanHtml()}</div>` : ""}
         <div class="ot-field"><label for="ot-wifi-ssid">Wi-Fi name (2.4 GHz only)</label><input id="ot-wifi-ssid" class="ot-input" type="text" autocomplete="off" value="${esc(w.ssid)}" /></div>
         <div class="ot-field"><label for="ot-wifi-pass">Wi-Fi password</label><input id="ot-wifi-pass" class="ot-input" type="password" autocomplete="new-password" placeholder="Leave empty if there is no password" value="${esc(w.password)}" /></div>
         ${w.error ? `<div class="ot-alert-mini ot-err-txt" role="alert">${esc(w.error)}</div>` : ""}
+        <div class="ot-muted-text">The mat restarts by itself to switch networks.</div>
         <div class="ot-foot">
           <button class="ot-btn ot-btn-soft" data-action="wifi-close">Cancel</button>
           <button class="ot-btn ot-btn-soft" data-action="wifi-scan" ${w.scanning || !dev.ble_mac ? "disabled" : ""}>${w.scanned ? "Scan again" : "Scan networks"}</button>
-          <button class="ot-btn ot-btn-primary" data-action="wifi-start" ${canStart ? "" : "disabled"}>${w.busy ? "Starting..." : "Join network and restart mat"}</button>
+          <button class="ot-btn ot-btn-primary" data-action="wifi-start" ${canStart ? "" : "disabled"}>${w.busy ? "Starting..." : "Join network"}</button>
         </div>`;
     }
     return `<div class="ot-panel" id="ot-wifi-panel"><h4>Change Wi-Fi</h4>${inner}</div>`;

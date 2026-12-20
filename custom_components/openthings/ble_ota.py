@@ -820,6 +820,88 @@ async def _wait_for_ble_device(
         await asyncio.sleep(step)
 
 
+SAME_PROXY_MARGIN_DB = 8  # a proxy that just worked is kept unless another is this much stronger
+FRESH_SETTLE_S = 1.5  # after the first fresh advertisement, how long other proxies get to report one
+GOOD_RSSI_DBM = -68  # at or above this a proxy is taken at once
+
+
+def fresh_adverts(hass: HomeAssistant, address: str, min_seen_time: float) -> list[dict[str, Any]]:
+    """Connectable advertisements of `address` that a proxy or adapter saw at or after `min_seen_time`.
+
+    One entry per scanner: ``{"source", "rssi", "seen"}`` (``seen`` is a monotonic time).
+    An advertisement seen before `min_seen_time` is never listed: it says nothing about
+    whether the mat is listening now.
+    """
+    if hass is None or bluetooth is None:
+        return []
+    addr = address.strip().upper()
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        for sdev in bluetooth.async_scanner_devices_by_address(hass, addr, connectable=True):
+            seen = _adv_seen_time(sdev, addr)
+            if seen < min_seen_time:
+                continue
+            src = str(getattr(sdev.scanner, "source", "") or "").upper()
+            out[src] = {"source": src, "rssi": sdev.advertisement.rssi, "seen": seen}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        info = bluetooth.async_last_service_info(hass, addr, connectable=True)
+    except Exception:  # noqa: BLE001
+        info = None
+    if info is not None:
+        seen = float(getattr(info, "time", 0.0) or 0.0)
+        src = str(getattr(info, "source", "") or "").upper()
+        if seen >= min_seen_time and src not in out:
+            out[src] = {"source": src, "rssi": getattr(info, "rssi", None), "seen": seen}
+    return list(out.values())
+
+
+def pick_proxy(adverts: list[dict[str, Any]], known_good: str = "") -> dict[str, Any] | None:
+    """The proxy to connect through: the strongest recent signal, unless `known_good` is nearly as strong."""
+    if not adverts:
+        return None
+
+    def rssi(item: dict[str, Any]) -> int:
+        return item["rssi"] if item.get("rssi") is not None else -127
+
+    best = max(adverts, key=rssi)
+    if known_good:
+        keep = next((a for a in adverts if a["source"] == known_good.upper()), None)
+        if keep is not None and rssi(keep) >= rssi(best) - SAME_PROXY_MARGIN_DB:
+            return keep
+    return best
+
+
+async def async_wait_fresh_advert(
+    hass: HomeAssistant,
+    address: str,
+    min_seen_time: float,
+    timeout: float,
+    known_good: str = "",
+) -> dict[str, Any]:
+    """Wait for a connectable advertisement seen at or after `min_seen_time`; return the proxy to use.
+
+    Raises TimeoutError when none shows up within `timeout` seconds.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    settle_until: float | None = None
+    while True:
+        adverts = fresh_adverts(hass, address, min_seen_time)
+        choice = pick_proxy(adverts, known_good)
+        if choice is not None:
+            now = time.monotonic()
+            if settle_until is None:
+                settle_until = min(deadline, now + FRESH_SETTLE_S)
+            rssi = choice.get("rssi")
+            if (rssi is not None and rssi >= GOOD_RSSI_DBM) or now >= settle_until:
+                return {**choice, "candidates": len(adverts)}
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"No connectable BLE advertisement seen for {address}")
+        await asyncio.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
+
+
+
 async def _connect_and_auth(
     hass: HomeAssistant,
     addr: str,
@@ -1752,6 +1834,7 @@ async def async_change_wifi(
     guard: Callable[[], None] | None = None,
     wait_seconds: int = 120,
     preferred_source: str = "",
+    min_seen_time: float = 0.0,
 ) -> dict[str, Any]:
     """Move a set-up mat to another Wi-Fi network over BLE and restart it.
 
@@ -1766,7 +1849,12 @@ async def async_change_wifi(
         client = None
         try:
             client, stream, adv, probe = await _connect_and_auth(
-                hass, addr, kl_secret.strip(), wait_seconds, preferred_source
+                hass,
+                addr,
+                kl_secret.strip(),
+                wait_seconds,
+                preferred_source,
+                min_seen_time=min_seen_time,
             )
             if guard is not None:
                 guard()
@@ -1890,15 +1978,27 @@ async def async_scan_wifi(
     *,
     wait_seconds: int = 120,
     preferred_source: str = "",
+    min_seen_time: float = 0.0,
+    guard: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Connect over BLE WPP and return saved SSID plus scanned 2.4 GHz APs."""
+    """Connect over BLE WPP and return saved SSID plus scanned 2.4 GHz APs.
+
+    ``guard`` runs once the mat is connected and logged in, before the scan starts.
+    """
     addr = address.strip().upper()
     async with _get_ble_lock(addr):
         client = None
         try:
             client, stream, adv, probe = await _connect_and_auth(
-                hass, addr, kl_secret.strip(), wait_seconds, preferred_source
+                hass,
+                addr,
+                kl_secret.strip(),
+                wait_seconds,
+                preferred_source,
+                min_seen_time=min_seen_time,
             )
+            if guard is not None:
+                guard()
             res = await scan_wifi_on_stream(stream)
             res["address"] = addr
             res["source"] = adv.get("source")
