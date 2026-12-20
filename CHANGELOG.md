@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.18
 
 ### Added
 - **Change Wi-Fi without Bluetooth.** In Settings > Firmware, enter the network details. Firmware 115 and newer can receive them on the next encrypted check-in and report whether the move succeeded or rolled back. Bluetooth remains available for recovery and older mats.
