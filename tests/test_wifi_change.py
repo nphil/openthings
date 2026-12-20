@@ -1027,6 +1027,9 @@ class _Store:
     def async_delay_save(self, fn: Any, _delay: float) -> None:
         self.data = json.loads(json.dumps(fn()))
 
+    async def async_save(self, data: dict[str, Any]) -> None:
+        self.data = json.loads(json.dumps(data))
+
     async def async_load(self) -> dict[str, Any] | None:
         return self.data
 
@@ -1062,5 +1065,148 @@ def test_after_a_restart_the_card_finds_the_change_again_or_is_told_it_was_dropp
         after.wifi_remote.handle_report(after.devices[MAT_A], head + struct.pack("<Q", siphash24(key, head)))
         result = await _finish(mgr, MAT_A)
         assert result["state"] == "done" and result["ip"] == "192.0.2.59"
+
+    asyncio.run(go())
+
+
+# --- a result or an expiry never depends on which hub is serving (round 3: H8, M5, M14) ----------
+
+
+def _restarted(tmp_path: Path) -> tuple[OpenThingsHub, wifi_change.WifiChangeManager, int]:
+    """A change offered before a Home Assistant restart, loaded by the hub that came up after it."""
+    store = _Store()
+    before, after = _hub(tmp_path), _hub(tmp_path / "after")
+    for hub in (before, after):
+        hub.devices[MAT_A].firmware_version = 116
+        hub.wifi_remote._store = store
+    before.wifi_remote.request(MAT_A, "Home", PASSWORD)
+    header = before.wifi_remote.header_for(before.devices[MAT_A], "/maint")
+    return after, wifi_change.WifiChangeManager(_Hass(after)), struct.unpack_from("<I", bytes.fromhex(header))[0]
+
+
+def _report(hub: OpenThingsHub, stamp: int, code: int, wifi: int = 0, dhcp: int = 0) -> None:
+    dev = hub.devices[MAT_A]
+    head = b"YWFS" + bytes([1, code, wifi, dhcp]) + struct.pack("<I", stamp)
+    hub.wifi_remote.handle_report(dev, head + struct.pack("<Q", siphash24(admin_key(MAT_A, dev.secret), head)))
+
+
+@pytest.mark.parametrize("order", ["status_first", "report_first"])
+@pytest.mark.parametrize(("code", "wifi"), [(1, 0), (6, 3), (3, 0)])
+def test_a_result_is_found_whether_the_card_asked_before_or_after_the_report(tmp_path, monkeypatch, ble_calls, order, code, wifi):
+    after, mgr, stamp = _restarted(tmp_path)
+    monkeypatch.setattr(wifi_change, "CHECKIN_POLL_S", 0.01)
+    after.devices[MAT_A].last_ip = "192.0.2.59"
+
+    async def go():
+        await after.wifi_remote.async_load()
+        if order == "status_first":
+            assert mgr.status(MAT_A)["step"] == "resumed"
+        _report(after, stamp, code, wifi)
+        if order == "status_first":
+            result = await _finish(mgr, MAT_A)
+        else:
+            assert MAT_A not in after.wifi_remote._pending, "the report already finished the change"
+            result = mgr.status(MAT_A)
+        assert result["finished_at"] and result["report_at"] and result["delivered"]
+        if code == 1:
+            assert (result["state"], result["ip"]) == ("done", "192.0.2.59")
+        else:
+            name = {6: "join_failed", 3: "write_failed"}[code]
+            assert (result["state"], result["error_code"]) == ("failed", name)
+            assert result["mat_report"]["reply"] == code
+            if wifi:
+                assert result["mat_report"]["wifi_code"] == wifi
+        assert mgr.status(MAT_A)["finished_at"] == result["finished_at"]
+        assert PASSWORD not in repr(result)
+
+    asyncio.run(go())
+
+
+def test_an_old_result_is_not_handed_to_a_card_that_asks_much_later(tmp_path, monkeypatch, ble_calls):
+    after, mgr, stamp = _restarted(tmp_path)
+
+    async def go():
+        await after.wifi_remote.async_load()
+        _report(after, stamp, 1)
+        monkeypatch.setattr(wifi_change.time, "time", lambda: after.wifi_remote.status(MAT_A)["finished_at"] + 3601)
+        assert mgr.status(MAT_A) is None
+
+    asyncio.run(go())
+
+
+def test_a_job_that_ends_while_no_hub_serves_leaves_nothing_for_the_next_hub(tmp_path, monkeypatch, ble_calls):
+    old, new = _hub(tmp_path), _hub(tmp_path / "new")
+    for hub in (old, new):
+        hub.devices[MAT_A].firmware_version = 116
+    shared: dict[str, Any] = {}
+    old.wifi_remote._pending = new.wifi_remote._pending = shared  # what hass.data does across a reload
+    hass = _Hass(old)
+    hass.data[wifi_change.PENDING_KEY] = shared
+    mgr = wifi_change.WifiChangeManager(hass)
+    monkeypatch.setattr(old, "_send_udp_control", lambda mac, *, op: None)
+    monkeypatch.setattr(wifi_change, "OFFER_WAIT_S", 0.05)
+
+    async def go():
+        await mgr.async_start(old, MAT_A, "Home", PASSWORD)
+        _swap_hub(hass, None)
+        result = await _finish(mgr, MAT_A)
+        assert result["error_code"] == "no_report"
+        assert shared[MAT_A]["password"] == b"" and shared[MAT_A]["cancelled"]
+        _swap_hub(hass, new)
+        assert new.wifi_remote.header_for(new.devices[MAT_A], "/session") is None, "never offered after its job ended"
+        assert not shared and new.wifi_remote.status(MAT_A)["state"] == "none"
+
+    asyncio.run(go())
+
+
+def test_a_bluetooth_trial_waits_for_its_report_at_once_and_is_never_called_unsent(tmp_path, monkeypatch, ble_calls):
+    hub = _hub(tmp_path)
+    hub.devices[MAT_A].firmware_version = 116
+    mgr = wifi_change.WifiChangeManager(_Hass(hub))
+    monkeypatch.setattr(wifi_change, "REPORT_WAIT_S", 0.3)
+
+    async def change(*args, **kwargs):
+        kwargs["guard"]()
+        return {"saved": True, "trial_stamp": 0x8000007B}
+
+    monkeypatch.setattr(wifi_change, "async_change_wifi", change)
+
+    async def go():
+        await mgr.async_start(hub, MAT_A, "Home", PASSWORD, bluetooth=True)
+        await asyncio.sleep(0.1)
+        status = mgr.status(MAT_A)
+        assert (status["stage"], status["step"], status["offers"], status["delivered"], status["trial"]) == (
+            "waiting_report", "trial", 0, True, True,
+        )
+        hub.devices[MAT_B].engine.in_bed = True  # someone gets into bed while the mat tests the network
+        result = await _finish(mgr, MAT_A)
+        assert result["error_code"] == "no_report"
+        assert "Nothing was sent" not in result["error"] and "Bluetooth trial reached the mat" in result["error"]
+        assert "Bluetooth recovery" not in result["hint"]
+
+    asyncio.run(go())
+
+
+def test_the_check_in_wait_after_a_saved_move_follows_the_hub_that_replaces_the_first(tmp_path, monkeypatch, ble_calls):
+    old, new = _hub(tmp_path), _hub(tmp_path / "new")
+    hass = _Hass(old)
+    mgr = wifi_change.WifiChangeManager(hass)
+    monkeypatch.setattr(wifi_change, "CHECKIN_POLL_S", 0.01)
+
+    async def change(*args, **kwargs):
+        kwargs["guard"]()
+        return {"saved": True}
+
+    monkeypatch.setattr(wifi_change, "async_change_wifi", change)
+
+    async def go():
+        await mgr.async_start(old, MAT_A, "Home", PASSWORD, bluetooth=True)
+        await asyncio.sleep(0.05)
+        _swap_hub(hass, None)
+        await asyncio.sleep(0.05)
+        _swap_hub(hass, new)
+        new.devices[MAT_A].last_seen, new.devices[MAT_A].last_ip = time.time() + 5, "192.0.2.60"
+        result = await _finish(mgr, MAT_A)
+        assert (result["state"], result["ip"]) == ("done", "192.0.2.60")
 
     asyncio.run(go())
