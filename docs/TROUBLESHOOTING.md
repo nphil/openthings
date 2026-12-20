@@ -109,7 +109,9 @@ Clips are played back louder than they were recorded, so a clip that still sound
 
 ### Firmware Could Not Be Prepared, or the Firmware Update Will Not Install
 
-- **"Someone is in the bed"**: the mat reboots during an update, so Install is refused until both sides of that bed are empty.
+- **"Someone is in the bed"**: the mat reboots during an update, so Install (and `openthings.stage_wifi_ota`) is refused until both sides of that bed are empty. An update staged earlier waits: the entity attribute `install_status` reads `waiting_for_empty_bed` and the mat is offered it at the first check-in after the bed is empty.
+- **`install_status: expired`**: the mat did not fetch a staged update within 2 hours (or Home Assistant restarted, which also drops it). Start the update again.
+- **"This image is not a build OpenThings ships, so its SHA-256 is required"** / **"not an OpenThings build"** / **"damaged"**: `openthings.stage_wifi_ota` only takes a complete WSM02 image of an OpenThings build whose `sha256` you pass (a file that is not a recipe build always needs it). The vendor image cannot be staged this way.
 - **Download failed**: Home Assistant needs internet access once to fetch the original image from `cdnfw.withings.net`. After a failure it waits 5 minutes before trying again. Without internet, copy the stock file into `<ha_config>/openthings_firmware/wsm02_6201_stock.bin` (SHA-256 in the [Onboarding Guide](ONBOARDING.md#how-the-firmware-is-prepared-and-updated)).
 - **Update stays "installing"**: the mat fetches the image at its next check-in, about 2 minutes on an empty bed and up to 33 minutes while someone sleeps on it. After three unanswered offers the update is withdrawn and can be started again.
 - **`openthings.stage_wifi_ota` with your own image**: `firmware_path` may be a file name inside `openthings_firmware/`; always pass `sha256` so only that exact image can be staged. An image uploaded in the setup wizard is stored as `wsm02_yow_<version>.bin`.

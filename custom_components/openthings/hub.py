@@ -14,6 +14,7 @@ import secrets
 import socket
 import ssl
 import time
+import zlib
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -43,6 +44,7 @@ from .const import (
     CONF_BED_NAME,
     CONF_BED_SIDE,
     CONF_PERSON_ENTITY_ID,
+    CUSTOM_FIRMWARE_LIMIT,
     DEBUG_STREAMS_STP,
     DEFAULT_ENABLE_HTTP,
     DEFAULT_HTTP_PORT,
@@ -118,6 +120,44 @@ except ImportError:  # pragma: no cover - allows standalone hub testing
 _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 WIFI_OTA_TTL_S = 7200
+
+# A WSM02 firmware container (the layout the build tools in firmware/ produce and check).
+_FW_IDENTITY = 0x500001
+_FW_SECTION_KIND = 0x100001
+
+
+def validate_wsm02_container(image: bytes) -> int:
+    """Check the WSM02 container framing and every CRC; return the version in its header.
+
+    This is the part of the vendor's own check that does not need the image's contents to be
+    understood: right length, the WSM02 identity, the header and section CRCs. A truncated or
+    foreign file, or one a byte was changed in, fails here instead of being written to a mat.
+    """
+
+    def u32(offset: int) -> int:
+        return int.from_bytes(image[offset : offset + 4], "little")
+
+    size = len(image)
+    if size < 0x100 or u32(0) != size:
+        raise ValueError("Not a WSM02 firmware image (length does not match its header)")
+    if u32(4) != 1 or u32(0x2C) != _FW_IDENTITY:
+        raise ValueError("Not a WSM02 firmware image (wrong identity)")
+    for offset, first, last in ((0x28, 0, 0x28), (0x80, 0x2C, 0x80), (size - 4, 0, size - 4)):
+        if u32(offset) != zlib.crc32(image[first:last]):
+            raise ValueError("Firmware image is damaged (checksum mismatch)")
+    sections = [tuple(u32(0x30 + 20 * i + 4 * j) for j in range(5)) for i in range(4)]
+    for i, (kind, start, length, crc, _version) in enumerate(sections):
+        end = sections[i + 1][1] if i < 3 else size - 4
+        if kind != _FW_SECTION_KIND + i or not (0x84 <= start < start + length <= end <= size - 4):
+            raise ValueError("Firmware image is damaged (section layout)")
+        if zlib.crc32(image[start:end]) != crc:
+            raise ValueError("Firmware image is damaged (section checksum)")
+    version = u32(8)
+    if not 0 < version <= 0xFFFFFF:
+        raise ValueError("Firmware image has no valid version")
+    return version
+
+
 STALE_CHECK_INTERVAL = timedelta(seconds=60)
 # Live view: a mat told to stream (header dispatched) that sends nothing for this long
 # cannot reach the hub's UDP port from where it is.
@@ -268,6 +308,19 @@ def _compute_ctp() -> dict[str, int]:
     return {"goff": goff, "dst": dst, "ngoff": ngoff}
 
 
+def _shipped_firmware_digests() -> set[str]:
+    """SHA-256 of the image each shipped recipe produces (blocking: reads the recipe folder)."""
+    from .firmware_images import FirmwareBuildError, load_recipe, recipe_versions
+
+    digests: set[str] = set()
+    for version in recipe_versions():
+        try:
+            digests.add(str(load_recipe(version)["outputSha256"]).lower())
+        except (FirmwareBuildError, KeyError):
+            continue
+    return digests
+
+
 def _json_keepalive_response(
     obj: dict[str, Any],
     extra_headers: dict[str, str] | None = None,
@@ -382,6 +435,10 @@ class OpenThingsHub:
         self.rekey = RekeyManager(self)
         self.wifi_remote = WifiRemoteManager(self)
         self._wifi_ota: dict[str, dict[str, Any]] = {}
+        # mac -> target version of a staged update that ran out of time (shown by the update entity)
+        self._wifi_ota_expired: dict[str, int] = {}
+        # SHA-256 of every build the integration ships a recipe for (filled by `async_start`).
+        self._shipped_firmware_digests: set[str] = set()
         # MACs whose hardware settings changed since their last session (in-memory only).
         self._settings_refresh: set[str] = set()
         self._wifi_ota_by_token: dict[str, str] = {}
@@ -888,6 +945,7 @@ class OpenThingsHub:
     async def _check_mat_staleness(self, _now: datetime) -> None:
         """Rewrite entity states when a mat's stale status flips or its asleep latch
         confirms (no packet arrives then)."""
+        self._expire_staged_updates()
         for mac, dev in self.devices.items():
             if dev.model != MODEL_WSM02:
                 continue
@@ -1484,18 +1542,38 @@ class OpenThingsHub:
         *,
         expected_sha256: str = "",
         transport: str = "https",
+        revert_to_stock: bool = False,
     ) -> dict[str, Any]:
-        """Stage a validated firmware image for next-sync Wi-Fi chunked OTA."""
+        """Stage a firmware image for the mat's next check-in (Wi-Fi chunked OTA).
+
+        Accepted only when it is a whole WSM02 image of an OpenThings build (version below 1000;
+        the vendor image needs `revert_to_stock`) and its SHA-256 is known: either the caller
+        names it (`expected_sha256`, which must match) or it is a build this integration ships
+        a recipe for. Nobody may be in the mat's bed.
+        """
         norm = normalize_mac(mac)
-        if norm not in self.devices:
+        dev = self.devices.get(norm)
+        if dev is None:
             raise ValueError(f"Unknown device MAC: {mac}")
-        if len(image) < 0x100 or (image[:4] != b"WSM2" and len(image) <= 0x1000):
-            raise ValueError("Invalid firmware image header or size")
-        target_version = int.from_bytes(image[8:12], "little")
+        if dev.model != MODEL_WSM02:
+            raise ValueError("Firmware updates are for sleep mats only")
+        self.check_bed_empty(norm)
+        target_version = validate_wsm02_container(image)
+        if target_version >= CUSTOM_FIRMWARE_LIMIT and not revert_to_stock:
+            raise ValueError(
+                f"Firmware version {target_version} is the vendor's own image, not an OpenThings "
+                "build; going back to it is a separate action"
+            )
         sha256 = hashlib.sha256(image).hexdigest()
         exp = expected_sha256.strip().lower()
-        if exp and not hmac.compare_digest(sha256, exp):
-            raise ValueError(f"Firmware SHA-256 mismatch: expected {exp}, got {sha256}")
+        if exp:
+            if not hmac.compare_digest(sha256, exp):
+                raise ValueError(f"Firmware SHA-256 mismatch: expected {exp}, got {sha256}")
+        elif sha256 not in self._shipped_firmware_digests:
+            raise ValueError(
+                "This image is not a build OpenThings ships, so its SHA-256 is required "
+                f"(this file's is {sha256})"
+            )
         sha1 = hashlib.sha1(image).hexdigest()  # noqa: S324
 
         old = self._wifi_ota.pop(norm, None)
@@ -1528,6 +1606,7 @@ class OpenThingsHub:
         }
         self._wifi_ota[norm] = entry
         self._wifi_ota_by_token[token] = norm
+        self._wifi_ota_expired.pop(norm, None)
         _LOGGER.info(
             "Staged Wi-Fi OTA mac=%s target_fw=%s size=%d token=%s url=%s",
             norm,
@@ -1537,6 +1616,67 @@ class OpenThingsHub:
             url,
         )
         return {k: v for k, v in entry.items() if k != "image"}
+
+    def bed_occupied_blocker(self, mac: str) -> str | None:
+        """Name of a mat on the same bed with someone on it (the mat itself included), else None.
+
+        A mat reboots at the end of a firmware update, so no one may be on either side of it.
+        """
+        dev = self.devices.get(normalize_mac(mac))
+        if dev is None:
+            return None
+        for other in self.devices.values():
+            same_bed = other.mac == dev.mac or (dev.bed_id and other.bed_id == dev.bed_id)
+            if same_bed and other.model == MODEL_WSM02 and other.engine.in_bed:
+                return other.name
+        return None
+
+    def check_bed_empty(self, mac: str) -> None:
+        """The one check every firmware step shares (staging, the offer, the download)."""
+        blocker = self.bed_occupied_blocker(mac)
+        if blocker is not None:
+            raise ValueError(
+                f"Someone is in the bed ({blocker}). The mat reboots during a firmware "
+                "update, so try again when the bed is empty."
+            )
+
+    def _expire_wifi_ota(self, mac: str, staged: dict[str, Any]) -> None:
+        _LOGGER.info("Expired staged Wi-Fi OTA payload mac=%s target_fw=%s", mac, staged["target_version"])
+        self.clear_wifi_ota(mac)
+        self._wifi_ota_expired[mac] = int(staged["target_version"])
+
+    def _expire_staged_updates(self) -> None:
+        """Drop a staged update nobody fetched within `WIFI_OTA_TTL_S` (called by the 60 s tick).
+
+        A staged image only waits in memory; one that never reached the mat must not linger and
+        be offered days later. A transfer in progress is left alone.
+        """
+        now = time.time()
+        mono = time.monotonic()
+        for mac, staged in list(self._wifi_ota.items()):
+            if now - float(staged.get("staged_at", now)) <= WIFI_OTA_TTL_S:
+                continue
+            if mono - float(staged.get("last_served_mono", -1e9)) < 600:
+                continue
+            self._expire_wifi_ota(mac, staged)
+            self._notify_update(mac)
+
+    def wifi_ota_install_status(self, mac: str) -> str:
+        """`idle`, `staged`, `waiting_for_empty_bed`, `downloading` or `expired` (update entity)."""
+        norm = normalize_mac(mac)
+        staged = self._wifi_ota.get(norm)
+        if staged is None:
+            expired_for = self._wifi_ota_expired.get(norm)
+            dev = self.devices.get(norm)
+            if expired_for is not None and dev is not None and dev.firmware_version == expired_for:
+                self._wifi_ota_expired.pop(norm, None)  # it got there by another way
+                return "idle"
+            return "expired" if expired_for is not None else "idle"
+        if int(staged.get("bytes_served") or 0) > 0:
+            return "downloading"
+        if self.bed_occupied_blocker(norm) is not None:
+            return "waiting_for_empty_bed"
+        return "staged"
 
     def clear_wifi_ota(self, mac: str) -> bool:
         """Clear any staged Wi-Fi OTA payload for mac."""
@@ -1552,6 +1692,8 @@ class OpenThingsHub:
         staged = self._wifi_ota.get(dev.mac)
         if staged is None:
             return 0
+        if int(staged.get("bytes_served") or 0) == 0 and self.bed_occupied_blocker(dev.mac) is not None:
+            return 0  # held: the offer is not made, so no nudge is spent either
         if (
             staged.get("completed")
             or int(staged.get("bytes_served") or 0) > 0
@@ -2135,6 +2277,7 @@ class OpenThingsHub:
         return await self._run_blocking(store.read_wav_sync, norm, epoch, not raw)
 
     async def async_start(self) -> None:
+        self._shipped_firmware_digests = await self._run_blocking(_shipped_firmware_digests)
         await self.async_load_storage()
         await self.rekey.async_load()
         await self._load_debug_rows()
@@ -2424,7 +2567,13 @@ class OpenThingsHub:
                 )
                 self.clear_wifi_ota(dev.mac)
                 staged = None
+            elif staged is not None and self.bed_occupied_blocker(dev.mac) is not None:
+                # Someone is in that bed: the offer is held, not spent, until it is empty.
+                if not staged.get("held_logged"):
+                    staged["held_logged"] = True
+                    _LOGGER.info("Holding Wi-Fi OTA offer mac=%s while the bed is occupied", dev.mac)
             elif staged is not None:
+                staged.pop("held_logged", None)
                 if staged["offers"] < staged["max_offers"]:
                     staged["offers"] += 1
                     syp_obj["blc"] = staged["url"]
@@ -2829,9 +2978,16 @@ class OpenThingsHub:
             return web.Response(status=404, text="Not found")
         staged_at = float(staged.get("staged_at", 0.0))
         if staged_at > 0 and (time.time() - staged_at) > WIFI_OTA_TTL_S:
-            _LOGGER.info("Expired stale Wi-Fi OTA payload for %s token=%s", mac, token)
-            self.clear_wifi_ota(mac)
+            self._expire_wifi_ota(mac, staged)
+            self._notify_update(mac)
             return web.Response(status=404, text="Not found")
+        if int(staged.get("bytes_served") or 0) == 0 and self.bed_occupied_blocker(mac) is not None:
+            # Offered, but someone got into the bed since: nothing is written. A transfer that has
+            # begun is always finished. The offer is handed back for the next check-in.
+            staged["offers"] = max(0, int(staged.get("offers") or 0) - 1)
+            staged["close_nudges"] = min(int(staged.get("close_nudges") or 0), staged["offers"])
+            _LOGGER.info("Refused Wi-Fi OTA download mac=%s while the bed is occupied", mac)
+            return web.Response(status=503, headers={"Retry-After": "120"}, text="Bed occupied")
 
         image: bytes = staged["image"]
         total = len(image)
@@ -2878,6 +3034,7 @@ class OpenThingsHub:
                 )
             chunk = image[start : end + 1]
             staged["bytes_served"] = int(staged.get("bytes_served", 0)) + len(chunk)
+            staged["last_served_mono"] = time.monotonic()
             if end + 1 >= total:
                 staged["completed"] = True
                 _LOGGER.info(
@@ -2897,6 +3054,7 @@ class OpenThingsHub:
             )
 
         staged["bytes_served"] = int(staged.get("bytes_served", 0)) + total
+        staged["last_served_mono"] = time.monotonic()
         staged["completed"] = True
         _LOGGER.info(
             "Wi-Fi OTA transfer finished mac=%s token=%s total=%d",

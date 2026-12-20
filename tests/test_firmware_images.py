@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 pytest.importorskip("aiohttp")
 
 from custom_components.openthings.const import MODEL_WSM02
+from tests.fwimage import make_container
 from custom_components.openthings.firmware_images import (
     RECOMMENDED_FIRMWARE,
     FirmwareBuildError,
@@ -108,14 +109,12 @@ def _hub(tmp_path: Path):
 
 
 def test_update_is_blocked_while_anyone_is_in_that_bed(tmp_path: Path) -> None:
-    from custom_components.openthings.update import occupied_bed_blocker
-
     hub = _hub(tmp_path)
     left, right = "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"
-    assert occupied_bed_blocker(hub, left) is None
+    assert hub.bed_occupied_blocker(left) is None
     hub.devices[right].engine.ingest_event(74, 1796605500)  # partner gets into bed
-    assert occupied_bed_blocker(hub, left) == "Mat right"
-    assert occupied_bed_blocker(hub, right) == "Mat right"
+    assert hub.bed_occupied_blocker(left) == "Mat right"
+    assert hub.bed_occupied_blocker(right) == "Mat right"
 
 
 def test_update_offers_recommended_and_never_a_downgrade(tmp_path: Path) -> None:
@@ -174,8 +173,8 @@ def test_update_shows_installing_until_the_staged_image_is_cleared(tmp_path: Pat
     ent = OpenThingsFirmwareUpdate(hub, mac, [RECOMMENDED_FIRMWARE])
     assert ent.state_attributes["in_progress"] is False
 
-    image = (0x2000).to_bytes(4, "little") + bytes(4) + (108).to_bytes(4, "little") + bytes(0x2000 - 12)
-    hub.stage_wifi_ota(mac, image)
+    image = make_container(108, 0x2000)
+    hub.stage_wifi_ota(mac, image, expected_sha256=hashlib.sha256(image).hexdigest())
     assert ent.state_attributes["in_progress"] is True
     assert ent.state_attributes["update_percentage"] == 0
     hub.clear_wifi_ota(mac)

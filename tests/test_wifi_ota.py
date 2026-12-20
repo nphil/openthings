@@ -17,16 +17,12 @@ from custom_components.openthings import ble_ota as ble_mod
 from custom_components.openthings.ble_ota import _select_ble_device, _wait_for_ble_device
 from custom_components.openthings.const import MODEL_WSM02
 from custom_components.openthings.hub import OpenThingsHub
+from tests.fwimage import make_container
 from tests.test_hub import TEST_MAC, TEST_SECRET, _raw_http_exchange
 
 
 def _fake_wsm2_image(version: int = 104, size: int = 12288) -> bytes:
-    buf = bytearray(size)
-    buf[0:4] = b"WSM2"
-    struct.pack_into("<I", buf, 8, version)
-    for i in range(16, size):
-        buf[i] = (i * 37 + version) & 0xFF
-    return bytes(buf)
+    return make_container(version, size)
 
 
 async def _raw_fw_request(
@@ -185,7 +181,7 @@ def test_wifi_ota_stage_offer_range_serve_and_verify(tmp_path: Path) -> None:
                 assert hub.get_wifi_ota_status(TEST_MAC) is None
 
                 # 4. Re-stage and report currentfw == 104 clears immediately upon boot sync
-                hub.stage_wifi_ota(TEST_MAC, image, transport="http")
+                hub.stage_wifi_ota(TEST_MAC, image, expected_sha256=hashlib.sha256(image).hexdigest(), transport="http")
                 assert hub.get_wifi_ota_status(TEST_MAC) is not None
                 _, r_once5 = await _raw_http_exchange(reader, writer, "/once", {"action": "get"})
                 n5 = r_once5["body"]["once"]
@@ -261,7 +257,7 @@ def test_wifi_ota_session_close_nudge_triggers_reopen_and_delete(tmp_path: Path)
                 )
                 sid = r_sess["body"]["sessionid"]
 
-                hub.stage_wifi_ota(TEST_MAC, image, transport="https")
+                hub.stage_wifi_ota(TEST_MAC, image, expected_sha256=hashlib.sha256(image).hexdigest(), transport="https")
 
                 # 1. With offers=0, first /v2/measure nudges 2555 once to reopen session
                 _, r_m1 = await _raw_http_exchange(
