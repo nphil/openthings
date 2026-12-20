@@ -5,7 +5,7 @@
 OpenThings can write the report for you, so you do not have to dig through logs:
 
 1. In the setup wizard click **Copy report for GitHub** (it is offered on every step and next to every error). For a mat that is already set up, open **Settings** (the gear on the Sleep Card) > **Firmware** > **Report a problem**.
-2. Read the text that appears. It holds the OpenThings and Home Assistant versions, each mat's model and firmware, the setup step and error, the Bluetooth services the mat offered, and the newest OpenThings log entries.
+2. Read the text that appears. It holds the OpenThings and Home Assistant versions, each mat's model and firmware, the setup step and error, the Bluetooth services the mat offered, and the newest OpenThings log entries. For a Bluetooth task it also holds a step-by-step record with times, which is kept at any log level and shows where a check that never finished is stuck.
 3. Click **Copy**, then **Open GitHub issue**, paste it and describe what you did.
 
 Private details are replaced before the text is shown: device and network addresses (the same device always gets the same placeholder, such as `[mat 1]`), account numbers, names of mats, people, beds, rooms and Wi-Fi networks, and anything that looks like a key. The routine log lines that say when someone got into bed or fell asleep are left out. Nothing is sent anywhere by OpenThings; you decide what to post. The log part only contains what Home Assistant's log level lets through; for more detail set `custom_components.openthings` to `info` or `debug` under `logger:` and repeat the step that failed.
@@ -15,6 +15,17 @@ Private details are replaced before the text is shown: device and network addres
 1. **Check Home Assistant Bluetooth**: Confirm Home Assistant's built-in **Bluetooth** integration is configured and healthy under **Settings > Devices & Services**. If you are using an optional ESPHome Bluetooth proxy, ensure its YAML sets `bluetooth_proxy: { active: true }` so GATT connections succeed.
 2. **Distance & RSSI**: Values weaker than `-85 dBm` frequently stall during large BLE OTA transfers. Move the adapter or mat within the same room during initial flashing.
 3. **Clear Busy Connection Slots**: Bluetooth stacks only allow a few simultaneous active GATT links. If a connection stalls or reports slots full after an interrupted flash, wait 30 seconds for the GATT timeout to clear (or power-cycle the mat / Bluetooth dongle / ESPHome proxy), then click **Retry**.
+
+## Setup Stops at "Checking the Mat" or Says the Bluetooth Adapter Stalled (`ble_stalled`, `ble_adapter_refused`, `ble_adapter_error`)
+
+The mat was seen, but the Bluetooth adapter of the computer did not finish a step: turning on notifications, pairing, or reading the packet size. The wizard gives up after at most about 90 seconds, names the step, and drops the link; **Cancel** does the same sooner.
+
+- This is not a problem with the mat or its key. Resetting the mat does not help.
+- A plain USB adapter used by Home Assistant Container (local BlueZ) may not support the pairing this mat asks for. The tested way is an **ESPHome Bluetooth proxy** (`bluetooth_proxy: { active: true }`) within a few metres of the mat.
+- To keep the adapter: use a USB 2 port with an extension cable away from USB 3 devices and Wi-Fi dongles, restart Bluetooth on the host, then **Retry**.
+- Click **Copy report for GitHub**. The report lists every Bluetooth step with its time (also for a check that is still running), the adapter type, the bleak, bleak-retry-connector and habluetooth versions and the BlueZ version.
+- `ble_busy` means an earlier task for the same mat is still running; wait a minute.
+- If the Wi-Fi scan does not finish, the mat is still identified: type the network name, or **Check again**.
 
 ## "This Mat Does Not Offer a Bluetooth Setup Channel That OpenThings Knows" (`ble_channel_missing`)
 

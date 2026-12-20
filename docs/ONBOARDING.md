@@ -24,6 +24,7 @@ Adding a sleep mat is done in the browser, from the OpenThings Sleep Card. No co
 
 - The wizard names what went wrong and what to do next. **Retry from where it stopped** keeps the steps that are finished: a firmware that is already on the mat is not sent again, and a Wi-Fi typo can be corrected in place.
 - **Copy report for GitHub** is on every step and next to every error. It shows a text with the versions, the mat's model and firmware, the step and error, the mat's Bluetooth services and the newest OpenThings log entries, with addresses, names and keys already removed. Click **Copy**, then **Open GitHub issue**, and paste it. Details: [Troubleshooting, Reporting a Problem](TROUBLESHOOTING.md#reporting-a-problem).
+- **Checking the mat** shows the seconds so far and a **Cancel** button. Closing the wizard cancels the check. The first check ends by itself after about 90 seconds; see [Troubleshooting](TROUBLESHOOTING.md) for a stalled adapter (a plain USB adapter, versus an ESPHome Bluetooth proxy, the tested way).
 - Common causes are listed in the [Troubleshooting Guide](TROUBLESHOOTING.md).
 
 ### Keeping the Withings Pairing

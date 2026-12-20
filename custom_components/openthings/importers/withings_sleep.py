@@ -22,13 +22,14 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from ..const import (
     DOMAIN,
+    MAX_STORED_NIGHTS,
     MODEL_WSM02,
     SIGNAL_DEVICE_UPDATE,
     find_registry_device,
     normalize_mac,
 )
 from ..sleep_engine import MinuteSample, NightSession, _derive_night_metrics
-from ..storage import EXPORT_FORMAT_ID
+from ..storage import EXPORT_FORMAT_ID, build_sleep_export
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1593,6 +1594,9 @@ class OpenThingsExportDownloadView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
+        user = request.get("hass_user")
+        if user is None or not user.is_admin:
+            return web.json_response({"ok": False, "error": "Administrator access is required"}, status=403)
         hub = None
         for entry in hass.config_entries.async_entries(DOMAIN):
             h = getattr(entry, "runtime_data", None)
@@ -1611,8 +1615,17 @@ class OpenThingsExportDownloadView(HomeAssistantView):
 
         fmt = str(request.query.get("format") or "zip").strip().lower()
         try:
+            # Copy the nights on the event loop (the engine changes there); only the packing runs off-loop.
+            dev = hub.devices.get(req_mac)
+            if dev is None or dev.model != MODEL_WSM02:
+                raise ValueError(f"Unknown sleep mat: {req_mac}")
+            nights_overview = list(hub.get_sleep_overview(req_mac, nights=MAX_STORED_NIGHTS).get("nights") or [])
+            nights_raw = [dev.engine.nights[nid].to_dict() for nid in reversed(dev.engine._ordered_night_ids())]
+            meta = {"mac": dev.mac, "name": dev.name, "model": dev.model}
             content, content_type, filename = await hass.async_add_executor_job(
-                lambda: hub.export_sleep_data(req_mac, fmt=fmt)
+                lambda: build_sleep_export(
+                    device_meta=meta, nights_overview=nights_overview, nights_raw=nights_raw, fmt=fmt
+                )
             )
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)

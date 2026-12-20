@@ -387,7 +387,8 @@ def test_session_headers_and_websocket_calibration_commands(tmp_path: Path) -> N
 
     entry: Any = SimpleNamespace(entry_id="e1", runtime_data=hub)
     hass: Any = SimpleNamespace(
-        config_entries=SimpleNamespace(async_entries=lambda d: [entry] if d == DOMAIN else [])
+        data={},
+        config_entries=SimpleNamespace(async_entries=lambda d: [entry] if d == DOMAIN else []),
     )
 
     ws_msgs: list[tuple[str, Any]] = []
@@ -439,7 +440,7 @@ def test_session_headers_and_websocket_calibration_commands(tmp_path: Path) -> N
             await sub_fn(
                 hass,
                 conn,
-                {"id": 10, "type": f"{DOMAIN}/subscribe_calibration", "mac": TEST_MAC, "rate_hz": 5},
+                {"id": 10, "type": f"{DOMAIN}/subscribe_calibration", "mac": TEST_MAC, "rate_hz": 5, "max_s": 300},
             )
             assert any(k == "msg" and v["event"]["event"] == "status" for k, v in ws_msgs)
             assert 10 in subs
