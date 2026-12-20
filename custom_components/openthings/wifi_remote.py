@@ -15,9 +15,12 @@ Entry point (what a card, a service or a wizard calls on ``hub.wifi_remote``):
 
 Flow, per mat:
 
-1. ``request`` keeps the new credentials as *pending*, in memory only: a Home Assistant restart
-   forgets a change that has not been taken, and the password is never written to a file, a log
-   line, a status or the support report.
+1. ``request`` keeps the new credentials as *pending*. The password lives in memory only: it is
+   never written to a file, a log line, a status or the support report. The bookkeeping (network
+   name, offer stamps and counts) is saved, so after a Home Assistant restart a change the mat
+   may already have taken still finishes when its report arrives (state ``pending`` with
+   ``resumed``; no further offer, because the password is gone). A change that had not been
+   offered yet is dropped at the restart and says so (outcome ``restarted``).
 2. Any TLS reply can carry ``X-Yow-Wifi``. A card job offers once, then waits for the
    signed result unless the mat explicitly asks for a clock retry. Direct requests
    without a watching job retry at most once per ``OFFER_INTERVAL_S``. A Bluetooth
@@ -25,6 +28,11 @@ Flow, per mat:
 3. The mat's signed report decides: *moved* clears the request, anything else ends it with the
    reason (a clock problem is retried up to ``MAX_CLOCK_RETRIES`` times). The old network stays
    saved on the mat in every case.
+
+Every step is logged at INFO without the network name or password: a change queued, an offer put
+on a response (mat, offer number, time stamp, request path), an offer withheld (why, once per
+reason), every report that arrives (outcome, codes, whether it matched an offer) and the end.
+``status`` carries the last confirmed step (``step``, ``offers``, ``offered_at``, ``report_at``).
 
 Header (``X-Yow-Wifi``, hex of): ``u32 ts LE | u8 version=1 | u8 n | cipher[n] | u64 tag LE``.
 The plain text is ``[len ssid][ssid][len password][password]`` (ssid 1..32 bytes, password empty
@@ -46,9 +54,22 @@ import time
 from typing import Any
 
 from .calibration import admin_key, siphash24
-from .const import MODEL_WSM02, WIFI_REMOTE_MIN_FIRMWARE, normalize_mac
+from .const import DOMAIN, MODEL_WSM02, WIFI_REMOTE_MIN_FIRMWARE, normalize_mac
+
+try:
+    from homeassistant.helpers.storage import Store
+except ImportError:  # pragma: no cover - allows standalone hub testing
+    Store = None  # type: ignore[assignment]
 
 _LOGGER = logging.getLogger(__name__)
+
+STORAGE_KEY = f"{DOMAIN}.wifi_remote"
+STORAGE_VERSION = 1
+# Pending changes (with their password) live here, so an integration reload hands them to the new hub.
+# Home Assistant memory only: a restart forgets the password and keeps just the saved bookkeeping.
+PENDING_KEY = f"{DOMAIN}_wifi_pending"
+# After a restart a change the mat may have taken waits this long for its report, then ends.
+RESUME_WAIT_S = 900
 
 REPORT_MAGIC = b"YWFS"
 REPORT_LEN = 20
@@ -89,6 +110,8 @@ _MESSAGES = {
     "lost": "The mat could not stay on the new network and is back on its old one.",
     "interrupted": "The bed was occupied or the check-in was interrupted. Try again with the bed empty.",
     "no_answer": "The mat did not answer after several check-ins. Nothing was changed on the Home Assistant side; try again.",
+    "restarted": "Home Assistant restarted before the mat took the change. Nothing was changed; start it again.",
+    "no_report": "No result arrived from the mat after Home Assistant restarted. The network change is unconfirmed; check the mat's current network before trying again.",
 }
 
 NONE, PENDING, MOVED_STATE, FAILED = "none", "pending", "moved", "failed"
@@ -138,13 +161,98 @@ def _clean(ssid: str, password: str) -> tuple[bytes, bytes]:
 
 
 class WifiRemoteManager:
-    """Pending Wi-Fi changes of one hub. Memory only; see the module docstring."""
+    """Pending Wi-Fi changes of one hub. The password stays in memory; see the module docstring."""
 
     def __init__(self, hub: Any) -> None:
         self._hub = hub
-        self._pending: dict[str, dict[str, Any]] = {}
+        self._store: Any = (
+            Store(hub.hass, STORAGE_VERSION, STORAGE_KEY)
+            if (getattr(hub, "hass", None) is not None and Store is not None)
+            else None
+        )
+        hass = getattr(hub, "hass", None)
+        self._pending: dict[str, dict[str, Any]] = (
+            hass.data.setdefault(PENDING_KEY, {}) if isinstance(getattr(hass, "data", None), dict) else {}
+        )
         # mac -> last finished change: state, outcome, ssid (never the password), time
         self._last: dict[str, dict[str, Any]] = {}
+        self._dirty = False
+
+    # ---- persistence: bookkeeping only, never the password ---------------------------------
+
+    async def async_load(self) -> None:
+        """Take back what a restart interrupted. A change the mat may have taken waits for its report."""
+        if self._store is None:
+            return
+        data = await self._store.async_load()
+        if not isinstance(data, dict):
+            return
+        self._restore(data)
+
+    def _restore(self, data: dict[str, Any]) -> None:
+        for mac, rec in (data.get("last") or {}).items():
+            if mac in self._hub.devices and isinstance(rec, dict):
+                self._last[mac] = dict(rec)
+        for mac, rec in (data.get("pending") or {}).items():
+            if mac in self._pending or mac not in self._hub.devices or not isinstance(rec, dict):
+                continue  # a reload keeps the live record, password included
+            ssid = str(rec.get("ssid") or "")
+            sent = [int(t) for t in rec.get("sent") or []][-MAX_SENT_STAMPS:]
+            if not sent:
+                self._last[mac] = {
+                    "state": FAILED,
+                    "outcome": "restarted",
+                    "ssid": ssid,
+                    "finished_at": time.time(),
+                    "message": _MESSAGES["restarted"],
+                    "offers": 0,
+                }
+                _LOGGER.info("Wi-Fi change mat=%s dropped at restart: it had not been offered yet", mac)
+                continue
+            self._pending[mac] = {
+                "ssid": ssid.encode("utf-8"),
+                "password": b"",
+                "resumed": True,
+                "resume_until": time.time() + RESUME_WAIT_S,
+                "started": float(rec.get("started") or 0),
+                "reason": str(rec.get("reason") or ""),
+                "sent": sent,
+                "last_ts": max(int(rec.get("last_ts") or 0), sent[-1]),
+                "offered_at": float(rec.get("offered_at") or 0),
+                "unanswered": int(rec.get("unanswered") or 0),
+                "clock_retries": int(rec.get("clock_retries") or 0),
+                "offers": int(rec.get("offers") or len(sent)),
+                "report_at": float(rec.get("report_at") or 0),
+                "report": str(rec.get("report") or ""),
+                "withheld": "",
+            }
+            _LOGGER.info(
+                "Wi-Fi change mat=%s resumed after restart: waiting for the mat's report (offers=%d)",
+                mac,
+                self._pending[mac]["offers"],
+            )
+        self._dirty = False
+
+    def _payload(self) -> dict[str, Any]:
+        keep = ("started", "reason", "sent", "last_ts", "offered_at", "unanswered", "clock_retries", "offers", "report_at", "report")
+        return {
+            "pending": {
+                mac: {"ssid": rec["ssid"].decode("utf-8", "replace"), **{k: rec[k] for k in keep if k in rec}}
+                for mac, rec in self._pending.items()
+            },
+            "last": {mac: dict(rec) for mac, rec in self._last.items()},
+        }
+
+    def _save(self) -> None:
+        if self._store is not None:
+            self._dirty = True
+            self._store.async_delay_save(self._payload, 1.0)
+
+    async def async_flush(self) -> None:
+        """Write at stop, but only if something changed this run."""
+        if self._store is not None and self._dirty:
+            self._dirty = False
+            await self._store.async_save(self._payload())
 
     def request(self, mac: str, ssid: str, password: str, reason: str = "user") -> dict[str, Any]:
         """Start (or replace) a change for a mat. Returns `status`. Raises `WifiRemoteError`."""
@@ -165,6 +273,7 @@ class WifiRemoteManager:
         self._pending[norm] = {
             "ssid": raw_ssid,
             "password": raw_pass,
+            "resumed": False,
             "started": time.time(),
             "reason": reason,
             "sent": [],
@@ -172,64 +281,130 @@ class WifiRemoteManager:
             "offered_at": 0.0,
             "unanswered": 0,
             "clock_retries": 0,
+            "offers": 0,
+            "report_at": 0.0,
+            "report": "",
+            "withheld": "",
         }
-        _LOGGER.info("Wi-Fi change queued mac=%s", norm)
+        self._save()
+        _LOGGER.info("Wi-Fi change queued mat=%s reason=%s firmware=%s", norm, reason, dev.firmware_version)
         return self.status(norm)
 
     def watch_bluetooth(self, mac: str, stamp: int) -> None:
         """A 116 Bluetooth trial also ends with a signed report. Never offer a header for it."""
-        self._pending[mac] = {"ssid": b"", "started": time.time(), "sent": [stamp], "reason": "bluetooth"}
+        self._pending[mac] = {
+            "ssid": b"",
+            "password": b"",
+            "resumed": False,
+            "started": time.time(),
+            "sent": [stamp],
+            "last_ts": stamp,
+            "offered_at": 0.0,
+            "unanswered": 0,
+            "clock_retries": 0,
+            "offers": 0,
+            "report_at": 0.0,
+            "report": "",
+            "withheld": "",
+            "reason": "bluetooth",
+        }
+        self._save()
+        _LOGGER.info("Wi-Fi change mat=%s watching the mat's Bluetooth trial (stamp=%d)", mac, stamp)
 
     def cancel(self, mac: str) -> None:
-        self._pending.pop(normalize_mac(mac), None)
+        if self._pending.pop(normalize_mac(mac), None) is not None:
+            self._save()
 
     def status(self, mac: str) -> dict[str, Any]:
-        """What a card may show. Holds the network name of a pending change, never the password."""
+        """What a card may show. Holds the network name of a pending change, never the password.
+
+        ``step`` is the last step confirmed: ``queued`` (nothing offered yet), ``offered`` (an
+        offer went out, no report yet), ``reported`` (the mat answered, the job goes on) or
+        ``resumed`` (Home Assistant restarted after an offer; only the report is awaited).
+        """
         norm = normalize_mac(mac)
         rec = self._pending.get(norm)
+        if rec is not None and self._expired(norm, rec):
+            rec = None
         if rec is not None:
+            step = "resumed" if rec["resumed"] else "reported" if rec["report_at"] else "offered" if rec["offers"] else "queued"
             return {
                 "state": PENDING,
                 "ssid": rec["ssid"].decode("utf-8", "replace"),
                 "started_at": rec["started"],
-                "offers": len(rec["sent"]),
+                "offers": rec["offers"],
+                "offered_at": rec["offered_at"] or None,
+                "report_at": rec["report_at"] or None,
+                "report": rec["report"],
+                "step": step,
+                "withheld": rec["withheld"],
+                "resumed": rec["resumed"],
             }
         return dict(self._last.get(norm) or {"state": NONE})
 
-    def header_for(self, dev: Any) -> str | None:
-        """The `X-Yow-Wifi` value for the next TLS response to this mat, or None."""
+    def _expired(self, mac: str, rec: dict[str, Any]) -> bool:
+        """A change resumed after a restart ends when its report does not come."""
+        if rec["resumed"] and time.time() >= rec.get("resume_until", 0):
+            self._finish(mac, FAILED, "no_report", rec)
+            return True
+        return False
+
+    def _withhold(self, dev: Any, rec: dict[str, Any], why: str) -> None:
+        """Say once per reason why no offer goes out (header_for runs on every response)."""
+        if rec["withheld"] != why:
+            rec["withheld"] = why
+            _LOGGER.info("Wi-Fi change offer withheld mat=%s reason=%s offers=%d", dev.mac, why, rec["offers"])
+
+    def header_for(self, dev: Any, via: str = "") -> str | None:
+        """The `X-Yow-Wifi` value for the next TLS response to this mat, or None.
+
+        `via` is the request path the response answers (for the log only).
+        """
         rec = self._pending.get(dev.mac)
         if rec is None or rec["reason"] == "bluetooth" or not supports_wifi_remote(dev):
+            return None
+        if rec["resumed"]:
+            # The password did not survive the restart: nothing left to offer, only the report to take.
+            if not self._expired(dev.mac, rec):
+                self._withhold(dev, rec, "resumed_report_only")
             return None
         # The empty-bed check at button press can be several minutes old.
         from .wifi_change import bed_occupied
 
         if bed_occupied(self._hub, dev.mac):
+            self._withhold(dev, rec, "bed_occupied")
             return None
         # Do not send a second change while waiting for this trial's outcome.
         if rec["reason"] == "card" and rec["unanswered"]:
+            self._withhold(dev, rec, "waiting_for_report")
             return None
         now = time.time()
         if now - rec["offered_at"] < OFFER_INTERVAL_S:
+            self._withhold(dev, rec, "interval")
             return None
         if rec["unanswered"] >= MAX_UNANSWERED_OFFERS:
             self._finish(dev.mac, FAILED, "no_answer", rec)
             return None
         key = admin_key(dev.mac, dev.secret)
         if not key:
+            self._withhold(dev, rec, "no_admin_key")
             return None
         rec["offered_at"] = now
         rec["unanswered"] += 1
+        rec["offers"] += 1
+        rec["withheld"] = ""
         # A newer time stamp every time: the mat ignores a proof that is not newer than the last.
         ts = max(int(now), rec["last_ts"] + 1)
         rec["last_ts"] = ts
         rec["sent"] = (rec["sent"] + [ts])[-MAX_SENT_STAMPS:]
+        self._save()
+        _LOGGER.info("Wi-Fi change offered mat=%s offer=%d ts=%d via=%s", dev.mac, rec["offers"], ts, via or "?")
         return wifi_proof(key, ts, rec["ssid"], rec["password"])
 
     def handle_report(self, dev: Any, body: bytes) -> None:
-        """Take the mat's signed `YWFS` upload. A wrong size, version or tag is dropped quietly."""
+        """Take the mat's signed `YWFS` upload. A wrong size, version or tag is dropped with a warning."""
         if len(body) != REPORT_LEN or body[:4] != REPORT_MAGIC or body[4] != 1:
-            _LOGGER.warning("Wi-Fi report from mat=%s dropped (unknown format)", dev.mac)
+            _LOGGER.warning("Wi-Fi report from mat=%s dropped (unknown format, %d bytes)", dev.mac, len(body))
             return
         key = admin_key(dev.mac, dev.secret)
         want = struct.pack("<Q", siphash24(key, body[:12])) if key else b""
@@ -239,16 +414,30 @@ class WifiRemoteManager:
         rec = self._pending.get(dev.mac)
         outcome, wifi_code, dhcp_code = body[5], body[6], body[7]
         ts = struct.unpack_from("<I", body, 8)[0]
-        if rec is None or ts not in rec["sent"]:
-            return  # an old report, or one for a proof this hub did not send
-        rec["unanswered"] = 0
         name = OUTCOMES.get(outcome, f"unknown_{outcome}")
+        _LOGGER.info(
+            "Wi-Fi report received mat=%s outcome=%s(%d) wifi_code=%d dhcp_code=%d ts=%d pending=%s",
+            dev.mac, name, outcome, wifi_code, dhcp_code, ts, rec is not None,
+        )
+        if rec is None or ts not in rec["sent"]:
+            # An old report, or one for a proof this hub did not send.
+            _LOGGER.info(
+                "Wi-Fi report mat=%s ignored: %s",
+                dev.mac,
+                "no change is pending" if rec is None else f"ts {ts} was not offered by this hub (offered {rec['sent'][-3:]})",
+            )
+            return
+        rec["unanswered"] = 0
+        rec["report_at"] = time.time()
+        rec["report"] = name
+        self._save()
         if outcome == MOVED:
             self._finish(dev.mac, MOVED_STATE, name, rec)
             return
         if name == "clock_off" and rec["reason"] != "bluetooth" and rec["clock_retries"] < MAX_CLOCK_RETRIES:
             rec["clock_retries"] += 1
             rec["offered_at"] = 0.0  # offer again at once with a fresh time stamp
+            _LOGGER.info("Wi-Fi change mat=%s: the mat's clock was off, offering again (%d of %d)", dev.mac, rec["clock_retries"], MAX_CLOCK_RETRIES)
             return
         detail = ""
         if name == "join_failed":
@@ -262,6 +451,9 @@ class WifiRemoteManager:
             "outcome": outcome,
             "ssid": rec["ssid"].decode("utf-8", "replace"),
             "finished_at": time.time(),
+            "offers": rec["offers"],
+            "offered_at": rec["offered_at"] or None,
+            "report_at": rec["report_at"] or None,
         }
         if state == FAILED:
             message = _MESSAGES.get(outcome, "The mat reported an unknown result. Check its current network.")
@@ -278,7 +470,8 @@ class WifiRemoteManager:
         else:
             result["message"] = "The mat is on the new network."
         self._last[mac] = result
-        _LOGGER.info("Wi-Fi change mat=%s finished state=%s outcome=%s", mac, state, outcome)
+        self._save()
+        _LOGGER.info("Wi-Fi change mat=%s finished state=%s outcome=%s offers=%d", mac, state, outcome, rec["offers"])
         notify = getattr(self._hub, "_notify_update", None)
         if callable(notify):
             notify(mac)
