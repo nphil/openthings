@@ -563,23 +563,7 @@ class OpenThingsSensor(OpenThingsEntity, SensorEntity):
         if dev is None:
             return None
         snap = self.hub.get_sleep_snapshot(self.mac) if dev.model == MODEL_WSM02 else {}
-        val = self.entity_description.value_fn(dev, snap)
-        if val is not None:
-            return val
-        if dev.last_seen == 0 and self._restored_state is not None:
-            if self.entity_description.device_class == SensorDeviceClass.TIMESTAMP:
-                try:
-                    return datetime.fromisoformat(self._restored_state)
-                except ValueError:
-                    return None
-            if self.entity_description.numeric:
-                try:
-                    fval = float(self._restored_state)
-                    return int(fval) if fval.is_integer() else fval
-                except ValueError:
-                    return None
-            return self._restored_state
-        return None
+        return self.entity_description.value_fn(dev, snap)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:

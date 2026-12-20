@@ -10,6 +10,8 @@
 - **Each mat's connection is visible.** `openthings/list_devices` and the diagnostics carry `last_secure` (true for TLS, false for plain HTTP, null before the first check-in), the support report's mat line says `connection TLS`, `plain HTTP` or `unknown`, and the "Session opened" log line ends in `tls=yes` or `tls=no`.
 
 ### Fixed
+- **A remembered sensor value is not shown for a mat that never checked in.** Sensors report unknown until the mat's first real check-in, as the bed sensors already did.
+- **The live calibration view says when it ended.** The hub ends a live stream after its time limit; the card now shows "Live view ended" with a "Start again" button instead of leaving the last frame on screen, and a spot recording cut short by it is not scored.
 - **Hardware switches show the saved value and cannot double-send.** The card keeps one settings object per mat; a switch is locked while its change is saving, and an older refresh can no longer flip it back.
 - **A late reply never shows the wrong night or mat.** Replies are matched to the selection; the chart shows "Loading this night..." instead of another night.
 - **Mats that are not reporting say so.** A stale mat shows offline with its last-seen time and no vitals; a never-seen mat shows "Not seen yet". Imported history no longer counts as the mat having been seen, the bed and sleep stage sensors stay unknown for such a mat, heart and breathing rate expire when stale, and a mat out of bed reports no heart or breathing rate instead of last night's value.

@@ -40,6 +40,8 @@ URL parameters, all optional and combinable:
         complete          setup done, with the old-Withings-history panel
     manual=1              with scenario: only open the wizard, do not click through it
     report=fail|slow      "Copy report for GitHub" answers with an error, or after 3 seconds
+    mats=quiet            the first mat went quiet 3 hours ago, the second has never checked in
+                          (the card shows both as not reporting: no bed state, vitals or pressure)
     wifi=success|occupied|wrong_password|remote|rollback
                           with drawer=device: "Change Wi-Fi" in the settings drawer, run by the real
                           backend (guard, job, plain errors) with the Bluetooth step faked:
@@ -601,7 +603,12 @@ class _Reply:
 
 
 async def _answer(
-    hub: OpenThingsHub, msg: dict[str, Any], scenario: str = "", report: str = "", wifi: str = ""
+    hub: OpenThingsHub,
+    msg: dict[str, Any],
+    scenario: str = "",
+    report: str = "",
+    wifi: str = "",
+    mats: str = "",
 ) -> Any:
     """The card's WebSocket commands, answered from the demo hub."""
     command = str(msg.get("type", "")).split("/", 1)[-1]
@@ -610,6 +617,10 @@ async def _answer(
         if dev.engine.in_bed != (wifi == "occupied"):
             dev.engine.in_bed = wifi == "occupied"
             dev.engine._rev += 1  # the hub caches snapshots by this revision
+    if mats == "quiet":
+        first, second = list(hub.devices.values())[:2]
+        first.last_seen = time.time() - 3 * 3600
+        second.last_seen = 0.0
     if command in ("ble_scan_wifi", "change_wifi", "change_wifi_status"):
         return await _wifi_answer(hub, command, msg, wifi)
     if command == "get_sleep_data":
@@ -657,7 +668,7 @@ def make_app(hub: OpenThingsHub) -> web.Application:
     async def ws(request: web.Request) -> web.Response:
         q = request.query
         return web.json_response(
-            await _answer(hub, await request.json(), q.get("scenario", ""), q.get("report", ""), q.get("wifi", ""))
+            await _answer(hub, await request.json(), q.get("scenario", ""), q.get("report", ""), q.get("wifi", ""), q.get("mats", ""))
         )
 
     async def index(_request: web.Request) -> web.FileResponse:
