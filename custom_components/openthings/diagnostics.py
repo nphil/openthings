@@ -64,6 +64,7 @@ async def async_get_config_entry_diagnostics(
                     "firmware_version": dev.firmware_version,
                     "last_seen": dev.last_seen,
                     "last_ip": dev.last_ip,
+                    "last_secure": dev.last_secure,
                     "last_sync_latency_ms": dev.last_sync_latency_ms,
                     "session_count": dev.session_count,
                     "night_count": len(dev.engine.nights),

@@ -1865,12 +1865,11 @@ class OpenThingsHub:
         self._wifi_ota_by_token[token] = norm
         self._wifi_ota_expired.pop(norm, None)
         _LOGGER.info(
-            "Staged Wi-Fi OTA mac=%s target_fw=%s size=%d token=%s url=%s",
+            "Staged Wi-Fi OTA mac=%s target_fw=%s size=%d id=%s",
             norm,
             target_version,
             len(image),
-            token,
-            url,
+            token[:4],
         )
         return {k: v for k, v in entry.items() if k != "image"}
 
@@ -2905,12 +2904,12 @@ class OpenThingsHub:
                     syp_obj["blc"] = staged["url"]
                     syp_obj["sha1"] = staged["sha1"]
                     _LOGGER.info(
-                        "Offered Wi-Fi OTA mac=%s target_fw=%s offer=%d/%d url=%s",
+                        "Offered Wi-Fi OTA mac=%s target_fw=%s offer=%d/%d id=%s",
                         dev.mac,
                         staged["target_version"],
                         staged["offers"],
                         staged["max_offers"],
-                        staged["url"],
+                        staged["token"][:4],
                     )
                 else:
                     _LOGGER.warning("Clearing Wi-Fi OTA after max offers mac=%s", dev.mac)
@@ -2946,11 +2945,12 @@ class OpenThingsHub:
                 },
             }
             _LOGGER.info(
-                "Session opened mac=%s fw=%s user_id=%s latency_ms=%.2f",
+                "Session opened mac=%s fw=%s user_id=%s latency_ms=%.2f tls=%s",
                 dev.mac,
                 dev.firmware_version,
                 dev.user_id,
                 dev.last_sync_latency_ms,
+                "yes" if dev.last_secure else "no",
             )
             self._notify_update(dev.mac)
             self._schedule_save()
@@ -3384,9 +3384,9 @@ class OpenThingsHub:
             if end + 1 >= total:
                 staged["completed"] = True
                 _LOGGER.info(
-                    "Wi-Fi OTA transfer finished mac=%s token=%s total=%d",
+                    "Wi-Fi OTA transfer finished mac=%s id=%s total=%d",
                     mac,
-                    token,
+                    token[:4],
                     total,
                 )
             return web.Response(
@@ -3403,9 +3403,9 @@ class OpenThingsHub:
         staged["last_served_mono"] = time.monotonic()
         staged["completed"] = True
         _LOGGER.info(
-            "Wi-Fi OTA transfer finished mac=%s token=%s total=%d",
+            "Wi-Fi OTA transfer finished mac=%s id=%s total=%d",
             mac,
-            token,
+            token[:4],
             total,
         )
         return web.Response(
