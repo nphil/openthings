@@ -39,6 +39,7 @@ PINNED_IMAGES = {
     "112": "2dbe5aab0b2469105931d7acc2fc670c6934ac26733baffd3d75744e0cc7123f",
     "113": "afc890e1309b511da4d4c05ffacf6b24de6733fe2e29e15b3ed951b3bcac1469",
     "114": "d03a054dce89963e6d0988ad671bb99bc869a66082ce165589aaa4a30052d754",
+    "115": "50cc948ea8064b53ef21ae567f3d381ead036a12c5417617a04111ac74172f8e",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -59,6 +60,8 @@ CLIP_BYTES = CLIP_FIXED + MAX_BLOCKS * WIRE_BLOCK
 
 def magic(variant):
     """State magic of an image variant (112 has its own, see yow_state.h)."""
+    if variant == "115":
+        return 0x35313159
     return 0x32313159 if variant in C.V112 else MAGIC
 
 
@@ -207,7 +210,7 @@ class Images(unittest.TestCase):
         return [(n, s, e, image[C.app_offset(s) : C.app_offset(e)]) for n, s, e, _ in C.HOLES]
 
     def test_stock_hole_bytes_are_checked(self):
-        for name, s, e, digest in C.HOLES:
+        for name, s, e, digest in C.HOLES_V115:
             self.assertEqual(hashlib.sha256(self.stock[C.app_offset(s) : C.app_offset(e)]).hexdigest(), digest)
 
     def test_trap_image_holes_are_all_trap_and_only_expected_bytes_differ(self):
@@ -238,12 +241,12 @@ class Images(unittest.TestCase):
                 name, handler = struct.unpack_from("<II", img, C.app_offset(va))
                 s_name, s_handler = struct.unpack_from("<II", self.stock, C.app_offset(va))
                 self.assertEqual(name, s_name)
-                self.assertFalse(any(s <= (handler & ~1) < e for _, s, e, _ in C.HOLES), hex(va))
+                self.assertFalse(any(s <= (handler & ~1) < e for _, s, e, _ in C.holes_for(variant)), hex(va))
                 if handler != s_handler:
                     changed += 1
                     self.assertEqual(handler, stub | 1)
-                    self.assertTrue(any(va + 4 == w for _, w, _ in C.HOLE_COMMANDS))
-            self.assertEqual(changed, 3)
+                    self.assertTrue(any(va + 4 == w for _, w, _ in C.hole_commands_for(variant)))
+            self.assertEqual(changed, len(C.hole_commands_for(variant)), variant)
         # help, reset, factory_reset and exit keep their stock handlers
         for h in (0x54FBB, 0x54F83, 0x54FA3, 0x54FC5):
             words = [struct.unpack_from("<I", self.img["109"], C.app_offset(va + 4))[0] for va in range(C.CONSOLE_TABLE_START, C.CONSOLE_TABLE_END, 8)]
@@ -251,8 +254,8 @@ class Images(unittest.TestCase):
 
     def test_nothing_outside_the_holes_references_them_but_the_table(self):
         c = Closure(self.stock)
-        table = {va for _, va, _ in C.HOLE_COMMANDS}
-        for name, s, e, _ in C.HOLES:
+        table = {va for _, va, _ in C.HOLE_COMMANDS_V115}
+        for name, s, e, _ in C.HOLES_V115:
             refs = c.entering(s, e)
             self.assertEqual(len(refs), 1, (name, refs))
             self.assertIn(refs[0][0], table)
@@ -1055,6 +1058,76 @@ class Recorder112(Recorder):
         self.arm_report(rep=0)
         self.call("yow_clip_sync_hook", 0x1FFF3750)
         self.arm_report(rep=1, live=False)
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(self.posts, [])
+
+
+class Recorder115(Recorder):
+    """Build 115 carries the build 111 recorder unchanged. Its two reports (YRKS re-key, YWFS Wi-Fi change) are signed under
+    the admin key the mat derives from its own MAC and secret, not under the server-sent live key."""
+
+    VARIANT = "115"
+
+    def setUp(self):
+        super().setUp()
+        self.db = {1: ADM_MAC + b"\0", 3: ADM_SECRET + b"\0"}
+        self.am.stub_return(0x1E8D8, self._db_get)
+
+    def arm(self, wifi=False, rep=1, tries=0, d0=0, d1=0):
+        if wifi:
+            self.w8(STATE + OFF_WF_REP, bytes([rep]))
+            self.w8(STATE + OFF_WF_TRIES, bytes([tries]))
+            self.w8(STATE + OFF_WF_D0, bytes([d0, d1]))
+            self.w8(STATE + OFF_WF_RTS, struct.pack("<I", EPOCH_NOW))
+        else:
+            self.w8(STATE + OFF_RK_TS, struct.pack("<I", EPOCH_NOW))
+            self.w8(STATE + OFF_RK_REP, bytes([rep]))
+            self.w8(STATE + OFF_RK_TRIES, bytes([tries]))
+
+    def rd_state(self, off, n=1):
+        return bytes(self.u.mem_read(STATE + off, n))
+
+    def test_the_wifi_outcome_is_reported_once_signed_under_the_admin_key_and_then_cleared(self):
+        self.arm(wifi=True, rep=6, d0=3)
+        self.set_heap(60_000)
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.posts[0][0], 9)
+        body = b"".join(self.body_chunks)
+        self.assertEqual(body[:8], b"YWFS\x01\x06\x03\x00")
+        self.assertEqual(struct.unpack_from("<I", body, 8)[0], EPOCH_NOW)
+        self.assertEqual(struct.unpack_from("<Q", body, 12)[0], SIP(ADM_KEY, body[:12]))
+        self.assertNotEqual(struct.unpack_from("<Q", body, 12)[0], SIP(LIVE_KEY, body[:12]))
+        self.assertEqual(len(body), 20)
+        self.assertEqual(self.rd_state(OFF_WF_REP), b"\x00")
+        self.assertEqual(self.free_calls, [ARENA])
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(len(self.posts), 1, "reported once")
+
+    def test_the_rekey_outcome_is_signed_under_the_admin_key_even_without_a_live_key(self):
+        self.arm(rep=1)
+        self.w8(STATE + OFF_HAS_KEY, b"\x00")
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        body = b"".join(self.body_chunks)
+        self.assertEqual(body[:6], b"YRKS\x01\x01")
+        self.assertEqual(struct.unpack_from("<Q", body, 12)[0], SIP(ADM_KEY, body[:12]))
+        self.assertEqual(self.rd_state(OFF_RK_REP), b"\x00")
+
+    def test_both_outcomes_pending_are_two_uploads_and_failures_stop_after_three_tries(self):
+        self.arm(rep=2)
+        self.arm(wifi=True, rep=1)
+        self.post_rc = -1
+        self.am.stub_return(0x49D20, lambda uc: (self.free_calls.append(uc.reg_read(UC_ARM_REG_R0)), setattr(self, "heap_used", False), None)[2])  # one arena: free makes it available again
+        for _ in range(5):
+            self.heap_used = False
+            self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.assertEqual(len(self.posts), 6, "3 tries each")
+        self.assertEqual((self.rd_state(OFF_WF_REP), self.rd_state(OFF_WF_TRIES), self.rd_state(OFF_RK_TRIES)), (b"\x01", b"\x03", b"\x03"))
+
+    def test_nothing_is_sent_without_an_outcome_or_without_the_device_secret(self):
+        self.call("yow_clip_sync_hook", 0x1FFF3750)
+        self.arm(wifi=True, rep=1)
+        del self.db[3]
         self.call("yow_clip_sync_hook", 0x1FFF3750)
         self.assertEqual(self.posts, [])
 
@@ -2307,6 +2380,547 @@ class AdminV114Image(AdminV113Image):
         self.apply(am)
         self.assertEqual(self.rd(am, OFF_RK_REP), b"\x08")
         self.assertNotIn(self.ACCOUNT_DB, self.db)
+
+
+# ---- build 115: Wi-Fi change over the encrypted check-in, device-derived admin key ---------------------------------
+OFF_WF_TS, OFF_WF_RTS, OFF_WF_N, OFF_WF_DIRTY, OFF_WF_REP, OFF_WF_TRIES, OFF_WF_D0, OFF_WF_D1, OFF_WF_BUF = 216, 220, 224, 225, 226, 227, 228, 229, 232
+ADM_MAC, ADM_SECRET = b"aa:bb:cc:00:00:01", b"0123456789abcdef"
+WF_OK, WF_PROOF, WF_WRITE, WF_CLOCK, WF_FORMAT, WF_JOIN, WF_DHCP, WF_HUB, WF_LOST = 1, 2, 3, 4, 5, 6, 7, 8, 9
+
+
+def adm_key(mac=ADM_MAC, secret=ADM_SECRET):
+    """The admin key both sides derive (admin_v112.h, calibration.admin_key)."""
+    return hashlib.sha256(b"ot-adm1:" + mac + b":" + secret).digest()[:16]
+
+
+ADM_KEY = adm_key()
+
+
+def wifi_plain(ssid, password):
+    return bytes([len(ssid)]) + ssid + bytes([len(password)]) + password
+
+
+def wifi_value(ssid=b"NewNet", password=b"newpassword1", ts=EPOCH_NOW, key=ADM_KEY, plain=None, flip=None, ver=1):
+    """Body of the X-Yow-Wifi header: hex of ts, version, length, encrypted {ssid, password}, SipHash tag."""
+    plain = wifi_plain(ssid, password) if plain is None else plain
+    stream = b"".join(struct.pack("<Q", SIP(key, b"YWK1" + struct.pack("<II", ts, b))) for b in range((len(plain) + 7) // 8))
+    cipher = bytes(a ^ b for a, b in zip(plain, stream))
+    head = struct.pack("<I", ts) + bytes([ver, len(cipher)]) + cipher
+    raw = bytearray(head + struct.pack("<Q", SIP(key, b"YWF1" + head)))
+    if flip is not None:
+        raw[flip] ^= 1
+    return bytes(raw).hex()
+
+
+def wifi_slot(ssid, password, auth=2):
+    slot = bytearray(0x6C)
+    slot[: len(ssid)] = ssid
+    struct.pack_into("<I", slot, 0x20, len(ssid))
+    slot[0x24 : 0x24 + len(password)] = password
+    struct.pack_into("<I", slot, 0x64, len(password))
+    struct.pack_into("<I", slot, 0x68, auth)
+    return bytes(slot)
+
+
+def wifi_table(slots):
+    """The stock multi-AP table (item 0x126): slots = [(ssid, password, priority)], priority 1 = joined last."""
+    table = bytearray(0x404)
+    for i, (ssid, password, prio) in enumerate(slots):
+        table[i * 0x6C : (i + 1) * 0x6C] = wifi_slot(ssid, password)
+        table[0x3FC + i] = prio
+    return bytes(table)
+
+
+def wifi_slots(table):
+    """[(ssid, password, priority)] of the used slots, by priority."""
+    out = []
+    for i in range(5):
+        prio = table[0x3FC + i]
+        if prio:
+            sl, kl = struct.unpack_from("<II", table, i * 0x6C + 0x20)[0], struct.unpack_from("<I", table, i * 0x6C + 0x64)[0]
+            out.append((bytes(table[i * 0x6C : i * 0x6C + sl]), bytes(table[i * 0x6C + 0x24 : i * 0x6C + 0x24 + kl]), prio))
+    return sorted(out, key=lambda x: x[2])
+
+
+class AdminV115Image(unittest.TestCase):
+    """115 through the built image: header scanner, end-of-sync hook, the real stock Wi-Fi saver and deleter, the real SHA-256 and
+    the real MAC and secret getters. Only the radio (request, join, release) and flash (get, set, erase) are simulated; the stock
+    join order (priority walk, bump to 1) is the test's `stock_join`."""
+
+    S = STATE
+    VARIANT = "115"
+    OLD, NEW = (b"OldNet", b"oldpassword"), (b"NewNet", b"newpassword1")
+    TRIAL = 0x1F4
+
+    @classmethod
+    def setUpClass(cls):
+        if not B.STOCK_PATH.is_file():
+            raise unittest.SkipTest("set WSM02_STOCK_PATH")
+        cls.image, cls.meta = B.build(B.read_pinned(B.STOCK_PATH), cls.VARIANT)
+        cls.o_bed = state_offsets()[0]
+
+    def machine(self, in_bed=0, epoch=EPOCH_NOW, db=None):
+        am = B.AppMachine(self.image)
+        u = am.uc
+        u.mem_write(self.S, struct.pack("<I", magic(self.VARIANT)))
+        u.mem_write(self.S + self.o_bed, bytes([in_bed]))
+        u.mem_write(WIFIM, b"\x04")
+        if db is None:
+            self.db = {1: ADM_MAC + b"\0", 3: ADM_SECRET + b"\0", 9: wifi_slot(*self.OLD), 0x126: wifi_table([(*self.OLD, 1)])}
+        else:
+            self.db = db
+        self.writes, self.radio, self.joins, self.pushes = [], [], [], []
+        self.lossy = set()
+        self.cut_at, self.cut = None, False
+        self.join_result = (0, 0, 0)
+        self.heap, self.allocs, self.frees = 0x20008000, [], []
+        self.install(am, epoch)
+        return am
+
+    def install(self, am, epoch=EPOCH_NOW):
+        st = am.stub_return
+        self.epoch = epoch
+        st(0x553E0, lambda uc: self.epoch)
+        st(0x374B0, lambda uc: 7)
+        st(0x9040, lambda uc: self.pushes.append(1))
+        st(0x5308E, self.db_get)
+        st(0x1E8D8, self.db_get)
+        st(0x1E500, self.db_set)
+        st(0x1E59C, self.db_erase)
+        st(0x32814, lambda uc: None)
+        st(C.MALLOC & ~1, self.malloc)
+        st(C.FREE & ~1, lambda uc: self.frees.append(uc.reg_read(UC_ARM_REG_R0)))
+        st(0x2BEA4, lambda uc: (self.radio.append("req"), 0)[1])
+        st(0x2C75C, lambda uc: self.radio.append("release"))
+        st(0x2BECC, lambda uc: self.radio.append("deinit"))
+        st(0x55F84, self.join)
+        st(0x3C3C8, lambda _uc: 0)
+        st(0x58BE0, lambda _uc: 5000)
+
+    def malloc(self, uc):
+        n = uc.reg_read(UC_ARM_REG_R0)
+        at = self.heap
+        self.heap += (n + 15) & ~7
+        self.allocs.append(at)
+        return at
+
+    def db_get(self, uc):
+        item, buf, ln = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+        if item not in self.db:
+            return 1
+        uc.mem_write(buf, self.db[item][:ln])
+        return 0
+
+    def power_cut(self, uc):
+        """The n-th flash write never happens: the mat loses power right before it."""
+        if self.cut_at is not None and len(self.writes) >= self.cut_at:
+            self.cut = True
+            uc.emu_stop()
+            return True
+        return False
+
+    def db_set(self, uc):
+        item, buf, ln = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+        if self.power_cut(uc):
+            return 0
+        self.writes.append((item, bytes(uc.mem_read(buf, ln))))
+        if item not in self.lossy:
+            self.db[item] = self.writes[-1][1]
+        return 0
+
+    def db_erase(self, uc):
+        item = uc.reg_read(UC_ARM_REG_R0)
+        if self.power_cut(uc):
+            return 0
+        self.writes.append((item, None))
+        self.db.pop(item, None)
+        return 0
+
+    def join(self, uc):
+        cfg, out = uc.reg_read(UC_ARM_REG_R0), struct.unpack("<I", uc.mem_read(uc.reg_read(UC_ARM_REG_SP), 4))[0]
+        sl, kl = struct.unpack("<II", bytes(uc.mem_read(cfg + 0x20, 4)) + bytes(uc.mem_read(cfg + 0x64, 4)))
+        self.joins.append((bytes(uc.mem_read(cfg, sl)), bytes(uc.mem_read(cfg + 0x24, kl))))
+        rc, d0, d1 = self.join_result
+        uc.mem_write(out, bytes([d0, d1]))
+        self.radio.append("join")
+        return rc
+
+    def rd(self, am, off, n=1):
+        return bytes(am.uc.mem_read(self.S + off, n))
+
+    def rd32(self, am, off):
+        return struct.unpack("<I", self.rd(am, off, 4))[0]
+
+    def response(self, am, *headers):
+        resp = b"HTTP/1.1 200 OK\r\n" + b"".join(h + b"\r\n" for h in headers) + b"\r\n{\"status\":0}"
+        u = am.uc
+        u.mem_write(0x20003000, struct.pack("<I", 0x20003100))
+
+        def ret(v):
+            u.reg_write(UC_ARM_REG_R0, v & 0xFFFFFFFF)
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+
+        am.stubs.update({
+            C.MALLOC & ~1: lambda _u: ret(0x20004000),
+            C.FREE & ~1: lambda _u: ret(0),
+            C.TLS_READ & ~1: lambda uc: (uc.mem_write(uc.reg_read(UC_ARM_REG_R0), resp) or ret(len(resp))),
+            C.HTTP_PARSE & ~1: lambda _u: ret(0),
+        })
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        u.reg_write(UC_ARM_REG_R0, 0x20003000)
+        am.stop_addrs = {B.STOP}
+        u.emu_start(self.meta["helper_va"] | 1, B.STOP, count=400000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_SP), B.STACK)
+        self.install(am, self.epoch)
+
+    def hdr(self, am, **kw):
+        self.response(am, b"X-Yow-Wifi: " + wifi_value(**kw).encode())
+
+    def cleanup(self, am, sync_rc=0, cmd=0):
+        """The end of a sync through the patched hook. Returns True when the hook asked the stock cold retry (sync again)."""
+        u = am.uc
+        if cmd:
+            u.mem_write(self.S + 35, bytes([cmd]))
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_R4, sync_rc)
+        u.reg_write(UC_ARM_REG_R5, 0)
+        u.reg_write(UC_ARM_REG_R8, 0)
+        am.stop_addrs = {0x1A688, C.CM_COLD_RETRY_VA}
+        u.emu_start(C.WIFIM_CLEANUP_HOOK_VA | 1, 0x1A688, count=2_000_000)
+        if self.cut:
+            return None
+        pc = u.reg_read(UC_ARM_REG_PC)
+        self.assertIn(pc, (0x1A688, C.CM_COLD_RETRY_VA))
+        if pc == 0x1A688:
+            self.assertEqual(u.reg_read(UC_ARM_REG_SP), B.STACK)
+        return pc == C.CM_COLD_RETRY_VA
+
+    def stock_join(self, reachable):
+        """The stock join (0x2C26C): slots in priority order, the first reachable one is joined and bumped to priority 1."""
+        t = bytearray(self.db[0x126])
+        for prio, i in sorted((t[0x3FC + i], i) for i in range(5) if t[0x3FC + i]):
+            sl = struct.unpack_from("<I", t, i * 0x6C + 0x20)[0]
+            ssid = bytes(t[i * 0x6C : i * 0x6C + sl])
+            if ssid in reachable:
+                for j in range(5):
+                    if 0 < t[0x3FC + j] < prio:
+                        t[0x3FC + j] += 1
+                t[0x3FC + i] = 1
+                self.db[0x126] = bytes(t)
+                self.db[9] = bytes(t[i * 0x6C : (i + 1) * 0x6C])
+                return ssid
+        return None
+
+    def sync(self, am, reachable, hub=None):
+        """One sync: the stock join, then the end of the sync with the result (the hub is reachable on `hub`, default all joined networks)."""
+        joined = self.stock_join(reachable)
+        ok = joined is not None and (hub is None or joined in hub)
+        return joined, self.cleanup(am, 0 if ok else 3)
+
+    def nets(self):
+        return [(s, p) for s, k, p in wifi_slots(self.db[0x126])]
+
+    def trial(self):
+        rec = self.db.get(self.TRIAL, bytes(44))
+        return rec if struct.unpack_from("<I", rec)[0] == 0x31465759 else None
+
+    # ---- header, proofs, key ------------------------------------------------------------------------------------
+    def test_header_is_decrypted_and_staged_without_any_write_or_radio_use(self):
+        am = self.machine()
+        self.hdr(am)
+        self.assertEqual((self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_N)), (b"\x01", bytes([len(wifi_plain(*self.NEW))])))
+        self.assertEqual(self.rd(am, OFF_WF_BUF, len(wifi_plain(*self.NEW))), wifi_plain(*self.NEW))
+        self.assertEqual(self.rd32(am, OFF_WF_TS), EPOCH_NOW)
+        self.assertEqual((self.writes, self.radio), ([], []))
+        self.assertNotIn(self.NEW[1].hex(), wifi_value())
+        self.assertNotIn(self.NEW[1], bytes.fromhex(wifi_value()), "the password is not in the header in the clear")
+
+    def test_a_wrong_proof_a_wrong_key_or_a_missing_secret_is_rejected_and_nothing_is_staged(self):
+        cases = [("tag", dict(flip=-1), WF_PROOF), ("cipher", dict(flip=8), WF_PROOF), ("live key", dict(key=LIVE_KEY), WF_PROOF),
+                 ("other mat", dict(key=adm_key(b"aa:bb:cc:00:00:02")), WF_PROOF), ("other secret", dict(key=adm_key(secret=b"x" * 16)), WF_PROOF)]
+        for name, kw, rep in cases:
+            with self.subTest(name):
+                am = self.machine()
+                self.hdr(am, **kw)
+                self.assertEqual((self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_REP)), (b"\x00", bytes([rep])))
+                self.assertEqual(self.rd(am, OFF_WF_BUF, 8), bytes(8))
+                self.assertFalse(self.cleanup(am))
+                self.assertEqual((self.writes, self.radio), ([], []))
+        am = self.machine()
+        del self.db[3]
+        self.hdr(am)
+        self.assertEqual((self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_REP)), (b"\x00", bytes([WF_PROOF])), "no secret: nothing can be proven")
+
+    def test_malformed_headers_and_malformed_contents_are_format_errors(self):
+        good = wifi_value()
+        bad_hex = [good[:-2], good + "00", "zz" + good[2:], good[:-1], good[:20]]
+        for i, value in enumerate(bad_hex):
+            with self.subTest(i=i):
+                am = self.machine()
+                self.response(am, b"X-Yow-Wifi: " + value.encode())
+                self.assertEqual((self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_REP)), (b"\x00", bytes([WF_FORMAT])))
+        # right proof, wrong contents: empty or long ssid, short or long password, lengths that do not add up
+        for name, plain in (("no ssid", wifi_plain(b"", b"password1")), ("ssid 33", wifi_plain(b"s" * 33, b"password1")),
+                            ("password 7", wifi_plain(b"Net", b"1234567")), ("password 65", wifi_plain(b"Net", b"p" * 65)),
+                            ("short", bytes([5, 65, 66])), ("trailing", wifi_plain(b"Net", b"password1") + b"x")):
+            with self.subTest(name):
+                am = self.machine()
+                self.hdr(am, plain=plain)
+                self.assertEqual((self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_REP)), (b"\x00", bytes([WF_FORMAT])), name)
+                self.assertEqual(self.rd(am, OFF_WF_BUF, 8), bytes(8), "rejected contents are not kept")
+        for name, kw in (("open network", dict(ssid=b"Cafe", password=b"")), ("longest", dict(ssid=b"s" * 32, password=b"p" * 64)), ("shortest", dict(ssid=b"A", password=b"12345678"))):
+            with self.subTest(name):
+                am = self.machine()
+                self.hdr(am, **kw)
+                self.assertEqual(self.rd(am, OFF_WF_DIRTY), b"\x01", name)
+
+    def test_clock_and_replay_rules(self):
+        am = self.machine()
+        self.hdr(am, ts=EPOCH_NOW + 901)
+        self.assertEqual((self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_REP)), (b"\x00", bytes([WF_CLOCK])))
+        am = self.machine(epoch=0)
+        self.hdr(am)
+        self.assertEqual(self.rd(am, OFF_WF_REP), bytes([WF_CLOCK]), "the clock is not set")
+        am = self.machine()
+        self.hdr(am, ts=EPOCH_NOW - 900)
+        self.assertEqual(self.rd(am, OFF_WF_DIRTY), b"\x01", "900 s early is still inside the window")
+        # the same proof repeats in every response of a sync, and an older one never replaces a newer one
+        am = self.machine()
+        self.hdr(am, ts=EPOCH_NOW)
+        self.hdr(am, ts=EPOCH_NOW)
+        self.hdr(am, ts=EPOCH_NOW - 5, ssid=b"Older")
+        self.assertEqual((self.rd(am, OFF_WF_REP), self.rd(am, OFF_WF_BUF, 7)), (b"\x00", wifi_plain(b"NewNet", b"")[:7]))
+        self.hdr(am, ts=EPOCH_NOW + 5, ssid=b"Newer", password=b"password99")
+        self.assertEqual(self.rd(am, OFF_WF_BUF, 6), bytes([5]) + b"Newer", "a newer proof replaces a staged change")
+
+    def test_the_admin_key_is_derived_by_the_mat_and_a_leaked_live_key_proves_nothing(self):
+        # same header under the live key (what the hub sends the mat) never stages; the rekey header is under the admin key too
+        am = self.machine()
+        am.uc.mem_write(self.S + OFF_LIVE_KEY, LIVE_KEY)
+        am.uc.mem_write(self.S + OFF_HAS_KEY, b"\x01")
+        self.response(am, b"X-Yow-Kl: " + kl_value(live=LIVE_KEY).encode())
+        self.assertEqual((self.rd(am, OFF_RK_DIRTY), self.rd(am, OFF_RK_REP)), (b"\x00", b"\x02"))
+        am = self.machine()
+        self.response(am, b"X-Yow-Kl: " + kl_value(live=ADM_KEY).encode())
+        self.assertEqual((self.rd(am, OFF_RK_DIRTY), self.rd(am, OFF_RK_KEY, 16)), (b"\x01", NEW_KEY))
+        self.assertEqual(adm_key(), hashlib.sha256(b"ot-adm1:aa:bb:cc:00:00:01:0123456789abcdef").digest()[:16])
+        self.assertNotEqual(adm_key(), hashlib.sha256(b"ot-live:aa:bb:cc:00:00:01:0123456789abcdef").digest()[:16])
+
+    def test_the_wire_format_matches_the_hub_known_answer(self):
+        """The same vector is asserted by the hub test (tests/test_wifi_remote.py): both sides are one contract."""
+        self.assertEqual(adm_key().hex(), "a2e321e2aab898c121227b9e0f798a87")
+        value = wifi_value(ts=1_700_000_000)
+        self.assertEqual(value, "00f15365011448ea99b4dec1f81a29b4f66900b97ab128a6cdefefb94619deb44c69")
+        am = self.machine(epoch=1_700_000_000)
+        self.response(am, b"X-Yow-Wifi: " + value.encode())
+        self.assertEqual(self.rd(am, OFF_WF_BUF, 20), wifi_plain(*self.NEW))
+
+    def test_the_mac_is_normalised_like_the_hub_does(self):
+        for text in (b"AA:BB:CC:00:00:01", b"aa-bb-cc-00-00-01", b"aabbcc000001"):
+            with self.subTest(text):
+                am = self.machine()
+                self.db[1] = text + b"\0"
+                self.hdr(am)
+                self.assertEqual(self.rd(am, OFF_WF_DIRTY), b"\x01")
+        am = self.machine()
+        self.db[1] = b"aa:bb:cc:00:00\0"
+        self.hdr(am)
+        self.assertEqual((self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_REP)), (b"\x00", bytes([WF_PROOF])))
+
+    # ---- the change ----------------------------------------------------------------------------------------------
+    def apply(self, am, **kw):
+        self.hdr(am, **kw)
+        return self.cleanup(am)
+
+    def test_success_tests_commits_syncs_on_the_new_network_and_reports_moved(self):
+        am = self.machine()
+        retry = self.apply(am)
+        self.assertTrue(retry, "the sync runs again after the join test")
+        self.assertEqual(self.radio, ["release", "deinit", "req", "join", "release", "deinit"])
+        self.assertEqual(self.joins, [self.NEW])
+        self.assertEqual(self.nets(), [(b"NewNet", 1), (b"OldNet", 2)], "the old network stays, one priority down")
+        self.assertIsNotNone(self.trial())
+        self.assertEqual([w[0] for w in self.writes][0], self.TRIAL, "the trial record is written before the saver runs")
+        self.assertEqual(self.rd(am, OFF_WF_REP), b"\x00", "not moved yet: the sync on the new network decides")
+        self.assertEqual((self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_BUF, 8)), (b"\x00", bytes(8)), "password wiped")
+        joined, retry = self.sync(am, {b"NewNet", b"OldNet"})
+        self.assertEqual((joined, retry), (b"NewNet", False))
+        self.assertIsNone(self.trial())
+        self.assertEqual((self.rd(am, OFF_WF_REP), self.rd32(am, OFF_WF_RTS)), (b"\x01", EPOCH_NOW))
+        self.assertEqual(self.db[9][:6], b"NewNet")
+        self.assertEqual(sorted(self.allocs), sorted(self.frees), "no buffer leaked")
+
+    def test_a_wrong_password_or_missing_network_changes_nothing_and_says_why(self):
+        for name, result, rep, d0 in (("wrong password", (1, 3, 0), WF_JOIN, 3), ("no such network", (1, 2, 0), WF_JOIN, 2), ("refused", (1, 4, 0), WF_JOIN, 4),
+                                      ("association", (1, 5, 0), WF_JOIN, 5), ("handshake", (1, 6, 0), WF_JOIN, 6), ("other", (1, 1, 0), WF_JOIN, 1)):
+            with self.subTest(name):
+                am = self.machine()
+                before = dict(self.db)
+                self.join_result = result
+                self.assertTrue(self.apply(am), "left the network: sync again on the old one")
+                self.assertEqual((self.writes, self.db), ([], before), "not one flash write")
+                self.assertEqual((self.rd(am, OFF_WF_REP), self.rd(am, OFF_WF_D0)), (bytes([rep]), bytes([d0])))
+                self.assertEqual(self.radio[-2:], ["release", "deinit"])
+                self.assertEqual(sorted(self.allocs), sorted(self.frees))
+                self.assertFalse(self.sync(am, {b"OldNet"})[1])
+                self.assertEqual(self.nets(), [(b"OldNet", 1)])
+
+    def test_no_address_on_the_new_network_is_its_own_outcome(self):
+        am = self.machine()
+        self.join_result = (1, 0, 1)
+        self.assertTrue(self.apply(am))
+        self.assertEqual((self.rd(am, OFF_WF_REP), self.rd(am, OFF_WF_D1), self.writes), (bytes([WF_DHCP]), b"\x01", []))
+
+    def test_a_hub_that_cannot_be_reached_on_the_new_network_rolls_back_to_the_old_one(self):
+        am = self.machine()
+        self.assertTrue(self.apply(am))
+        for attempt in (1, 2):
+            joined, retry = self.sync(am, {b"NewNet", b"OldNet"}, hub={b"OldNet"})
+            self.assertEqual((joined, retry), (b"NewNet", False), "still trying, attempt %d" % attempt)
+            self.assertEqual(self.trial()[8], attempt)
+            self.assertEqual(self.rd(am, OFF_WF_REP), b"\x00")
+        joined, retry = self.sync(am, {b"NewNet", b"OldNet"}, hub={b"OldNet"})
+        self.assertTrue(retry, "gave up: Wi-Fi released, sync again")
+        self.assertEqual(self.nets(), [(b"OldNet", 1)])
+        self.assertIsNone(self.trial())
+        self.assertEqual(self.rd(am, OFF_WF_REP), bytes([WF_HUB]))
+        self.assertEqual(self.db[9], wifi_slot(*self.OLD), "the single stock config is the old network again")
+        self.assertEqual(self.sync(am, {b"NewNet", b"OldNet"}, hub={b"OldNet"}), (b"OldNet", False))
+
+    def test_a_network_the_mat_cannot_join_after_the_commit_falls_back_and_is_removed(self):
+        am = self.machine()
+        self.assertTrue(self.apply(am))
+        joined, retry = self.sync(am, {b"OldNet"})
+        self.assertEqual((joined, retry), (b"OldNet", False), "the stock join fell back to the old network by itself")
+        self.assertEqual(self.nets(), [(b"OldNet", 1)])
+        self.assertIsNone(self.trial())
+        self.assertEqual(self.rd(am, OFF_WF_REP), bytes([WF_LOST]))
+
+    def test_nothing_changes_while_somebody_is_in_bed_or_a_command_is_pending_or_the_sync_failed(self):
+        am = self.machine(in_bed=1)
+        self.assertFalse(self.apply(am))
+        self.assertEqual((self.radio, self.writes, self.rd(am, OFF_WF_DIRTY)), (["release", "deinit"], [], b"\x01"), "stays staged; only the stock release of an in-bed sync")
+        am.uc.mem_write(self.S + self.o_bed, b"\x00")
+        self.assertTrue(self.cleanup(am), "applied once the bed is empty")
+        am = self.machine()
+        self.hdr(am)
+        self.assertFalse(self.cleanup(am, sync_rc=3))
+        self.assertEqual((self.radio, self.writes), (["release", "deinit"], []))
+        am = self.machine()
+        self.hdr(am)
+        self.cleanup(am, cmd=3)
+        self.assertEqual((self.radio, self.writes, self.rd(am, OFF_WF_DIRTY)), ([], [], b"\x01"))
+
+    def test_a_new_password_for_the_network_in_use_is_tested_then_saved_without_a_trial(self):
+        am = self.machine()
+        self.assertTrue(self.apply(am, ssid=b"OldNet", password=b"changedpass1"))
+        self.assertEqual(self.joins, [(b"OldNet", b"changedpass1")])
+        self.assertIsNone(self.trial())
+        self.assertNotIn(self.TRIAL, [w[0] for w in self.writes])
+        self.assertEqual(self.db[0x126][0x24 : 0x24 + 12], b"changedpass1")
+        self.assertEqual(self.nets(), [(b"OldNet", 1)])
+        self.assertEqual(self.rd(am, OFF_WF_REP), b"\x01")
+        am = self.machine()
+        self.join_result = (1, 3, 0)
+        self.apply(am, ssid=b"OldNet", password=b"changedpass1")
+        self.assertEqual(self.db[0x126][0x24 : 0x24 + 11], b"oldpassword", "a wrong new password keeps the saved one")
+
+    def test_the_network_already_in_use_with_the_same_password_is_reported_without_touching_the_radio(self):
+        am = self.machine()
+        self.assertFalse(self.apply(am, ssid=b"OldNet", password=b"oldpassword"))
+        self.assertEqual((self.radio, self.writes, self.rd(am, OFF_WF_REP)), ([], [], b"\x01"))
+
+    def test_a_full_table_keeps_the_old_network_and_drops_the_oldest_other_one(self):
+        am = self.machine()
+        self.db[0x126] = wifi_table([(b"OldNet", b"oldpassword", 1), (b"A", b"aaaaaaaa", 2), (b"B", b"bbbbbbbb", 3), (b"C", b"cccccccc", 4), (b"D", b"dddddddd", 5)])
+        self.assertTrue(self.apply(am))
+        self.assertEqual(self.nets(), [(b"NewNet", 1), (b"OldNet", 2), (b"A", 3), (b"B", 4), (b"C", 5)])
+
+    def test_without_a_stock_table_the_change_is_refused_before_leaving_the_network(self):
+        am = self.machine()
+        del self.db[0x126]
+        self.assertFalse(self.apply(am))
+        self.assertEqual((self.radio, self.writes, self.rd(am, OFF_WF_REP)), ([], [], bytes([WF_WRITE])))
+
+    def test_a_failing_saver_readback_removes_the_trial_record(self):
+        am = self.machine()
+        self.lossy = {0x126}  # the write is acknowledged but never reaches flash
+        self.assertTrue(self.apply(am))
+        self.assertEqual((self.nets(), self.rd(am, OFF_WF_REP)), ([(b"OldNet", 1)], bytes([WF_WRITE])))
+        self.assertIsNone(self.trial())
+
+    # ---- power cut -------------------------------------------------------------------------------------------------
+    def reboot_and_settle(self, reachable, hub=None, tries=5):
+        """Power returns: new RAM state, same flash. The mat syncs until the change is settled."""
+        am = self.machine(db=self.db)
+        for _ in range(tries):
+            self.sync(am, reachable, hub)
+            if self.trial() is None:
+                break
+        return am
+
+    def assert_never_stranded(self, where):
+        names = [s for s, _ in self.nets()]
+        self.assertIn(b"OldNet", names, where)
+        self.assertIsNone(self.trial(), where)
+        first = wifi_slots(self.db[0x126])[0]
+        self.assertEqual(self.db[9][:0x68], wifi_slot(first[0], first[1])[:0x68], (where, "item 9 mirrors the network in use"))
+
+    def test_a_power_cut_at_any_flash_write_of_the_change_never_strands_the_mat(self):
+        am = self.machine()
+        self.hdr(am)
+        self.cleanup(am)
+        total = len(self.writes)
+        self.assertGreaterEqual(total, 5)
+        for k in range(total + 1):
+            am = self.machine()
+            self.cut_at = k
+            self.hdr(am)
+            self.cleanup(am)
+            self.assertEqual(self.cut, k < total, k)
+            cut_db = dict(self.db)
+            for reachable, hub, expect_new in (({b"OldNet", b"NewNet"}, None, True), ({b"OldNet"}, None, False), ({b"OldNet", b"NewNet"}, {b"OldNet"}, False)):
+                self.db = dict(cut_db)
+                self.reboot_and_settle(reachable, hub)
+                self.assert_never_stranded((k, sorted(reachable), hub))
+                self.assertEqual(b"NewNet" in [s for s, _ in self.nets()], expect_new and k == total, (k, sorted(reachable)))
+        # a cut before the trial record leaves flash exactly as it was
+        am = self.machine()
+        before = dict(self.db)
+        self.cut_at = 0
+        self.hdr(am)
+        self.cleanup(am)
+        self.assertEqual(self.db, before)
+
+    def test_a_power_cut_while_rolling_back_is_finished_by_the_next_sync(self):
+        am = self.machine()
+        self.assertTrue(self.apply(am))
+        full = dict(self.db)
+        for k in range(0, 8):
+            self.db = dict(full)
+            am = self.machine(db=self.db)
+            for _ in range(2):
+                self.sync(am, {b"NewNet", b"OldNet"}, hub={b"OldNet"})
+            self.cut_at = len(self.writes) + k
+            self.sync(am, {b"NewNet", b"OldNet"}, hub={b"OldNet"})
+            cut = self.cut
+            self.reboot_and_settle({b"NewNet", b"OldNet"}, {b"OldNet"})
+            self.assert_never_stranded(k)
+            self.assertEqual(self.nets(), [(b"OldNet", 1)], k)
+            if not cut:
+                break
+
+    # ---- placement ------------------------------------------------------------------------------------------------
+    def test_the_code_lives_in_holes_the_extension_only_calls_it(self):
+        syms = self.meta["clipSymbols"]
+        for name in C.V112_SYMBOLS + C.V115_SYMBOLS:
+            self.assertTrue(any(s <= syms[name] < e for _, s, e, _ in C.HOLES_V115), name)
+        for name, s, e, data in [(n, s, e, self.image[C.app_offset(s) : C.app_offset(e)]) for n, s, e, _ in C.HOLES_V115]:
+            used = next(i["used"] for i in self.meta["holes"] if i["name"] == name)
+            self.assertEqual(data[used:], (TRAP * ((e - s) // 2))[used:], name)
+        self.assertGreaterEqual(self.meta["extensionFreeBeforeTail"], 200)
+        self.assertEqual(len(self.meta["holes"]), 5)
 
 
 if __name__ == "__main__":

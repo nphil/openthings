@@ -185,17 +185,21 @@ def build(source, variant="109"):
     and the re-key header (YOW_V112, admin_v112.h), reporting version 112, with a state slot of 0xD8 bytes;
     "113": the 112 image with re-key writing and verifying the existing Bluetooth login account key;
     "114": the 113 image whose re-key heals the account table: it writes the account whose id is the mat's
-    current user (item 0x48), inserting it when missing.
+    current user (item 0x48), inserting it when missing;
+    "115": the 114 image that also changes the Wi-Fi network over the encrypted check-in (admin_v112.h, v115 part)
+    and checks the admin headers under a key it derives itself, with a state slot of 0x14C bytes and two more
+    console-only code regions as holes (constants.HOLES_V115).
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
     holes_on = variant != "v106"
     clip = variant in C.CLIP_SHIFTS
     validate_source(source)
+    holes = C.holes_for(variant)
     if holes_on:
-        for name, start, end, digest in C.HOLES:
+        for name, start, end, digest in holes:
             require(sha(source[C.app_offset(start) : C.app_offset(end)]) == digest, f"stock bytes of hole {name}")
-        for name, va, stock in C.HOLE_COMMANDS:
+        for name, va, stock in C.hole_commands_for(variant):
             require(u32(source, C.app_offset(va)) == stock, f"stock console handler {name}")
     hole_blobs, clip_syms, hole_used = {}, {}, []
     clip_defs, clip_cflags = [], []
@@ -208,9 +212,11 @@ def build(source, variant="109"):
             v112.append("-DYOW_V113")
         elif variant == "114":
             v112 += ["-DYOW_V113", "-DYOW_V114"]
+        elif variant == "115":
+            v112 += ["-DYOW_V113", "-DYOW_V114", "-DYOW_V115"]
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
-            [(start, end) for _, start, end, _ in C.HOLES],
+            [(start, end) for _, start, end, _ in holes],
             cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFTS[variant]}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u", *presence, *v112],
         )
         names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook", "yow_clip_idle")
@@ -218,6 +224,8 @@ def build(source, variant="109"):
             names += C.PRESENCE_V111_SYMBOLS
         if v112:
             names += C.V112_SYMBOLS
+            if variant == "115":
+                names += C.V115_SYMBOLS
         require(set(names) <= clip_syms.keys(), "recorder symbols")
         clip_defs = [(n, clip_syms[n] | 1) for n in names]
         clip_cflags = ["-DYOW_CLIP", *presence, *v112]
@@ -476,9 +484,9 @@ def build(source, variant="109"):
     if holes_on:
         # v107: neutralise the console commands whose code lives in a hole, then trap-fill every hole
         stub_va = inject("console_stub", C.STUB_BYTES, 2)
-        for _, va, _ in C.HOLE_COMMANDS:
+        for _, va, _ in C.hole_commands_for(variant):
             patch(va, struct.pack("<I", stub_va | 1))
-        for _, start, end, _ in C.HOLES:
+        for _, start, end, _ in holes:
             patch(start, TRAP_HALFWORD * ((end - start) // 2))
         for address, blob in hole_blobs.items():
             patch(address, blob)
@@ -544,7 +552,7 @@ def build(source, variant="109"):
         offset = C.app_offset(C.CM_SYNC_HOOK_VA)
         instruction(out[offset : offset + 4], C.CM_SYNC_HOOK_VA, "bl", f"#{clip_syms['yow_clip_sync_hook']:#x}")
     if holes_on:
-        for name, va, _ in C.HOLE_COMMANDS:
+        for name, va, _ in C.hole_commands_for(variant):
             require(u32(out, C.app_offset(va)) == stub_va | 1, f"console stub {name}")
 
     off_hfs = C.app_offset(C.HIGHFREQSYNC_PERIOD_VA)
@@ -591,7 +599,7 @@ def build(source, variant="109"):
                 "used": hole_used[i] if clip else 0,
                 "trap": (end - start) - (hole_used[i] if clip else 0),
             }
-            for i, (name, start, end, _) in enumerate(C.HOLES)
+            for i, (name, start, end, _) in enumerate(holes)
         ]
         if holes_on
         else [],

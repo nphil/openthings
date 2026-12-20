@@ -5,7 +5,7 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, "108": 108, "109": 109, "110": 110, "111": 111, "112": 112, "113": 113, "114": 114}
+VERSIONS = {"v106": 106, "107t": 107, "108": 108, "109": 109, "110": 110, "111": 111, "112": 112, "113": 113, "114": 114, "115": 115}
 BOOTLOADER = 6
 
 APP_FILE = 0x84
@@ -123,20 +123,43 @@ HOLE_COMMANDS = (
     ("spiflash", 0x4344, 0x27891),
     ("pressure", 0x42FC, 0x8901),
 )
+# 115 needs about 1 KB more than the three holes and the free extension offer, and the application cannot grow
+# (FLASH_LIMIT is 420 B away). Two more regions the same closure analysis finds (shell_closure.py --check lists only
+# the command table entry as a reference into each), used by 115 only so 107t..114 stay byte-identical.
+HOLES_V115 = HOLES + (
+    ("console_a", 0x16EF8, 0x1729C, "9b7be80e3c0b76e9517f19a6f6fbe34763807933dbbae9a3910d94ee39771f4c"),
+    ("console_b", 0x253F8, 0x25744, "aa5ef1f5c3db389ab27fbcd461a3c57c65dcfb318010ecf5407a2af3ae3a9ad7"),
+)
+HOLE_COMMANDS_V115 = HOLE_COMMANDS + (
+    ("console_a", 0x41FC, 0x16FE1),
+    ("console_b", 0x4314, 0x253F9),
+)
+
+
+def holes_for(variant):
+    return HOLES_V115 if variant == "115" else HOLES
+
+
+def hole_commands_for(variant):
+    return HOLE_COMMANDS_V115 if variant == "115" else HOLE_COMMANDS
+
+
 STUB_BYTES = bytes.fromhex("00207047")  # movs r0,#0 ; bx lr  (handler stub: does nothing, returns 0)
 
 # v107 recorder hook sites
 CM_SYNC_HOOK_VA = 0x1A8AC  # bl 0x1F3A0 (copy debug mask) right after the session started
 CM_SYNC_HOOK_STOCK = "04f078fd"
 CLIP_HEAP_MARGIN = 4096  # free heap kept on top of the sync reserve when a clip block is allocated (see clip.c)
-PRESENCE_V111 = ("111", "112", "113", "114")  # variants with the weight-based presence exit (presence_v111.h, linked into the holes with clip.c)
+PRESENCE_V111 = ("111", "112", "113", "114", "115")  # variants with the weight-based presence exit (presence_v111.h, linked into the holes with clip.c)
 PRESENCE_V111_SYMBOLS = ("yow_v111_idle_track", "yow_v111_alive", "yow_v111_stay_begin", "yow_v111_stay_tick", "yow_v111_stay_end", "yow_v111_no_pulse")
-CLIP_SHIFTS = {"109": 8, "110": 5, "111": 5, "112": 5, "113": 5, "114": 5}  # per variant: right shift from 24-bit samples to 16-bit before ADPCM (8 was far too quiet for snoring)
+CLIP_SHIFTS = {"109": 8, "110": 5, "111": 5, "112": 5, "113": 5, "114": 5, "115": 5}  # per variant: right shift from 24-bit samples to 16-bit before ADPCM (8 was far too quiet for snoring)
 
 # v112: instant Bluetooth wake over UDP (op 6) and the re-key header, in admin_v112.h (linked into the holes with clip.c).
-V112 = ("112", "113", "114")
+V112 = ("112", "113", "114", "115")
 V112_SYMBOLS = ("yow_v112_header", "yow_v112_wake", "yow_v112_apply", "v104_siphash24")
 STATE_RESERVE_V112 = 0xD8  # the 112 state slot holds the staged re-key (see yow_state.h)
+V115_SYMBOLS = ("yow_v115_cleanup",)  # 115: the staged Wi-Fi change (admin_v112.h), called from yow_wifim_cleanup
+STATE_RESERVE_V115 = 0x14C  # the 115 slot also holds the staged Wi-Fi change
 
 PATCHES = {
     0x3630E: ("40f08180", "00bf00bf"),
@@ -168,7 +191,7 @@ def patches_for(variant):
     """PATCHES with the four state-slot words sized for this variant (112 has a larger slot)."""
     patches = dict(PATCHES)
     if variant in V112:
-        end = YOW_STATE_ADDR + STATE_RESERVE_V112
+        end = YOW_STATE_ADDR + (STATE_RESERVE_V115 if variant == "115" else STATE_RESERVE_V112)
         word = lambda value: value.to_bytes(4, "little").hex()
         patches[YOW_EBSS_PTR_VA] = (PATCHES[YOW_EBSS_PTR_VA][0], word(end - 4))
         patches[YOW_HEAP_DESC_VA] = (PATCHES[YOW_HEAP_DESC_VA][0], word(end) + word(0x20000000 - end))

@@ -36,6 +36,9 @@ enum {
 extern void yow_v112_wake(void);
 extern void yow_v112_apply(void);
 extern void yow_v112_header(const uint8_t *s, uint32_t len);
+#ifdef YOW_V115
+extern int yow_v115_cleanup(int sync_rc);
+#endif
 #endif
 
 enum {

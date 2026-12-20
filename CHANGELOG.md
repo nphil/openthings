@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Wi-Fi change over the encrypted check-in (`wifi_remote.py`, firmware 115).** A mat on firmware 115 can be moved to another Wi-Fi network without Bluetooth: `hub.wifi_remote.request(mac, ssid, password)` queues it, the next encrypted reply carries it, and the mat reports the result at its following check-in (`status(mac)`: pending, moved or failed with a plain reason). The password is held in memory only. There is no button for it yet.
+
+### Changed
+- **The Bluetooth key change is checked under a key the mat derives itself (B27).** For mats on firmware 115 the hub signs the offer with `calibration.admin_key(mac, secret)` instead of the live key and no longer needs to deliver the live key first; reports from a 115 mat are accepted only when signed with the admin key. Mats on 113 and 114 behave as before.
+
+### Firmware
+- **Test build `115`: Wi-Fi change with rollback, and the device-derived proof key.** The mat tests the new network, saves it next to the old one (the old one is never removed first), counts the move as done only when it reached the hub from there, and otherwise restores the old network and reports why in a signed upload. A power cut at any step leaves the old network in place. A change waits while somebody is in bed. Built and tested in the emulator against the real stock Wi-Fi save and delete code, not flashed. Builds 109 through 114 are byte-identical to before. The recipe is `wsm02_yow_115`.
+
 ## 0.10.15
 
 ### Safety
