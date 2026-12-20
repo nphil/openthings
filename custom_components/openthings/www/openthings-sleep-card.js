@@ -1170,6 +1170,12 @@ export class OpenThingsSleepCard extends HTMLElement {
           : `Waiting for the mat's next check-in (up to ${mins} minutes). It starts the live data when it checks in.`,
       };
     }
+    if (l.state === "needs_tls") {
+      return {
+        tone: "",
+        html: "This mat checks in over plain HTTP, and the live key is only sent over the encrypted port, so there is no live view for it. Set the mat up to use the encrypted port (8445).",
+      };
+    }
     if (l.state === "armed") return { tone: "", html: "The mat has been told to send live data. Waiting for the first data." };
     if (l.state === "stalled") return { tone: "", html: "The mat stopped sending live data. It restarts at its next check-in." };
     if (l.state !== "unreachable") return null;

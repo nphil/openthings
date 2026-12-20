@@ -348,7 +348,7 @@ def test_live_link_says_unreachable_after_15_seconds_without_a_frame(tmp_path: P
         dev.last_ip = "198.51.100.40"
         _watching(hub)
         # The next check-in carries the live command: the hub now knows it told the mat to stream.
-        headers = hub._cmd_headers(dev, SimpleNamespace(transport=SimpleNamespace(get_extra_info=lambda _k: ("192.0.2.10", 8085))))
+        headers = hub._cmd_headers(dev, SimpleNamespace(secure=True, transport=SimpleNamespace(get_extra_info=lambda _k: ("192.0.2.10", 8085))))
         assert headers and headers["X-Yow-Cmd"] == "live"
         armed_at = hub._live_watch[MAT_A]["armed_at"]
         assert armed_at is not None
@@ -375,7 +375,7 @@ def test_live_link_on_the_same_network_still_reports_unreachable_but_not_a_netwo
         dev = hub.devices[MAT_A]
         dev.last_ip = "192.0.2.77"
         _watching(hub)
-        hub._cmd_headers(dev, SimpleNamespace(transport=SimpleNamespace(get_extra_info=lambda _k: ("192.0.2.10", 8085))))
+        hub._cmd_headers(dev, SimpleNamespace(secure=True, transport=SimpleNamespace(get_extra_info=lambda _k: ("192.0.2.10", 8085))))
         return hub.get_live_link(MAT_A, now=hub._live_watch[MAT_A]["armed_at"] + LIVE_NO_FRAMES_S + 1)
 
     link = asyncio.run(go())
@@ -387,7 +387,7 @@ def test_live_link_turns_streaming_once_a_frame_arrives_and_stalls_when_they_sto
         hub = _hub(tmp_path)
         dev = hub.devices[MAT_A]
         _watching(hub)
-        hub._cmd_headers(dev, SimpleNamespace(transport=SimpleNamespace(get_extra_info=lambda _k: ("192.0.2.10", 8085))))
+        hub._cmd_headers(dev, SimpleNamespace(secure=True, transport=SimpleNamespace(get_extra_info=lambda _k: ("192.0.2.10", 8085))))
         armed_at = hub._live_watch[MAT_A]["armed_at"]
         hub._calib_rx_meta[MAT_A] = {"last_rx_monotonic": armed_at + 3.0}
         return [
