@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import struct
 import time
+import uuid
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -266,7 +267,7 @@ def valid_epoch(value: Any) -> int:
 
 def _atomic_write(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp")
     try:
         with open(tmp, "wb") as fh:
             fh.write(data)
@@ -434,25 +435,68 @@ class SnoreClipStore:
         """Stored clips of one mat, oldest first (no retention is applied)."""
         return self._as_list(self._read_index(self.mat_dir(mac)))
 
+    def _sweep_unlisted(self, mdir: Path, entries: dict[int, dict[str, Any]], now: int) -> None:
+        """Delete what retention cannot see: past-retention ``<epoch>.wav`` files the index
+        cannot read (damaged or not a WAV) and temp files a crash left behind."""
+        cutoff = now - self.keep_seconds
+        try:
+            names = os.listdir(mdir)
+        except OSError:
+            return
+        for name in names:
+            m = _CLIP_FILE_RE.fullmatch(name)
+            epoch = int(m.group(1)) if m is not None else None
+            stray_clip = epoch is not None and epoch not in entries
+            stray_temp = name.startswith(".") and name.endswith(".tmp")
+            if not (stray_clip or stray_temp):
+                continue
+            path = mdir / name
+            try:
+                if not path.is_symlink() and not path.is_file():
+                    continue
+                if (stray_clip and epoch < cutoff) or path.lstat().st_mtime < cutoff:  # type: ignore[operator]
+                    path.unlink()
+            except OSError:
+                _LOGGER.warning("Could not delete a stray snoring clip file", exc_info=True)
+
     def purge_sync(self, mac: str, now: int | None = None) -> list[dict[str, Any]]:
-        """Apply retention to one mat and return what is left."""
+        """Apply retention to one mat and return what is left.
+
+        Retention also removes files the index cannot list, and a mat folder with nothing
+        left is removed whole (its index file too), so no audio outlives the week.
+        """
         now = int(time.time()) if now is None else int(now)
         mdir = self.mat_dir(mac)
         entries = self._read_index(mdir)
-        if self._apply_retention(mdir, entries, now) or entries:
+        self._apply_retention(mdir, entries, now)
+        self._sweep_unlisted(mdir, entries, now)
+        if entries:
             self._write_index(mdir, entries)
+        elif mdir.is_dir():
+            try:
+                (mdir / _INDEX_FILE).unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                _LOGGER.warning("Could not delete an empty snoring clip index", exc_info=True)
+            try:
+                mdir.rmdir()  # fails (and is ignored) while a file is still inside
+            except OSError:
+                pass
         return self._as_list(entries)
+
+    def folders_sync(self) -> list[str]:
+        """Every mat folder on disk (``mac without colons``), configured or not."""
+        try:
+            names = sorted(os.listdir(self.root_dir))
+        except OSError:
+            return []
+        return [n for n in names if _MAC_KEY_RE.fullmatch(n) and (self.root_dir / n).is_dir()]
 
     def load_all_sync(self, now: int | None = None) -> dict[str, list[dict[str, Any]]]:
         """Startup: apply retention to every mat folder; ``{mac without colons: clips}``."""
         out: dict[str, list[dict[str, Any]]] = {}
-        try:
-            names = sorted(os.listdir(self.root_dir))
-        except OSError:
-            return out
-        for name in names:
-            if not _MAC_KEY_RE.fullmatch(name) or not (self.root_dir / name).is_dir():
-                continue
+        for name in self.folders_sync():
             try:
                 out[name] = self.purge_sync(name, now)
             except OSError:

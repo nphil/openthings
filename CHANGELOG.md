@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **A damaged sleep archive now recovers the newest good copy.** Before, a damaged primary file brought back the previous save even when today's snapshot was newer, which could roll back a day of sleep history. Every save now has a revision number and loading picks the highest valid one.
+- **Audio settings can no longer come back on by accident.** If the archive can only be recovered from an older copy, the snoring microphone, snoring clips and debug streams load as off and you switch them on again. Hardware settings also remember when they were changed, so the newest choice wins between the archive and Home Assistant's own copy.
+- **Saving is serialized.** Two saves can no longer run at the same time, they write to uniquely named temp files, and each save works on a stable copy of the data. Leftover temp files from a crash are cleaned at start.
+- **Imported nights are kept.** Withings imports stored their numbers under names the sleep engine did not read, so an imported night showed zero stage minutes and one with only a total was deleted as empty. Imports now use the mat's own names, a night with only a total keeps that total (its stage scores are left out, not scored as zero), and nights saved the old way are converted at start.
+- **Restoring an OpenThings backup restores all of it.** It used to keep only the newest 60 nights and rebuild each from summary numbers, dropping minute events and activity ids. It now restores up to 365 nights as exported, refuses a file whose checksum does not match, and reports nights skipped because they overlap existing ones or fall beyond the 365-night limit.
+- **Snoring clips expire for removed mats and damaged files.** The hourly clean-up now covers every clip folder, including a mat you removed, deletes files it cannot read once they are older than 7 days, and removes empty folders.
+
 ## 0.10.18
 
 ### Added

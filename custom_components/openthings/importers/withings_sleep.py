@@ -22,13 +22,20 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from ..const import (
     DOMAIN,
+    MAX_STORED_NIGHTS,
     MODEL_WSM02,
     SIGNAL_DEVICE_UPDATE,
     find_registry_device,
     normalize_mac,
 )
-from ..sleep_engine import MinuteSample, NightSession, _derive_night_metrics
-from ..storage import EXPORT_FORMAT_ID
+from ..sleep_engine import (
+    IMPORTED_SCORE_KEY,
+    IMPORTED_TOTAL_KEY,
+    MinuteSample,
+    NightSession,
+    _derive_night_metrics,
+)
+from ..storage import EXPORT_FORMAT_ID, _canonical_json_bytes, _sha256_hex
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -139,32 +146,44 @@ class ImportedSleepNight:
     metrics: dict[str, float] = field(default_factory=dict)
     samples: dict[int, MinuteSample] = field(default_factory=dict)
     source: str = "import"
+    # A night restored from an OpenThings backup: it is put back as it was exported,
+    # not rebuilt from the flattened metrics above (those only feed Recorder statistics).
+    native: NightSession | None = None
 
     def to_night_session(self) -> NightSession:
-        """Convert normalized night into a SleepEngine NightSession."""
+        """Convert normalized night into a SleepEngine NightSession.
+
+        The summary uses the engine's own keys (see ``sleep_engine.IMPORTED_SCORE_KEY``):
+        stage and awake totals in seconds as ``sleep_light``, ``sleep_deep``, ``sleep_rem``
+        and ``awake``, ``rmssd``/``sdnn`` for HRV, the cloud's score as
+        ``imported_sleep_score`` and a night without a stage split keeps its total as
+        ``imported_total_sleep``.
+        """
+        if self.native is not None:
+            return NightSession.from_dict(self.native.to_dict())
         m = self.metrics
         act: dict[str, Any] = {
             "startdate": self.start_ts,
             "enddate": self.end_ts,
         }
         if "sleep_score" in m:
-            act["sleep_score"] = round(m["sleep_score"])
+            act[IMPORTED_SCORE_KEY] = round(m["sleep_score"])
         if "sleep_efficiency" in m:
             act["sleep_efficiency"] = round(m["sleep_efficiency"], 1)
         if "total_sleep_time" in m:
-            act["total_sleep_time"] = round(m["total_sleep_time"] * 60.0)
+            act[IMPORTED_TOTAL_KEY] = round(m["total_sleep_time"] * 60.0)
         if "time_in_bed" in m:
             act["total_timeinbed"] = round(m["time_in_bed"] * 60.0)
         elif self.end_ts > self.start_ts:
             act["total_timeinbed"] = int(self.end_ts - self.start_ts)
         if "light_sleep" in m:
-            act["lightsleepduration"] = round(m["light_sleep"] * 60.0)
+            act["sleep_light"] = round(m["light_sleep"] * 60.0)
         if "deep_sleep" in m:
-            act["deepsleepduration"] = round(m["deep_sleep"] * 60.0)
+            act["sleep_deep"] = round(m["deep_sleep"] * 60.0)
         if "rem_sleep" in m:
-            act["remsleepduration"] = round(m["rem_sleep"] * 60.0)
+            act["sleep_rem"] = round(m["rem_sleep"] * 60.0)
         if "awake_duration" in m:
-            act["wakeupduration"] = round(m["awake_duration"] * 60.0)
+            act["awake"] = round(m["awake_duration"] * 60.0)
         if "wakeup_count" in m:
             act["wakeupcount"] = round(m["wakeup_count"])
         if "time_to_sleep" in m:
@@ -188,9 +207,9 @@ class ImportedSleepNight:
         if "apnea_hypopnea_index" in m:
             act["apnea_hypopnea_index"] = round(m["apnea_hypopnea_index"], 1)
         if "hrv_rmssd" in m:
-            act["hrv_rmssd"] = round(m["hrv_rmssd"], 1)
+            act["rmssd"] = round(m["hrv_rmssd"], 1)
         if "hrv_sdnn" in m:
-            act["hrv_sdnn"] = round(m["hrv_sdnn"], 1)
+            act["sdnn"] = round(m["hrv_sdnn"], 1)
         if "movement_score" in m:
             act["mvt_score_avg"] = round(m["movement_score"], 1)
 
@@ -366,6 +385,8 @@ def _dedupe_and_build_nights(raw_nights: list[ImportedSleepNight]) -> list[Impor
             out
             and abs(out[-1].start_ts - night.start_ts) <= 45 * 60
             and abs(out[-1].end_ts - night.end_ts) <= 45 * 60
+            # Two nights of a native backup are two nights, never one night twice.
+            and (out[-1].native is None or night.native is None or out[-1].native.night_id == night.native.night_id)
         ):
             # Merge richer fields onto existing record
             prev = out[-1]
@@ -626,10 +647,20 @@ def _attach_raw_series_to_nights(
 
 
 def _parse_openthings_backup_json(raw_obj: dict[str, Any]) -> list[ImportedSleepNight]:
-    """Losslessly parse an OpenThings native sleep export JSON (`openthings_sleep_export_v1`)."""
+    """Losslessly parse an OpenThings native sleep export JSON (`openthings_sleep_export_v1`).
+
+    The export's checksum must match its nights, or the whole file is refused (a damaged
+    or edited backup must not replace history). Every night keeps its own ``NightSession``
+    so the restore puts back exactly what was exported.
+    """
     raw_nights = raw_obj.get("nights")
     if not isinstance(raw_nights, list):
         return []
+    expected = str(raw_obj.get("sha256") or "").strip().lower()
+    if not expected:
+        raise ValueError("The OpenThings backup has no checksum, so it cannot be verified")
+    if expected != _sha256_hex(_canonical_json_bytes(raw_nights)):
+        raise ValueError("The OpenThings backup does not match its checksum (damaged or edited); nothing was imported")
     out: list[ImportedSleepNight] = []
     for item in raw_nights:
         if not isinstance(item, dict) or not item.get("start_ts"):
@@ -683,6 +714,7 @@ def _parse_openthings_backup_json(raw_obj: dict[str, Any]) -> list[ImportedSleep
                 metrics=metrics,
                 samples=ns.samples,
                 source="openthings_json",
+                native=ns,
             )
         )
     return out
@@ -943,6 +975,8 @@ async def async_apply_imported_sleep(
         "device_name": dev.name,
         "nights_found": len(deduped_nights),
         "nights_merged": 0,
+        "nights_skipped_existing": 0,
+        "nights_beyond_retention": max(0, len(deduped_nights) - MAX_STORED_NIGHTS),
         "statistics_planned": total_stat_points,
         "statistics_written": 0,
         "entities_matched": sorted(matched_entities.values()),
@@ -957,13 +991,34 @@ async def async_apply_imported_sleep(
         return result
 
     if import_to_card and deduped_nights:
-        sessions = [n.to_night_session() for n in deduped_nights[-60:]]
-        merged = dev.engine.merge_imported_nights(
+        engine = dev.engine
+        # The card keeps MAX_STORED_NIGHTS nights per mat: take the newest that fit.
+        kept = deduped_nights[-MAX_STORED_NIGHTS:]
+        sessions = [n.to_night_session() for n in kept]
+        existing = list(engine.nights.values())
+        existing_ids = {id(n) for n in existing}
+        merged = engine.merge_imported_nights(
             sessions,
             overwrite_existing=overwrite_existing,
         )
-        result["nights_merged"] = merged
-        if merged > 0:
+        added = [n for n in engine.nights.values() if id(n) not in existing_ids]
+        activity_ids = [n.activity_id for n in added if n.activity_id is not None]
+        if activity_ids:
+            engine._next_activity_id = max(engine._next_activity_id, max(activity_ids) + 1)
+        result["nights_merged"] = len(added)
+        result["nights_skipped_existing"] = len(sessions) - merged
+        result["nights_beyond_retention"] = len(deduped_nights) - len(kept) + (merged - len(added))
+        if result["nights_skipped_existing"]:
+            warnings.append(
+                f"{result['nights_skipped_existing']} night(s) were not added because they overlap nights "
+                "already on the card (turn on overwrite to replace them)."
+            )
+        if result["nights_beyond_retention"]:
+            warnings.append(
+                f"{result['nights_beyond_retention']} night(s) were left out because the card keeps "
+                f"only the newest {MAX_STORED_NIGHTS} nights."
+            )
+        if added:
             hub._schedule_save()
             hub._notify_update(norm_mac)
 
