@@ -1,9 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
+
+### Before you update
+- **Each mat logs in again once** after the restart, by itself. Sessions saved by 0.10.19 and before are not carried over.
+- **The live view, Wi-Fi changes and Bluetooth key changes need the mat's encrypted connection.** A mat that checks in over plain HTTP keeps everything else; the card and the support report say which connection each mat uses.
+- **Hydration is now a sensor in kg** (`Hydration mass`). The old percent entity is removed; update any dashboard or automation that used it.
+- **`openthings.stage_wifi_ota` with a `firmware_path` needs `sha256`**, and firmware you upload lives in `openthings_firmware/custom/` (pass `custom/<name>`).
+- **The recommended firmware is unchanged (`105`).** Builds `106` to `116` and the test build `119` are only installed when you choose them.
 
 ### Security
-- **Ended sessions stay ended; sessions have provenance.** Session ids carry an HMAC tag made with a key saved in the hub's storage. A mat's `delete` and a session dropped for newer ones are saved as ended, and no crash recovery brings them back (before, a recovery path could, and it also depended on the mat's address). A header-only binary `/maint` upload that is the first request after a restart is recognised too. Sessions stored by 0.10.18 and before are not imported (the log says how many); each mat logs in again once by itself.
+- **Ended sessions stay ended; sessions have provenance.** Session ids carry an HMAC tag made with a key saved in the hub's storage. A mat's `delete` and a session dropped for newer ones are saved as ended, and no crash recovery brings them back (before, a recovery path could, and it also depended on the mat's address). A header-only binary `/maint` upload that is the first request after a restart is recognised too. Sessions stored by 0.10.19 and before are not imported (the log says how many); each mat logs in again once by itself.
 - **Device keys stay out of logs and reprs.** The device record no longer prints its secret or live key.
 - **Firmware download secrets stay out of the log.** The staging, offer and transfer lines show a 4-character id instead of the download token or an address containing it.
 - **`openthings.stage_wifi_ota` with a `firmware_path` now always needs `sha256`.** Without a file name the recommended or local image is still staged as before (a shipped build's digest is known to the hub).

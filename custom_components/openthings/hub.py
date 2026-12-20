@@ -2290,7 +2290,7 @@ class OpenThingsHub:
 
         Version 2 carries the hub's session key (so ids issued but not yet saved at a crash can
         still be told from invented ones), the live ids and the revoked ones. A store from
-        0.10.18 or earlier has a bare `sessions` map without any of that; it is not carried over:
+        0.10.19 or earlier has a bare `sessions` map without any of that; it is not carried over:
         those mats are asked to log in again once, which they do by themselves.
         """
         state = data.get("session_state")
