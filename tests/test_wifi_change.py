@@ -832,3 +832,18 @@ def test_the_connect_step_gets_the_freshness_limit(monkeypatch: pytest.MonkeyPat
             )
         )
     assert seen == {"wait": 120, "source": "P", "min_seen_time": 123.0}
+
+
+def test_join_report_keeps_the_mats_codes_and_never_the_network_or_password() -> None:
+    res = {
+        "ok": False, "saved": False, "error_code": "wifi_hub_unreachable",
+        "message": "Connected to Wi-Fi (10.0.0.9), but Home Assistant hub probe failed",
+        "wifi_rc": 0, "dhcp_rc": 0, "dns_rc": 0, "ip": "10.0.0.9", "probe_rc": 3, "ws_rc": 0,
+        "http_status": -1, "ssid": "SecretNet", "password": "hunter22", "owner_updated": True,
+    }
+    report = wifi_change.join_report(res)
+    assert report == {
+        "wifi_rc": 0, "dhcp_rc": 0, "dns_rc": 0, "ip": "10.0.0.9", "probe_rc": 3, "ws_rc": 0,
+        "http_status": -1, "owner_updated": True,
+    }
+    assert "SecretNet" not in repr(report) and "hunter22" not in repr(report)
