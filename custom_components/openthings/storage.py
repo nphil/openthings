@@ -12,9 +12,10 @@ import logging
 import os
 from pathlib import Path
 import re
-import shutil
+import threading
 import time
 from typing import Any
+import uuid
 import zipfile
 
 from .const import SLEEP_STAGE_MAP
@@ -39,7 +40,8 @@ def _sha256_hex(data: bytes) -> str:
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     """Write bytes atomically via same-directory temp file + fsync + os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    # Unique per call: two writers of the same target never share a temp file.
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp")
     try:
         with open(tmp_path, "wb") as fh:
             fh.write(data)
@@ -55,13 +57,18 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
         raise
 
 
-def encode_envelope_gz(payload: dict[str, Any]) -> tuple[bytes, str]:
-    """Wrap payload with SHA-256 checksum and gzip-compress it."""
+def encode_envelope_gz(payload: dict[str, Any], revision: int = 0) -> tuple[bytes, str]:
+    """Wrap payload with SHA-256 checksum and gzip-compress it.
+
+    ``revision`` is the archive's own write counter (see ``RedundantSleepStore``); loading
+    uses it, not the file name or the clock, to tell which valid copy is the newest.
+    """
     payload_bytes = _canonical_json_bytes(payload)
     digest = _sha256_hex(payload_bytes)
     envelope = {
         "schema_version": ARCHIVE_SCHEMA_VERSION,
         "saved_at": int(time.time()),
+        "revision": int(revision),
         "sha256": digest,
         "payload": payload,
     }
@@ -87,6 +94,7 @@ def decode_envelope_gz(raw_gz: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
     meta = {
         "schema_version": int(envelope.get("schema_version", 1)),
         "saved_at": int(envelope.get("saved_at", 0)),
+        "revision": int(envelope.get("revision", 0) or 0),
         "sha256": actual_hash,
     }
     return payload, meta
@@ -99,6 +107,10 @@ class RedundantSleepStore:
       - ``hub_state.json.gz``            Primary archive
       - ``hub_state.bak1.json.gz``       Previous verified-good backup mirror
       - ``snapshots/YYYY-MM-DD.json.gz`` Rolling daily backups (last 7 days)
+
+    Every write carries a ``revision`` that rises by one; loading takes the valid copy with
+    the highest revision (saved time breaks ties), so a stale backup never beats a newer
+    snapshot. Writers are serialized by a lock, whichever thread calls ``save_sync``.
     """
 
     def __init__(self, root_dir: Path) -> None:
@@ -109,28 +121,57 @@ class RedundantSleepStore:
         self.last_sha256: str = ""
         self.last_saved_at: int = 0
         self.last_loaded_source: str = ""
+        self.last_revision: int = 0
+        # True when the copy loaded is not the primary file: the newest state may be lost,
+        # so what only the newest state could have said (a revoked consent) is unknown.
+        self.last_load_ambiguous: bool = False
+        self._lock = threading.Lock()
+
+    def _sweep_temp_files(self) -> None:
+        """Delete archive temp files a crash left behind (called at startup, before any writer)."""
+        for folder in (self.root_dir, self.snapshots_dir):
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for name in names:
+                if (name.startswith(".hub_state") or name.startswith(".20")) and name.endswith(".tmp"):
+                    try:
+                        (folder / name).unlink()
+                    except OSError:
+                        pass
 
     def save_sync(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Atomically save compressed archive, rotate verified backup, and update daily snapshot."""
-        self.root_dir.mkdir(parents=True, exist_ok=True)
-        gz_bytes, digest = encode_envelope_gz(payload)
+        with self._lock:
+            return self._save_locked(payload)
 
-        # Rotate existing primary -> bak1 ONLY if existing primary passes integrity check
+    def _save_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+
+        old_bytes: bytes | None = None
+        old_meta: dict[str, Any] | None = None
         if self.primary_path.exists():
             try:
                 old_bytes = self.primary_path.read_bytes()
                 _, old_meta = decode_envelope_gz(old_bytes)
-                if old_meta.get("sha256") != digest:
-                    _atomic_write_bytes(self.backup_path, old_bytes)
             except Exception as err:  # noqa: BLE001
+                old_bytes = None
                 _LOGGER.warning(
                     "Skipping backup rotation because existing primary archive was unreadable: %s",
                     err,
                 )
+        revision = max(self.last_revision, int((old_meta or {}).get("revision", 0))) + 1
+        gz_bytes, digest = encode_envelope_gz(payload, revision)
+
+        # Rotate existing primary -> bak1 ONLY if existing primary passes integrity check
+        if old_bytes is not None and old_meta is not None and old_meta.get("sha256") != digest:
+            _atomic_write_bytes(self.backup_path, old_bytes)
 
         _atomic_write_bytes(self.primary_path, gz_bytes)
         self.last_sha256 = digest
         self.last_saved_at = int(time.time())
+        self.last_revision = revision
 
         # Rolling daily snapshot (at most one write per UTC day, or overwrite today's snapshot)
         try:
@@ -151,7 +192,16 @@ class RedundantSleepStore:
         return self.status_sync()
 
     def load_sync(self) -> tuple[dict[str, Any] | None, str]:
-        """Load the newest integrity-verified archive across primary, bak1, and daily snapshots."""
+        """Load the newest integrity-verified archive across primary, bak1, and daily snapshots.
+
+        "Newest" is the highest saved revision (saved time breaks ties, primary wins a
+        full tie). ``last_load_ambiguous`` says whether the winner is not the primary file.
+        """
+        with self._lock:
+            return self._load_locked()
+
+    def _load_locked(self) -> tuple[dict[str, Any] | None, str]:
+        self._sweep_temp_files()
         candidates: list[tuple[str, Path]] = [
             ("primary", self.primary_path),
             ("backup", self.backup_path),
@@ -160,33 +210,43 @@ class RedundantSleepStore:
             for snap_path in sorted(self.snapshots_dir.glob("*.json.gz"), reverse=True):
                 candidates.append((f"snapshot:{snap_path.stem}", snap_path))
 
+        best: tuple[tuple[int, int], str, Path, bytes, dict[str, Any], dict[str, Any]] | None = None
         for label, path in candidates:
             if not path.exists():
                 continue
             try:
                 raw = path.read_bytes()
                 payload, meta = decode_envelope_gz(raw)
-                self.last_sha256 = meta["sha256"]
-                self.last_saved_at = meta["saved_at"]
-                self.last_loaded_source = label
-                if label != "primary":
-                    _LOGGER.warning(
-                        "Recovered OpenThings sleep archive from %s (%s); repairing primary copy",
-                        label,
-                        path.name,
-                    )
-                    try:
-                        _atomic_write_bytes(self.primary_path, raw)
-                    except OSError:
-                        pass
-                return payload, label
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning(
                     "OpenThings archive candidate %s failed integrity check (%s); trying next copy",
                     path.name,
                     err,
                 )
-        return None, ""
+                continue
+            key = (meta["revision"], meta["saved_at"])
+            if best is None or key > best[0]:
+                best = (key, label, path, raw, payload, meta)
+        if best is None:
+            return None, ""
+
+        _key, label, path, raw, payload, meta = best
+        self.last_sha256 = meta["sha256"]
+        self.last_saved_at = meta["saved_at"]
+        self.last_revision = meta["revision"]
+        self.last_loaded_source = label
+        self.last_load_ambiguous = label != "primary"
+        if label != "primary":
+            _LOGGER.warning(
+                "Recovered OpenThings sleep archive from %s (%s); repairing primary copy",
+                label,
+                path.name,
+            )
+            try:
+                _atomic_write_bytes(self.primary_path, raw)
+            except OSError:
+                pass
+        return payload, label
 
     def status_sync(self) -> dict[str, Any]:
         """Return lightweight storage health metrics for UI display."""
@@ -200,6 +260,7 @@ class RedundantSleepStore:
             "checksum_short": self.last_sha256[:10] if self.last_sha256 else "",
             "last_saved_at": self.last_saved_at,
             "loaded_from": self.last_loaded_source or "primary",
+            "revision": self.last_revision,
         }
 
 

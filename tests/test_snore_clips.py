@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import math
+import os
 import struct
 import sys
 import time
@@ -385,6 +386,47 @@ def test_a_clip_stored_before_levels_were_kept_gets_its_level_on_the_next_read(t
     assert (item["peak"], item["rms"], item["clipped_pct"]) == (fresh["peak"], fresh["rms"], 0)
     assert "shift" not in item, "the shift is only known from the upload"
     assert json.loads(index.read_text())["clips"][str(NOW - 100)]["peak"] == fresh["peak"]
+
+
+def test_retention_removes_files_the_index_cannot_list_and_empty_folders(tmp_path: Path) -> None:
+    store = SnoreClipStore(tmp_path)
+    old = NOW - 7 * DAY - 10
+    folder = tmp_path / "aabbccddee66"
+    assert store.ingest_sync(MAC_A, make_body(old, 1), old + 60)["stored"]
+    # Audio the store cannot decode is still audio: it must not outlive the week either.
+    (folder / f"{old - 5}.wav").write_bytes(b"not a wav at all")
+    fresh_junk = folder / f"{NOW - 60}.wav"
+    fresh_junk.write_bytes(b"not a wav either")
+    os.utime(fresh_junk, (NOW - 60, NOW - 60))
+    (folder / ".crashed.wav.1.tmp").write_bytes(b"half")
+    os.utime(folder / ".crashed.wav.1.tmp", (old, old))
+    assert store.purge_sync(MAC_A, NOW) == []
+    assert sorted(p.name for p in folder.iterdir()) == [fresh_junk.name], "only the recent file is left"
+    # Once that one has aged out too, the folder and its index go away completely.
+    assert store.purge_sync(MAC_A, NOW + 8 * DAY) == []
+    assert not folder.exists()
+    assert store.folders_sync() == []
+
+
+def test_hourly_pass_also_expires_the_clips_of_a_mat_that_is_no_longer_configured(tmp_path: Path) -> None:
+    async def _run() -> None:
+        hub = _bare_hub(tmp_path)
+        gone = "aa:bb:cc:dd:ee:99"
+        old = int(time.time()) - 8 * DAY
+        store = hub._clip_store
+        store.ingest_sync(gone, make_body(old, 1), old + 60)
+        (store.root_dir / "aabbccddee99" / f"{old - 1}.wav").write_bytes(b"damaged")
+        await _put_clip(hub, MAC_A, int(time.time()) - 600)
+        assert sorted(store.folders_sync()) == ["aabbccddee66", "aabbccddee99"]
+
+        hub._clip_purge_at = -10**9
+        await hub._purge_snore_clips_if_due()
+
+        assert store.folders_sync() == ["aabbccddee66"], "the removed mat's folder is gone"
+        assert len(hub._clip_index[MAC_A]) == 1, "a configured mat keeps its fresh clip"
+        assert "aa:bb:cc:dd:ee:99" not in hub._clip_index
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

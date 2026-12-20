@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import io
 import json
@@ -292,6 +293,40 @@ def _decode_samples_columnar(col: dict[str, Any]) -> dict[int, MinuteSample]:
     return samples
 
 
+# One representation for a night's summary, whoever wrote it (mat firmware, Withings
+# cloud, a Withings export, a native backup). The firmware totals are `activity_summary`
+# seconds: sleep_light, sleep_deep, sleep_rem, awake, rmssd, sdnn. Imports add two keys the
+# mat never sends: the cloud's own score and, for a night that has no stage split, the
+# total time asleep in seconds.
+IMPORTED_SCORE_KEY = "imported_sleep_score"
+IMPORTED_TOTAL_KEY = "imported_total_sleep"
+# Names 0.10.18 and older imports stored in `activity_summary` -> canonical name.
+_LEGACY_IMPORT_SUMMARY_KEYS: dict[str, str] = {
+    "lightsleepduration": "sleep_light",
+    "deepsleepduration": "sleep_deep",
+    "remsleepduration": "sleep_rem",
+    "wakeupduration": "awake",
+    "sleep_score": IMPORTED_SCORE_KEY,
+    "hrv_rmssd": "rmssd",
+    "hrv_sdnn": "sdnn",
+    "total_sleep_time": IMPORTED_TOTAL_KEY,
+}
+# Only those imports wrote one of these into the summary (the mat keeps such names in
+# `night_events`), so their presence marks a night to migrate.
+_LEGACY_IMPORT_SIGNATURE = ("lightsleepduration", "deepsleepduration", "remsleepduration", "total_sleep_time", "sleep_score")
+
+
+def migrate_imported_summary(summary: dict[str, Any]) -> bool:
+    """Rename a stored import's old summary keys to the canonical ones, in place."""
+    if not any(k in summary for k in _LEGACY_IMPORT_SIGNATURE):
+        return False
+    for old, new in _LEGACY_IMPORT_SUMMARY_KEYS.items():
+        if old in summary:
+            value = summary.pop(old)
+            summary.setdefault(new, value)
+    return True
+
+
 @dataclass
 class NightSession:
     """One sleep session containing minute epochs and activity summaries."""
@@ -309,6 +344,8 @@ class NightSession:
     recovery_score: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        """A stable snapshot: nothing in it is shared with the live session, so another
+        thread can serialize it while the engine keeps changing."""
         return {
             "night_id": self.night_id,
             "start_ts": self.start_ts,
@@ -317,10 +354,10 @@ class NightSession:
             "completed": self.completed,
             "activity_id": self.activity_id,
             "samples_col": _encode_samples_columnar(self.samples),
-            "activity_summary": self.activity_summary,
-            "night_events": self.night_events,
-            "withings_score": self.withings_score,
-            "recovery_score": self.recovery_score,
+            "activity_summary": copy.deepcopy(self.activity_summary),
+            "night_events": copy.deepcopy(self.night_events),
+            "withings_score": copy.deepcopy(self.withings_score),
+            "recovery_score": copy.deepcopy(self.recovery_score),
         }
 
     @classmethod
@@ -333,6 +370,8 @@ class NightSession:
             for item in raw.get("samples", []):
                 sample = MinuteSample.from_compact_dict(item)
                 samples[sample.t] = sample
+        activity_summary = dict(raw.get("activity_summary") or {})
+        migrate_imported_summary(activity_summary)
         return cls(
             night_id=str(raw["night_id"]),
             start_ts=int(raw["start_ts"]),
@@ -341,7 +380,7 @@ class NightSession:
             completed=bool(raw.get("completed", False)),
             activity_id=_opt_int(raw.get("activity_id")),
             samples=samples,
-            activity_summary=dict(raw.get("activity_summary") or {}),
+            activity_summary=activity_summary,
             night_events=dict(raw.get("night_events") or {}),
             withings_score=dict(raw.get("withings_score") or {}),
             recovery_score=dict(raw.get("recovery_score") or {}),
@@ -598,6 +637,14 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         rem_s = sum(1 for s in asleep_samples if s.stage == 3) * 60
 
     total_sleep_s = light_s + deep_s + rem_s
+    # A cloud summary can carry only the total time asleep. With no stage split from
+    # either the summary or minute samples, that total is the night's sleep, and the
+    # stages stay unknown (0 here, flagged below) instead of being guessed.
+    stages_unknown = False
+    imported_total_s = _opt_int(summary.get(IMPORTED_TOTAL_KEY))
+    if total_sleep_s == 0 and imported_total_s is not None and imported_total_s > 0:
+        total_sleep_s = imported_total_s
+        stages_unknown = True
     span_s = max(0, night.end_ts - night.start_ts)
     derived_bed_s = len(in_bed_samples) * 60
     # Use raw wall-clock span only when no minute-level occupied samples exist, or
@@ -761,6 +808,7 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
 
     return {
         "total_sleep_s": total_sleep_s,
+        "stages_unknown": stages_unknown,
         "time_in_bed_s": time_in_bed_s,
         "sleep_start_ts": sleep_start_ts,
         "sleep_end_ts": sleep_end_ts,
@@ -845,7 +893,10 @@ def compute_withings_score(
     else:
         duration_p = 25.0 + ((total_min - 120.0) / 330.0) * 75.0
 
-    if m["total_sleep_s"] > 0:
+    depth_p: float | None
+    if m["stages_unknown"]:
+        depth_p = None  # no stage split to judge: left out of the score, not scored as 0
+    elif m["total_sleep_s"] > 0:
         restorative_pct = ((m["deep_s"] + m["rem_s"]) / m["total_sleep_s"]) * 100.0
         depth_p = _clamp((restorative_pct / 40.0) * 100.0)
     else:
@@ -874,15 +925,17 @@ def compute_withings_score(
     ttw_min = (m["duration_to_wakeup_s"] or 0) / 60.0
     ttw_p = 100.0 if ttw_min <= 15.0 else _clamp(100.0 - (ttw_min - 15.0) * 2.0)
 
-    weighted = (
-        duration_p * 0.35
-        + depth_p * 0.25
-        + regularity_p * 0.15
-        + inter_p * 0.10
-        + tts_p * 0.075
-        + ttw_p * 0.075
-    )
-    imported_score = _opt_int(night.activity_summary.get("imported_sleep_score"))
+    weights = [
+        (duration_p, 0.35),
+        (depth_p, 0.25),
+        (regularity_p, 0.15),
+        (inter_p, 0.10),
+        (tts_p, 0.075),
+        (ttw_p, 0.075),
+    ]
+    scored = [(v, w) for v, w in weights if v is not None]
+    weighted = sum(v * w for v, w in scored) / sum(w for _v, w in scored)
+    imported_score = _opt_int(night.activity_summary.get(IMPORTED_SCORE_KEY))
     score: int | None = (
         int(_clamp(float(imported_score)))
         if imported_score is not None and imported_score > 0
@@ -893,16 +946,17 @@ def compute_withings_score(
         )
     )
 
+    pillars = {
+        "duration": round(duration_p, 1),
+        "depth": None if depth_p is None else round(depth_p, 1),
+        "regularity": round(regularity_p, 1),
+        "interruptions": round(inter_p, 1),
+        "time_to_sleep": round(tts_p, 1),
+        "time_to_wakeup": round(ttw_p, 1),
+    }
     return {
         "score": score,
-        "pillars": {
-            "duration": round(duration_p, 1),
-            "depth": round(depth_p, 1),
-            "regularity": round(regularity_p, 1),
-            "interruptions": round(inter_p, 1),
-            "time_to_sleep": round(tts_p, 1),
-            "time_to_wakeup": round(ttw_p, 1),
-        },
+        "pillars": {k: v for k, v in pillars.items() if v is not None},
         "metrics": m,
     }
 
@@ -912,7 +966,10 @@ def compute_recovery_score(night: NightSession) -> dict[str, Any]:
     m = _derive_night_metrics(night)
     insights: list[str] = []
 
-    if m["total_sleep_s"] > 0:
+    arch_p: float | None
+    if m["stages_unknown"]:
+        arch_p = None  # no stage split: left out of the score, not scored as 0
+    elif m["total_sleep_s"] > 0:
         deep_pct = (m["deep_s"] / m["total_sleep_s"]) * 100.0
         rem_pct = (m["rem_s"] / m["total_sleep_s"]) * 100.0
         eff = m["efficiency"] if m["efficiency"] is not None else 85.0
@@ -975,28 +1032,28 @@ def compute_recovery_score(night: NightSession) -> dict[str, Any]:
     )
     rest_p = _clamp(100.0 - max(0.0, mvt - 15.0) * 0.9 - waso_pct * 1.8)
 
-    weighted = (
-        arch_p * 0.30
-        + hrv_p * 0.25
-        + dip_p * 0.20
-        + breath_p * 0.15
-        + rest_p * 0.10
-    )
+    scored = [
+        (v, w)
+        for v, w in ((arch_p, 0.30), (hrv_p, 0.25), (dip_p, 0.20), (breath_p, 0.15), (rest_p, 0.10))
+        if v is not None
+    ]
+    weighted = sum(v * w for v, w in scored) / sum(w for _v, w in scored)
     score: int | None = (
         int(round(_clamp(weighted)))
         if m["in_bed_minutes"] > 0 or m["total_sleep_s"] > 0
         else None
     )
 
+    pillars = {
+        "architecture": None if arch_p is None else round(arch_p, 1),
+        "hrv_recovery": round(hrv_p, 1),
+        "cardiac_dip": round(dip_p, 1),
+        "breathing_acoustics": round(breath_p, 1),
+        "restfulness": round(rest_p, 1),
+    }
     return {
         "score": score,
-        "pillars": {
-            "architecture": round(arch_p, 1),
-            "hrv_recovery": round(hrv_p, 1),
-            "cardiac_dip": round(dip_p, 1),
-            "breathing_acoustics": round(breath_p, 1),
-            "restfulness": round(rest_p, 1),
-        },
+        "pillars": {k: v for k, v in pillars.items() if v is not None},
         "insights": insights[:4],
     }
 
@@ -1052,7 +1109,7 @@ class SleepEngine:
             return True
         if any(
             (_opt_int(night.activity_summary.get(k)) or 0) > 0
-            for k in ("sleep_light", "sleep_deep", "sleep_rem", "awake", "imported_sleep_score")
+            for k in ("sleep_light", "sleep_deep", "sleep_rem", "awake", IMPORTED_SCORE_KEY, IMPORTED_TOTAL_KEY)
         ):
             return True
         if any(
@@ -1069,7 +1126,7 @@ class SleepEngine:
             return True
         if any(
             (_opt_int(night.activity_summary.get(k)) or 0) > 0
-            for k in ("sleep_light", "sleep_deep", "sleep_rem", "imported_sleep_score")
+            for k in ("sleep_light", "sleep_deep", "sleep_rem", IMPORTED_SCORE_KEY, IMPORTED_TOTAL_KEY)
         ):
             return True
         if any(
