@@ -92,3 +92,12 @@ def test_out_of_bed_mat_reports_no_live_vitals() -> None:
     assert snap["in_bed"] is False
     assert snap["heart_rate"] is None and snap["respiratory_rate"] is None
     assert snap["average_heart_rate"] is not None  # last night's figures stay, labelled as averages
+
+
+def test_a_remembered_sensor_value_is_not_shown_for_a_mat_that_never_checked_in() -> None:
+    hub = _hub()
+    assert hub.devices[MAC].last_seen <= 0
+    for key, remembered in (("heart_rate", "62"), ("sleep_stage", "deep"), ("bed_state", "in_bed")):
+        sensor = _sensor(hub, key)
+        sensor._restored_state = remembered  # what Home Assistant remembered from before the restart
+        assert sensor.native_value is None, key

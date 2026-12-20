@@ -6,6 +6,8 @@ Sleep minutes that dual-mat fusion guessed (partner hid your heartbeat; sleep in
 
 **A mat that is not reporting.** A mat that stopped reporting shows "Offline, last seen ... ago" and one that has never reported shows "Not seen yet", in the header and under the sleeper's name. Neither shows a bed state, heart rate, breathing rate or pressure, and the Placement drawer shows "--" instead of numbers; "No empty-bed reference yet" appears until the mat has recorded an empty bed.
 
+**Live view ended.** The live calibration view runs for a limited time. When the hub ends it, the status reads "Live view ended" with a "Start again" button, and the old frame is cleared.
+
 **Switching nights and beds.** Replies that arrive late for a night or mat you already left are ignored, so the chart never shows another night's data; while the right night loads the chart says "Loading this night...". The year of older nights loads in the background and only again when an older night changes.
 
 **Timeline charts.** Everything on the timeline sits at its real time of night. A stretch where the mat sent nothing is left empty and the heart, breathing and HRV lines break there; hovering a gap reads "No data". The Snoring tab keeps three things apart: detected snoring (amber), the microphone sound level (a grey line, which can be high without any snoring) and minutes with no data (faint ticks). The readout says "Snoring detected", "No snoring detected" or "Snoring: no data".

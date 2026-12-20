@@ -564,6 +564,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._calibMeta = {
       connected: false,
       streamActive: false,
+      ended: "",
       supportsLive: true,
       fwVersion: null,
       rttMs: null,
@@ -1490,6 +1491,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._calibMeta = {
       connected: false,
       streamActive: false,
+      ended: "",
       supportsLive,
       fwVersion: fw,
       rttMs: null,
@@ -1553,6 +1555,13 @@ export class OpenThingsSleepCard extends HTMLElement {
     }
   }
 
+  _restartCalibStream() {
+    if (!this._studioOpen || !this._studioMac) return;
+    this._calibMeta.error = "";
+    this._startCalibStream(this._studioMac);
+    this._render();
+  }
+
   _stopCalibStream() {
     this._calibSubToken += 1;
     this._calibSubId = 0;
@@ -1570,6 +1579,7 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   async _startCalibStream(mac) {
     this._stopCalibStream();
+    this._calibMeta.ended = "";
     if (!this._hass?.connection?.subscribeMessage || !mac) return;
     const token = ++this._calibSubToken;
     try {
@@ -1600,6 +1610,26 @@ export class OpenThingsSleepCard extends HTMLElement {
 
   _onCalibEvent(ev) {
     if (!ev || !this._studioOpen) return;
+    if (ev.event === "ended") {
+      // The hub ends every live stream after its time limit (and when the mat or hub goes away).
+      // Say so, instead of leaving the last frame on screen as if it were live.
+      this._calibMeta.ended = ev.reason || "ended";
+      this._calibMeta.connected = false;
+      this._calibMeta.streamActive = false;
+      this._calibSubId = 0;
+      this._calibUnsub = null;
+      this._calibLatest = null;
+      if (this._calibSpot.recording) {
+        this._calibSpot.recording = false;
+        if (this._calibRecTimer) {
+          window.clearInterval(this._calibRecTimer);
+          this._calibRecTimer = null;
+        }
+        this._calibMeta.error = "The live view ended during the recording; nothing was scored.";
+      }
+      this._render();
+      return;
+    }
     if (ev.event === "status") {
       this._calibMeta.connected = true;
       this._calibSubId = Number(ev.subscription_id || 0);
@@ -1688,6 +1718,9 @@ export class OpenThingsSleepCard extends HTMLElement {
       if (!m.supportsLive) {
         cls += "tone-warn";
         label = `fw ${m.fwVersion ?? "--"} Snapshot`;
+      } else if (m.ended) {
+        cls += "tone-warn";
+        label = "Live view ended";
       } else if (m.streamActive && f) {
         cls += "tone-ok";
         const rttStr = m.rttMs !== null && m.rttMs !== undefined ? ` · ${Math.round(m.rttMs)} ms` : "";
@@ -4710,6 +4743,7 @@ export class OpenThingsSleepCard extends HTMLElement {
                    </div>`
                 : ""
             }
+            ${m.ended ? `<div class="ot-alert-mini" data-st-ended>Live view ended${m.ended === "time_limit" ? " after its time limit" : ""}. <button type="button" class="ot-btn ot-btn-soft" data-action="st-restart-live">Start again</button></div>` : ""}
             ${m.error ? `<div class="ot-alert-mini ot-err-txt">${esc(m.error)}</div>` : ""}
             ${m.notice ? `<div class="ot-alert-mini ot-ok-txt">${esc(m.notice)}</div>` : ""}
 
@@ -5027,6 +5061,9 @@ export class OpenThingsSleepCard extends HTMLElement {
     });
     root.querySelector('[data-action="st-rearm"]')?.addEventListener("click", () => {
       this._rearmStudioHttp();
+    });
+    root.querySelector('[data-action="st-restart-live"]')?.addEventListener("click", () => {
+      this._restartCalibStream();
     });
 
     root.querySelectorAll("[data-select-bed]").forEach((btn) => {
