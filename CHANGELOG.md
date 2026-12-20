@@ -12,6 +12,8 @@
 - **Each mat's connection is visible.** `openthings/list_devices` and the diagnostics carry `last_secure` (true for TLS, false for plain HTTP, null before the first check-in), the support report's mat line says `connection TLS`, `plain HTTP` or `unknown`, and the "Session opened" log line ends in `tls=yes` or `tls=no`.
 
 ### Fixed
+
+- **A firmware offer held for an occupied bed is not lost.** The mat is asked once to reopen its session; if that was used up before someone got into bed, or the offer was handed back by a refused download, the request is made again when the bed is empty, so the offer reaches the mat before the staged update expires.
 - **A firmware download in progress is not cut off at the expiry.** The 60 s tick and the download itself now use one rule: a staged update older than 2 hours expires only when no part has been served in the last 10 minutes. Before, a transfer that began just before the deadline could get a 404 from the download while the tick would have left it alone.
 - **"Wake instantly" is offered only to builds that can be woken.** The check compared only a lower bound, so the vendor image (version 6201) counted; it now uses the same gate as the other features.
 - **Restoring a backup keeps a night and its nap apart.** A restore used to treat sessions within 45 minutes of each other as the same night, so a nap 37 minutes after a night could be skipped or could replace the night just restored. A backup's sessions now conflict only with nights that were on the mat before the restore, and come back as they were (also with "overwrite").
