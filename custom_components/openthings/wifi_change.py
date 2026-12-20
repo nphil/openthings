@@ -23,7 +23,7 @@ from .ble_ota import (
 from .calibration import OP_BLE_WAKE, OP_CHECKIN
 from .const import BLE_UDP_WAKE_MIN_FIRMWARE, DOMAIN, MODEL_WSM02, normalize_mac
 from .onboarding import _format_owner_host, classify_onboarding_error
-from .wifi_remote import MOVED_STATE, PENDING, WifiRemoteError, supports_wifi_remote
+from .wifi_remote import MOVED_STATE, PENDING, PENDING_KEY, RECENT_RESULT_S, WifiRemoteError, supports_wifi_remote
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -360,10 +360,12 @@ def _ago(then: float | None) -> str:
 
 def _where_it_stopped(job: WifiChangeJob) -> str:
     """The last step that was confirmed, in plain words (no network name, no password)."""
-    if not job.offers:
+    if not job.delivered:
         why = {"bed_occupied": "the bed was occupied", "no_admin_key": "no admin key is known for the mat"}.get(job.withheld)
         return "No offer reached the mat" + (f" ({why})." if why else ".")
     seen = "the mat's report arrived" if job.report_at else "no report reached Home Assistant"
+    if job.trial:
+        return f"The Bluetooth trial reached the mat; {seen}."
     return f"Offered {job.offers} time(s), last {_ago(job.offered_at)}; {seen}."
 
 
@@ -391,6 +393,11 @@ class WifiChangeJob:
     offered_at: float | None = None
     report_at: float | None = None
     withheld: str = ""
+    # Whether anything reached the mat: an encrypted offer (`offers` counts those) or a Bluetooth
+    # trial (`trial`, no offer header involved). Never infer "nothing was sent" from `offers` alone.
+    delivered: bool = False
+    trial: bool = False
+    finished_at: float | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -410,6 +417,9 @@ class WifiChangeJob:
             "offered_at": self.offered_at,
             "report_at": self.report_at,
             "withheld": self.withheld,
+            "delivered": self.delivered,
+            "trial": self.trial,
+            "finished_at": self.finished_at,
         }
 
 
@@ -432,7 +442,8 @@ class WifiChangeManager:
         return job.to_public_dict() if job is not None else None
 
     def _adopt(self, norm: str) -> WifiChangeJob | None:
-        """After a Home Assistant restart: pick up a change the mat may have taken, or say it was dropped."""
+        """A card that was not watching (Home Assistant restarted, or the mat reported first) gets the
+        change it missed: still waiting for its report, or finished recently with the report's codes."""
         hub = self._hub_now()
         if hub is None:
             return None
@@ -445,14 +456,36 @@ class WifiChangeManager:
             self._jobs[norm] = job
             self._tasks[norm] = self.hass.async_create_task(self._watch_trial(job))
             return job
-        if reply["state"] == FAILED and reply.get("outcome") in ("restarted", "no_report") and reply.get("finished_at"):
-            if time.time() - reply["finished_at"] < REPORT_WAIT_S * 4:
+        if reply["state"] in (MOVED_STATE, FAILED) and reply.get("finished_at"):
+            if time.time() - reply["finished_at"] < RECENT_RESULT_S:
                 job = WifiChangeJob(mac=norm, started_at=reply["finished_at"])
-                self._fail(job, reply["outcome"], reply.get("message", ""), "")
                 self._note_steps(job, reply)
+                if reply["state"] == MOVED_STATE:
+                    job.state, job.stage = DONE, "done"
+                    job.label = "The mat confirmed the new network"
+                    job.ip = str(reply.get("ip") or hub.devices[norm].last_ip)
+                    job.finished_at = reply["finished_at"]
+                else:
+                    outcome = str(reply.get("outcome") or "")
+                    job.mat_report.update({k: reply[k] for k in ("reply", "wifi_code", "dhcp_code") if k in reply})
+                    self._fail(job, outcome, reply.get("message", ""), _OUTCOME_HINTS.get(outcome, ""))
+                    job.finished_at = reply["finished_at"]
                 self._jobs[norm] = job
                 return job
         return None
+
+    def _release_pending(self, mac: str) -> None:
+        """Drop the pending change of a job that ended. With no hub serving (between a reload's stop and
+        start) the shared record is marked instead, so the next hub drops it and never delivers it."""
+        hub = self._hub_now()
+        if hub is not None:
+            hub.wifi_remote.cancel(mac)
+            return
+        shared = self.hass.data.get(PENDING_KEY) if isinstance(getattr(self.hass, "data", None), dict) else None
+        rec = shared.get(mac) if isinstance(shared, dict) else None
+        if rec is not None:
+            rec["cancelled"] = True
+            rec["password"] = b""
 
     @staticmethod
     def _note_steps(job: WifiChangeJob, reply: dict[str, Any]) -> None:
@@ -462,6 +495,8 @@ class WifiChangeManager:
         job.offered_at = reply.get("offered_at")
         job.report_at = reply.get("report_at")
         job.withheld = str(reply.get("withheld") or "")
+        job.trial = bool(reply.get("trial"))
+        job.delivered = bool(reply.get("delivered", job.offers))
 
     async def async_start(
         self, hub: Any, mac: str, ssid: str, password: str, *, preferred_source: str = "", bluetooth: bool = False
@@ -544,23 +579,24 @@ class WifiChangeManager:
                 if reply["state"] == MOVED_STATE:
                     job.state, job.stage = DONE, "done"
                     job.label = "The mat confirmed the new network"
-                    job.ip = hub.devices[job.mac].last_ip
+                    job.ip = reply.get("ip") or hub.devices[job.mac].last_ip
                     job.deadline_at = None
+                    job.finished_at = time.time()
                     return
                 if reply["state"] != PENDING:
                     outcome = reply.get("outcome", "cancelled")
                     self._fail(job, outcome, reply.get("message", "The change stopped."), _OUTCOME_HINTS.get(outcome, ""))
                     return
-                if reply["offers"] and job.stage != "waiting_report":
+                if reply["delivered"] and job.stage != "waiting_report":
                     job.stage = "waiting_report"
                     job.label = "Waiting for the mat to test the network and confirm it can reach Home Assistant"
                     job.deadline_at = time.time() + REPORT_WAIT_S
-                if not reply["offers"] and bed_occupied(hub, job.mac):
+                if not reply["delivered"] and bed_occupied(hub, job.mac):
                     self._fail(job, "bed_occupied", "Someone got into bed. Nothing was sent.", "Try again later.")
                     return
                 if time.time() >= job.deadline_at:
                     where = _where_it_stopped(job)
-                    if reply["offers"]:
+                    if reply["delivered"]:
                         self._fail(job, "no_report", f"No result arrived. The network change is unconfirmed. {where}",
                                    "Check the mat's current network before trying again.")
                     else:
@@ -572,9 +608,7 @@ class WifiChangeManager:
             self._fail(job, "cancelled", "Stopped waiting for the mat.", "")
             raise
         finally:
-            hub = self._hub_now()
-            if hub is not None:
-                hub.wifi_remote.cancel(job.mac)
+            self._release_pending(job.mac)
 
     async def _run(
         self,
@@ -664,12 +698,14 @@ class WifiChangeManager:
             _LOGGER.info("Wi-Fi change for mat %s saved; waiting for its check-in", job.mac)
             deadline = time.monotonic() + CHECKIN_WAIT_S
             while time.monotonic() < deadline:
-                cur = hub.devices.get(job.mac)
+                now_hub = self._hub_now(hub)  # a reload replaces the hub; the new one holds the check-ins
+                cur = now_hub.devices.get(job.mac) if now_hub is not None else None
                 if cur is not None and cur.last_seen >= saved_at:
                     job.ip = cur.last_ip
                     job.state, job.stage = DONE, "done"
                     job.label = "The mat checked in from its new network"
                     job.deadline_at = None
+                    job.finished_at = time.time()
                     _LOGGER.info("Wi-Fi change for mat %s finished: the mat checked in again", job.mac)
                     return
                 await asyncio.sleep(CHECKIN_POLL_S)
@@ -708,4 +744,5 @@ class WifiChangeManager:
         job.error_code, job.error, job.hint = code, message, hint
         job.label = "Wi-Fi change stopped"
         job.deadline_at = None
+        job.finished_at = job.finished_at or time.time()
         _LOGGER.warning("Wi-Fi change for mat %s stopped: %s (%s)", job.mac, message, code)
