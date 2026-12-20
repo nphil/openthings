@@ -67,6 +67,8 @@ Use `v105`. Newer builds are experiments in a field test on a two-mat bed: one c
 | `112` instant wake | `111` plus instant Bluetooth wake (B25). Its first attempt at key rotation updates the discovery key, not the one used for login | On the right mat: Bluetooth connected in 8 s; login still rejected the new key | Test only; use `113` to change the login key |
 | `113` Bluetooth login key | `112` plus a verified write to the mat's existing Bluetooth login account (B24). Refuses to change a missing or ambiguous account and does not require a reboot for the key to take effect | Installed on the right mat: it reported no account row (status 6), so no key was changed. The hub will not try to re-key a mat on `112` | Test only; superseded by `114` |
 | `114` account heal | `113` plus the account of the mat's current user is written, and created when the account table lost it (B24). A mat with a user but no account row cannot log in over Bluetooth until this | Right mat since 2026-12-19 20:21: the key change rebuilt the empty account table and Bluetooth login works (Wi-Fi scan in 12.4 s). Its first night is the next one | Test only |
+| `115` Wi-Fi over the check-in | Encrypted network change and device-derived admin key (B27, B31) | Emulator only, not flashed. Superseded by 116 | Test only |
+| `116` owner join test | `115` plus the owner address in the Bluetooth test, rollback for Bluetooth moves and password changes, and a signed check-in request while empty (B30, B31) | Emulator only, not flashed. [Image and recipe hashes](FIRMWARE_RESEARCH.md) | Test only; install by version with permission and the bed empty |
 
 ### How the Firmware Is Prepared and Updated
 

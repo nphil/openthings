@@ -29,6 +29,7 @@ enum {
     V104_OP_SET_CALIB = 4u,
     V104_OP_RESET_CALIB = 5u,
     V104_OP_BLE_WAKE = 6u, /* v112: start the Bluetooth window now (bed empty only), see admin_v112.h */
+    V104_OP_CHECKIN = 7u, /* v116: ask for a sync, without switching to Bluetooth */
 };
 
 #ifdef YOW_V112
@@ -36,6 +37,9 @@ enum {
 extern void yow_v112_wake(void);
 extern void yow_v112_apply(void);
 extern void yow_v112_header(const uint8_t *s, uint32_t len);
+#ifdef YOW_V115
+extern int yow_v115_cleanup(int sync_rc);
+#endif
 #endif
 
 enum {
@@ -417,6 +421,10 @@ LIVE_CB void v104_udp_recv_cb(
     } else if (op == V104_OP_BLE_WAKE) {
         yow_v112_wake();
         v104_send_one_telemetry(pcb, peer_ip, peer_port);
+#ifdef YOW_V116
+    } else if (op == V104_OP_CHECKIN && st->fast_in_bed == 0u && st->pending_cmd == 0u) {
+        CALL_SYNC_PUSH(5u, CALL_SYNC_TICK(), 0xFFFFFFFFu);
+#endif
 #endif
     }
 }

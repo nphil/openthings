@@ -1,13 +1,7 @@
-"""Move a mat that is already set up to another Wi-Fi network, over Bluetooth.
+"""Change a mat's network via encrypted check-in or Bluetooth recovery, only with an empty bed.
 
-The card's Firmware tab ("Change Wi-Fi") starts a job here and polls it. A job connects to
-the mat over Bluetooth, points it at this hub again, joins the new network, restarts it and
-then waits for the mat to check in again; the hub records the address it checks in from
-(`last_ip`). The restart cuts sleep tracking, so nothing starts, and nothing is written to
-the mat, while anyone is in that mat's bed.
-
-The Wi-Fi password only travels from the websocket message into the Bluetooth write. It is
-never kept in the job record, in an error text or in the log.
+The job tracks progress, not credentials. A trial is successful only after the matching signed
+report, never just because the mat checked in (it may already have rolled back).
 """
 
 from __future__ import annotations
@@ -26,9 +20,10 @@ from .ble_ota import (
     async_change_wifi,
     async_wait_fresh_advert,
 )
-from .calibration import OP_BLE_WAKE
+from .calibration import OP_BLE_WAKE, OP_CHECKIN
 from .const import BLE_UDP_WAKE_MIN_FIRMWARE, MODEL_WSM02, normalize_mac
 from .onboarding import _format_owner_host, classify_onboarding_error
+from .wifi_remote import MOVED_STATE, PENDING, WifiRemoteError, supports_wifi_remote
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -97,13 +92,15 @@ def clear_wake(hub: Any, mac: str) -> None:
 
 
 CHECKIN_POLL_S = 1.0
+OFFER_WAIT_S = 300
+REPORT_WAIT_S = 900  # three trial syncs plus the next report
 
 RUNNING, DONE, FAILED = "running", "done", "failed"
 
 # What the mat's own reply to the join attempt means, in words for the person at the card.
 _JOIN_FAILURES: dict[str, tuple[str, str]] = {
     "wifi_no_ssid": (
-        "The mat cannot see that Wi-Fi network.",
+        "The mat cannot see that Wi-Fi network or could not authenticate.",
         "The mat only uses 2.4 GHz Wi-Fi. Pick a network from the list, or move the mat closer to the access point.",
     ),
     "wifi_bad_key": (
@@ -113,6 +110,18 @@ _JOIN_FAILURES: dict[str, tuple[str, str]] = {
     "wifi_dhcp_failed": (
         "The mat joined the network but did not get an address from it.",
         "Check that the network hands out addresses (DHCP) and try again.",
+    ),
+    "wifi_target_lookup": (
+        "The mat joined Wi-Fi but could not resolve its test address. It did not test Home Assistant.",
+        "Older firmware looks up a factory address first. Use firmware 116 or newer and check the hub address.",
+    ),
+    "wifi_save_failed": (
+        "The hub answered, but the mat could not verify the saved settings.",
+        "Check the mat's current network before trying again.",
+    ),
+    "wifi_association_failed": (
+        "The hub answered, but setup did not finish.",
+        "Try the Setup Wizard.",
     ),
     "wifi_hub_unreachable": (
         "The mat joined the network but cannot reach Home Assistant from there.",
@@ -151,7 +160,7 @@ def bed_occupied(hub: Any, mac: str) -> bool:
 
 def _scrub(text: str, password: str) -> str:
     """Take the password out of a text, should a lower layer ever have put it in."""
-    return text.replace(password, "[removed]") if len(password) >= 4 else text
+    return text.replace(password, "[removed]") if password else text
 
 
 # Proxy that carried the last good Bluetooth session per mat: {BLE address: (source, monotonic time)}.
@@ -317,17 +326,15 @@ async def async_reach_mat(
 
 
 # Fields of the mat's join reply (TLV 0x0106) and of the owner target write that are safe to
-# log and show: result codes, the address the mat got, the HTTP status of its probe.
+# log and show: result codes and the target IP, not the mat's lease.
 _JOIN_REPORT_FIELDS = (
     "wifi_rc",
     "dhcp_rc",
     "dns_rc",
-    "ip",
+    "target_ip",
     "probe_rc",
     "ws_rc",
-    "http_status",
     "owner_updated",
-    "owner_target_error",
 )
 
 
@@ -346,7 +353,6 @@ class WifiChangeJob:
     label: str = ""
     started_at: float = field(default_factory=time.time)
     deadline_at: float | None = None
-    joined_ip: str = ""
     ip: str = ""
     error_code: str = ""
     error: str = ""
@@ -384,7 +390,7 @@ class WifiChangeManager:
         return job.to_public_dict() if job is not None else None
 
     async def async_start(
-        self, hub: Any, mac: str, ssid: str, password: str, *, preferred_source: str = ""
+        self, hub: Any, mac: str, ssid: str, password: str, *, preferred_source: str = "", bluetooth: bool = False
     ) -> dict[str, Any]:
         """Check everything that can be checked now, then run the change in the background."""
         norm = normalize_mac(mac)
@@ -396,7 +402,7 @@ class WifiChangeManager:
         if bed_occupied(hub, norm):
             raise WifiChangeError(
                 "bed_occupied",
-                "Someone is in this bed. The mat restarts when it changes network, which would cut the sleep tracking.",
+                "Someone is in this bed. Changing networks could interrupt sleep tracking.",
                 "Try again when the bed is empty.",
             )
         ssid = ssid.strip()
@@ -404,6 +410,18 @@ class WifiChangeManager:
             raise WifiChangeError("bad_ssid", "Choose or type the Wi-Fi name (up to 32 characters).")
         if len(password.encode("utf-8")) > 64:
             raise WifiChangeError("bad_password", "A Wi-Fi password is at most 64 characters.")
+        if not bluetooth and supports_wifi_remote(dev):
+            try:
+                hub.wifi_remote.request(norm, ssid, password, reason="card")
+            except WifiRemoteError as err:
+                raise WifiChangeError(err.code, err.message) from err
+            job = WifiChangeJob(mac=norm, stage="waiting_offer", label="Waiting for the mat's encrypted check-in")
+            job.deadline_at = time.time() + OFFER_WAIT_S
+            self._jobs[norm] = job
+            self._tasks[norm] = self.hass.async_create_task(self._watch_trial(job, hub))
+            if int(dev.firmware_version) >= 116:
+                hub._send_udp_control(norm, op=OP_CHECKIN)
+            return job.to_public_dict()
         if not dev.ble_mac:
             raise WifiChangeError(
                 "missing_ble_address",
@@ -433,6 +451,44 @@ class WifiChangeManager:
         )
         return job.to_public_dict()
 
+    async def _watch_trial(self, job: WifiChangeJob, hub: Any) -> None:
+        remote = hub.wifi_remote
+        try:
+            while True:
+                reply = remote.status(job.mac)
+                if "reply" in reply:
+                    job.mat_report.update({k: reply[k] for k in ("reply", "wifi_code", "dhcp_code") if k in reply})
+                if reply["state"] == MOVED_STATE:
+                    job.state, job.stage = DONE, "done"
+                    job.label = "The mat confirmed the new network"
+                    job.ip = hub.devices[job.mac].last_ip
+                    job.deadline_at = None
+                    return
+                if reply["state"] != PENDING:
+                    self._fail(job, reply.get("outcome", "cancelled"), reply.get("message", "The change stopped."), "")
+                    return
+                if reply["offers"] and job.stage != "waiting_report":
+                    job.stage = "waiting_report"
+                    job.label = "Waiting for the mat to test the network and confirm it can reach Home Assistant"
+                    job.deadline_at = time.time() + REPORT_WAIT_S
+                if not reply["offers"] and bed_occupied(hub, job.mac):
+                    self._fail(job, "bed_occupied", "Someone got into bed. Nothing was sent.", "Try again later.")
+                    return
+                if time.time() >= job.deadline_at:
+                    if reply["offers"]:
+                        self._fail(job, "no_report", "No result arrived. The network change is unconfirmed.",
+                                   "Check the mat's current network before trying again.")
+                    else:
+                        self._fail(job, "no_checkin", "No encrypted check-in arrived. Nothing was sent.",
+                                   "Try Bluetooth recovery with the mat nearby.")
+                    return
+                await asyncio.sleep(CHECKIN_POLL_S)
+        except asyncio.CancelledError:
+            self._fail(job, "cancelled", "Stopped waiting for the mat.", "")
+            raise
+        finally:
+            remote.cancel(job.mac)
+
     async def _run(
         self,
         job: WifiChangeJob,
@@ -452,7 +508,7 @@ class WifiChangeManager:
                     "Try again when the bed is empty.",
                 )
             job.stage = "joining"
-            job.label = "Connected to the mat; joining the new network (up to a minute)"
+            job.label = "Connected to the mat; testing the new network (up to 90 seconds)"
             job.deadline_at = None
 
         try:
@@ -499,9 +555,20 @@ class WifiChangeManager:
                 reason, hint = _JOIN_FAILURES.get(
                     str(res.get("error_code") or ""), _JOIN_FAILURES["wifi_connect_failed"]
                 )
-                raise WifiChangeError(str(res.get("error_code") or "wifi_connect_failed"), reason + _NOT_CHANGED, hint)
+                code = str(res.get("error_code") or "wifi_connect_failed")
+                for key, label in (("wifi_rc", "join"), ("dhcp_rc", "DHCP"), ("dns_rc", "lookup"),
+                                   ("probe_rc", "probe"), ("ws_rc", "setup")):
+                    if res.get(key):
+                        reason += f" (mat {label} {res[key]})"
+                        break
+                if code != "wifi_save_failed":
+                    reason += _NOT_CHANGED
+                raise WifiChangeError(code, reason, hint)
+            if res.get("trial_stamp"):
+                hub.wifi_remote.watch_bluetooth(job.mac, res["trial_stamp"])
+                await self._watch_trial(job, hub)
+                return
             saved_at = time.time()
-            job.joined_ip = str(res.get("ip") or "")
             job.stage = "waiting_checkin"
             job.label = "The mat is restarting; waiting for it to check in from the new network"
             job.deadline_at = saved_at + CHECKIN_WAIT_S

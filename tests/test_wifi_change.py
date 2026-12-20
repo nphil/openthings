@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import struct
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ from custom_components.openthings import wifi_change
 from custom_components.openthings.const import DOMAIN, MODEL_WSM02
 from custom_components.openthings.hub import LIVE_NO_FRAMES_S, OpenThingsHub
 from custom_components.openthings.support_report import Redactor
-from custom_components.openthings.websocket_api import ws_change_wifi, ws_change_wifi_status
+from custom_components.openthings.calibration import admin_key, siphash24
+from custom_components.openthings.websocket_api import WIFI_CHANGE_MANAGER_KEY, ws_change_wifi, ws_change_wifi_status
 
 MAT_A, MAT_B = "aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"
 BLE_A, BLE_B = "AA:BB:CC:00:10:01", "AA:BB:CC:00:10:02"
@@ -837,13 +839,104 @@ def test_the_connect_step_gets_the_freshness_limit(monkeypatch: pytest.MonkeyPat
 def test_join_report_keeps_the_mats_codes_and_never_the_network_or_password() -> None:
     res = {
         "ok": False, "saved": False, "error_code": "wifi_hub_unreachable",
-        "message": "Connected to Wi-Fi (10.0.0.9), but Home Assistant hub probe failed",
-        "wifi_rc": 0, "dhcp_rc": 0, "dns_rc": 0, "ip": "10.0.0.9", "probe_rc": 3, "ws_rc": 0,
-        "http_status": -1, "ssid": "SecretNet", "password": "hunter22", "owner_updated": True,
+        "message": "Joined Wi-Fi but the hub test did not succeed.",
+        "wifi_rc": 0, "dhcp_rc": 0, "dns_rc": 0, "target_ip": "192.0.2.9", "probe_rc": 1, "ws_rc": 255,
+        "ssid": "SecretNet", "password": "hunter22", "owner_updated": True,
     }
     report = wifi_change.join_report(res)
     assert report == {
-        "wifi_rc": 0, "dhcp_rc": 0, "dns_rc": 0, "ip": "10.0.0.9", "probe_rc": 3, "ws_rc": 0,
-        "http_status": -1, "owner_updated": True,
+        "wifi_rc": 0, "dhcp_rc": 0, "dns_rc": 0, "target_ip": "192.0.2.9", "probe_rc": 1, "ws_rc": 255,
+        "owner_updated": True,
     }
     assert "SecretNet" not in repr(report) and "hunter22" not in repr(report)
+
+
+def _reply(hub, stamp, code):
+    dev = hub.devices[MAT_A]
+    head = b"YWFS" + bytes([1, code, 0, 0]) + struct.pack("<I", stamp)
+    hub.wifi_remote.handle_report(dev, head + struct.pack("<Q", siphash24(admin_key(MAT_A, dev.secret), head)))
+
+
+@pytest.mark.parametrize(("version", "outcome"), [(115, 1), (116, 1), (116, 8)])
+def test_card_waits_for_the_signed_move_not_a_recent_checkin(tmp_path, monkeypatch, ble_calls, version, outcome):
+    hub = _hub(tmp_path)
+    dev = hub.devices[MAT_A]
+    dev.firmware_version, dev.ble_mac, dev.kl_secret = version, "", ""
+    hass, conn = _Hass(hub), _Conn()
+    packets = []
+    monkeypatch.setattr(hub, "_send_udp_control", lambda mac, *, op: packets.append(op))
+    msg = {"id": 1, "mac": MAT_A, "ssid": "Home", "password": PASSWORD, "preferred_source": ""}
+
+    async def go():
+        await _unwrap(ws_change_wifi)(hass, conn, msg)
+        assert conn.out[-1][1]["stage"] == "waiting_offer"
+        assert packets == ([7] if version >= 116 else [])
+        header = hub.wifi_remote.header_for(dev)
+        stamp = struct.unpack_from("<I", bytes.fromhex(header))[0]
+        dev.last_seen, dev.last_ip = time.time() + 1, "192.0.2.58"
+        _reply(hub, stamp - 1, 1)
+        await asyncio.sleep(0)
+        await _unwrap(ws_change_wifi_status)(hass, conn, {"id": 2, "mac": MAT_A})
+        assert conn.out[-1][1]["stage"] == "waiting_report"
+        hub.wifi_remote._pending[MAT_A]["offered_at"] = 0
+        assert hub.wifi_remote.header_for(dev) is None
+        _reply(hub, stamp, outcome)
+        await _finish(hass.data[WIFI_CHANGE_MANAGER_KEY], MAT_A)
+        await _unwrap(ws_change_wifi_status)(hass, conn, {"id": 3, "mac": MAT_A})
+        result = conn.out[-1][1]
+        if outcome == 1:
+            assert result["state"] == "done" and result["ip"] == dev.last_ip
+        else:
+            assert result["state"] == "failed" and result["mat_report"]["reply"] == 8
+            assert "mat reply 8" in result["error"]
+        assert PASSWORD not in repr(conn.out)
+
+    asyncio.run(go())
+    assert not ble_calls and not hub._pending_cmds
+
+
+@pytest.mark.parametrize("stop", ["occupied", "no_checkin", "no_report"])
+def test_remote_job_expiry_drops_credentials_without_bluetooth(tmp_path, monkeypatch, ble_calls, stop):
+    hub = _hub(tmp_path)
+    dev = hub.devices[MAT_A]
+    dev.firmware_version = 116
+    mgr = wifi_change.WifiChangeManager(_Hass(hub))
+    monkeypatch.setattr(wifi_change, "OFFER_WAIT_S", 0)
+    monkeypatch.setattr(wifi_change, "REPORT_WAIT_S", 0)
+
+    async def go():
+        await mgr.async_start(hub, MAT_A, "Home", PASSWORD)
+        if stop == "occupied":
+            hub.devices[MAT_B].engine.in_bed = True
+            assert hub.wifi_remote.header_for(dev) is None
+        elif stop == "no_report":
+            assert hub.wifi_remote.header_for(dev)
+        status = await _finish(mgr, MAT_A)
+        assert status["error_code"] == ("bed_occupied" if stop == "occupied" else stop)
+        assert not hub.wifi_remote._pending and not ble_calls
+
+    asyncio.run(go())
+
+
+def test_bluetooth_recovery_waits_for_its_own_rollback_result(tmp_path, monkeypatch, ble_calls):
+    hub = _hub(tmp_path)
+    dev = hub.devices[MAT_A]
+    dev.firmware_version = 116
+    mgr = wifi_change.WifiChangeManager(_Hass(hub))
+
+    async def change(*args, **kwargs):
+        kwargs["guard"]()
+        return {"saved": True, "trial_stamp": 0x8000007B}
+
+    monkeypatch.setattr(wifi_change, "async_change_wifi", change)
+
+    async def go():
+        await mgr.async_start(hub, MAT_A, "Home", PASSWORD, bluetooth=True)
+        await asyncio.sleep(0)
+        assert hub.wifi_remote.header_for(dev) is None
+        dev.last_seen = time.time() + 1
+        _reply(hub, 0x8000007B, 9)
+        result = await _finish(mgr, MAT_A)
+        assert result["error_code"] == "lost" and "mat reply 9" in result["error"]
+
+    asyncio.run(go())

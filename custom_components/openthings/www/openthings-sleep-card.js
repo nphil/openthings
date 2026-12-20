@@ -573,8 +573,8 @@ export class OpenThingsSleepCard extends HTMLElement {
   }
 
   _wifiBlockedReason(dev) {
-    if (!dev.ble_mac) return "Needs the mat's Bluetooth address. Run the Setup Wizard for this mat once.";
-    if (this._wifiBedOccupied(dev.mac)) return "Someone is in this bed. The mat restarts when it changes Wi-Fi, which would cut sleep tracking. Try again when the bed is empty.";
+    if (!dev.wifi_remote && !dev.ble_mac) return "Needs the mat's Bluetooth address. Run the Setup Wizard for this mat once.";
+    if (this._wifiBedOccupied(dev.mac)) return "Changing networks could interrupt sleep tracking. Try again when the bed is empty.";
     return "";
   }
 
@@ -582,7 +582,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     try {
       let job = await this._hass.callWS({ type: `${OT_BRAND.domain}/change_wifi_status`, mac });
       // A finished change from long ago is not news; a running one always is.
-      if (job && job.state !== "running" && Date.now() / 1000 - job.started_at > 900) job = null;
+      if (job && job.state !== "running" && !this._wifi.job && Date.now() / 1000 - job.started_at > 1200) job = null;
       if (this._wifi.mac !== mac) return;
       const was = this._wifi.job?.state || "";
       this._wifi.loaded = true;
@@ -663,12 +663,12 @@ export class OpenThingsSleepCard extends HTMLElement {
     w.error = "";
     this._render();
     try {
-      w.job = await this._hass.callWS({ type: `${OT_BRAND.domain}/change_wifi`, mac: w.mac, ssid: w.ssid.trim(), password: w.password });
-      w.password = "";
+      w.job = await this._hass.callWS({ type: `${OT_BRAND.domain}/change_wifi`, mac: w.mac, ssid: w.ssid.trim(), password: w.password, bluetooth: Boolean(w.bluetooth) });
       if (!this._wifiPoll) this._wifiPoll = window.setInterval(() => this._wifiLoadStatus(w.mac), 2000);
     } catch (err) {
-      w.error = err?.message || String(err);
+      w.error = err?.message || "Could not start the change. Check the Home Assistant connection.";
     } finally {
+      w.password = "";
       w.busy = false;
       this._render();
     }
@@ -679,11 +679,12 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (!w.open) return "";
     const job = w.job;
     const blocked = this._wifiBlockedReason(dev);
+    const remote = dev.wifi_remote && !w.bluetooth;
     let inner;
     if (job?.state === "running") {
       inner = `
         <div class="ot-alert-mini" role="status" data-wifi="progress">${this._wifiProgressHtml(job)}</div>
-        <div class="ot-muted-text">The mat joins the new network, restarts, and checks in again by itself. This can take up to 3 minutes.</div>`;
+        <div class="ot-muted-text">${job.stage.startsWith("waiting_") && job.stage !== "waiting_checkin" ? "If the new network cannot reach Home Assistant, the mat will try its old network again." : "The mat restarts after saving the network."}</div>`;
     } else if (job?.state === "done") {
       inner = `
         <div class="ot-alert-mini ot-ok-txt" role="status">The mat checked in again from its new network${job.ip ? ` (${esc(job.ip)})` : ""}.</div>
@@ -702,18 +703,18 @@ export class OpenThingsSleepCard extends HTMLElement {
         .join("");
       const canStart = !blocked && !w.busy && !w.scanning && w.ssid.trim();
       inner = `
-        <div class="ot-muted-text">The mat only works on 2.4 GHz Wi-Fi. It sends its data to Home Assistant on your home network, not to the Withings cloud. Pick the network Home Assistant is on, so live data can reach it. OpenThings then waits up to 3 minutes for it to check in again.</div>
+        <div class="ot-muted-text">${remote ? "Enter the network Home Assistant is on. The mat gets the details at its next encrypted check-in. No Bluetooth or restart needed." : "Choose a network that can reach Home Assistant. Bluetooth setup restarts the mat after it saves the network."}</div>
+        ${dev.wifi_remote && dev.ble_mac ? `<button class="ot-btn ot-btn-soft" data-action="wifi-mode" ${w.scanning || w.busy ? "disabled" : ""}>${remote ? "Use Bluetooth recovery" : "Use Wi-Fi instead"}</button>` : ""}
         ${blocked ? `<div class="ot-alert-mini ot-err-txt" role="status">${esc(blocked)}</div>` : ""}
         ${w.aps.length ? `<div class="ot-field"><label for="ot-wifi-pick">Networks the mat can see</label><select id="ot-wifi-pick" class="ot-input"><option value="">Choose a network...</option>${options}</select></div>` : ""}
         ${w.scanning ? `<div class="ot-muted-text" role="status" data-wifi="scan">${this._wifiScanHtml()}</div>` : ""}
         <div class="ot-field"><label for="ot-wifi-ssid">Wi-Fi name (2.4 GHz only)</label><input id="ot-wifi-ssid" class="ot-input" type="text" autocomplete="off" value="${esc(w.ssid)}" /></div>
         <div class="ot-field"><label for="ot-wifi-pass">Wi-Fi password</label><input id="ot-wifi-pass" class="ot-input" type="password" autocomplete="new-password" placeholder="Leave empty if there is no password" value="${esc(w.password)}" /></div>
         ${w.error ? `<div class="ot-alert-mini ot-err-txt" role="alert">${esc(w.error)}</div>` : ""}
-        <div class="ot-muted-text">The mat restarts by itself to switch networks.</div>
         <div class="ot-foot">
           <button class="ot-btn ot-btn-soft" data-action="wifi-close">Cancel</button>
-          <button class="ot-btn ot-btn-soft" data-action="wifi-scan" ${w.scanning || !dev.ble_mac ? "disabled" : ""}>${w.scanned ? "Scan again" : "Scan networks"}</button>
-          <button class="ot-btn ot-btn-primary" data-action="wifi-start" ${canStart ? "" : "disabled"}>${w.busy ? "Starting..." : "Join network"}</button>
+          ${remote ? "" : `<button class="ot-btn ot-btn-soft" data-action="wifi-scan" ${w.scanning || !dev.ble_mac || blocked ? "disabled" : ""}>${w.scanned ? "Scan again" : "Scan networks"}</button>`}
+          <button class="ot-btn ot-btn-primary" data-action="wifi-start" ${canStart ? "" : "disabled"}>${w.busy ? "Starting..." : remote ? "Change Wi-Fi" : "Join network"}</button>
         </div>`;
     }
     return `<div class="ot-panel" id="ot-wifi-panel"><h4>Change Wi-Fi</h4>${inner}</div>`;
@@ -5057,7 +5058,13 @@ export class OpenThingsSleepCard extends HTMLElement {
     root.querySelector('[data-action="wifi-open"]')?.addEventListener("click", () => {
       this._wifi.open = true;
       this._render();
-      if (!this._wifi.scanned) this._wifiScan();
+      const mat = this._deviceList?.devices?.find((d) => d.mac === this._wifi.mac);
+      if (mat && !mat.wifi_remote && !this._wifiBlockedReason(mat) && !this._wifi.scanned) this._wifiScan();
+    });
+    root.querySelector('[data-action="wifi-mode"]')?.addEventListener("click", () => {
+      this._wifi.bluetooth = !this._wifi.bluetooth;
+      this._wifi.error = "";
+      this._render();
     });
     root.querySelectorAll('[data-action="wifi-close"]').forEach((el) =>
       el.addEventListener("click", () => {

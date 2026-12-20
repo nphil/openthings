@@ -2,7 +2,15 @@
 
 ## Unreleased
 
+### Added
+- **Change Wi-Fi without Bluetooth.** In Settings > Firmware, enter the network details. Firmware 115 and newer can receive them on the next encrypted check-in and report whether the move succeeded or rolled back. Bluetooth remains available for recovery and older mats.
+
+### Firmware
+- **Test build 115** adds the encrypted Wi-Fi change with rollback and uses a device-derived key, not the live-stream key, to verify Wi-Fi and Bluetooth key changes.
+- **Test build 116** also checks the configured hub instead of a factory address during Bluetooth setup, verifies the saved network, and protects both kinds of move with rollback. A signed wake-up packet can bring the next check-in forward while the bed is empty. Neither build has been flashed or promoted to recommended.
+
 ### Fixed
+- **Change Wi-Fi** now distinguishes failure to look up the test address from failure to contact Home Assistant. It shows the mat's actual result code and no longer treats the test target as the mat's address.
 - **Snoring minutes from Detailed night data are no longer overcounted.** The hub counted every minute with any sound as snoring. A minute now counts, and keeps its loudness on the curve and in the snoring peak, only when the mat's own snoring detector rates it 50 % or more. A week of real nights had 354 "snoring" minutes, of which only 37 passed; those matched the normal report. Stored nights are recalculated, so earlier nights change too.
 
 ## 0.10.17

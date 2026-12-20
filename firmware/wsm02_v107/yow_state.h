@@ -5,7 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef YOW_V112
+#ifdef YOW_V115
+/* 115 grows the slot again (the staged Wi-Fi change), so it has its own magic. */
+enum { Y101_MAGIC = 0x35313159u };       /* 'Y','1','1','5' */
+#elif defined(YOW_V112)
 /* A new magic, so the first start after the update clears the larger slot instead of reading old heap bytes. */
 enum { Y101_MAGIC = 0x32313159u };       /* 'Y','1','1','2' */
 #else
@@ -128,6 +131,23 @@ typedef struct {
     uint8_t rk_tries; /* uploads of the outcome report tried so far */
     uint8_t rk_pad;
 #endif
+#ifdef YOW_V115
+    /* v115: the Wi-Fi change sent over the encrypted check-in (admin_v112.h, v115 part). wf_buf holds the
+     * decrypted {ssid length, ssid, password length, password} (wf_n bytes) from the verified header to the end
+     * of the sync, then is wiped. wf_ts is the newest proof time taken since boot; wf_rep the outcome still to
+     * report (0 = none, else a V112_RK_* or V115_WF_* code) with the stock join codes in wf_d0/wf_d1 and the
+     * proof time it answers in wf_rts. */
+    uint32_t wf_ts;
+    uint32_t wf_rts;
+    uint8_t wf_n;
+    uint8_t wf_dirty;
+    uint8_t wf_rep;
+    uint8_t wf_tries;
+    uint8_t wf_d0;
+    uint8_t wf_d1;
+    uint8_t wf_pad[2];
+    uint8_t wf_buf[100];
+#endif
 } yow_state_t;
 
 typedef struct {
@@ -142,7 +162,10 @@ typedef struct {
     uint32_t checksum;
 } yow_calib_nv_t;
 
-#ifdef YOW_V112
+#ifdef YOW_V115
+_Static_assert(sizeof(yow_state_t) == 0x14C, "v115 uses the whole 332-byte slot");
+_Static_assert(offsetof(yow_state_t, rk_key) == 192, "v112 fields follow the v111 slot");
+#elif defined(YOW_V112)
 _Static_assert(sizeof(yow_state_t) == 0xD8, "v112 uses the whole 216-byte slot");
 _Static_assert(offsetof(yow_state_t, rk_key) == 192, "v112 fields follow the v111 slot");
 #else

@@ -1672,17 +1672,19 @@ def decode_wifi_connect_reply(tlvs: list[dict[str, Any]]) -> dict[str, Any]:
     dhcp_rc = raw[1]
     dns_rc = raw[2]
     ip_len = raw[3]
-    if 4 + ip_len + 6 > len(raw):
+    if ip_len not in (0, 4) or 10 + ip_len != len(raw):
         return {
             "ok": False,
             "saved": False,
             "error_code": "wifi_connect_failed",
             "message": f"Truncated TLV 0x0106 ip_len={ip_len} total={len(raw)}",
         }
-    ip_str = raw[4 : 4 + ip_len].decode("ascii", errors="replace")
+    # 6201 0x2eaea packs the resolved target, not the lease the mat got.
+    target_ip = ".".join(map(str, raw[4 : 4 + ip_len]))
     probe_rc = raw[4 + ip_len]
     ws_rc = raw[5 + ip_len]
-    http_status = int.from_bytes(raw[6 + ip_len : 10 + ip_len], "big", signed=True)
+    # Stock always sends -1. Build 116 returns a signed-report correlation ID for a move.
+    stamp = int.from_bytes(raw[6 + ip_len : 10 + ip_len], "big")
 
     bssid = ""
     tlv_010a = next((t for t in tlvs if t["type"] == 0x010A), None)
@@ -1694,11 +1696,8 @@ def decode_wifi_connect_reply(tlvs: list[dict[str, Any]]) -> dict[str, Any]:
 
     if wifi_rc != 0:
         err_map = {
-            2: ("wifi_no_ssid", "Wi-Fi network not found (only 2.4 GHz networks are supported)"),
-            3: ("wifi_bad_key", "Incorrect Wi-Fi password or authentication failure"),
-            4: ("wifi_bad_key", "Wi-Fi authentication rejected (code 4)"),
-            5: ("wifi_connect_failed", "Wi-Fi association failed (code 5)"),
-            6: ("wifi_connect_failed", "Wi-Fi handshake timed out (code 6)"),
+            2: ("wifi_bad_key", "Wi-Fi key rejected (join 2)"),
+            3: ("wifi_no_ssid", "Network not found or authentication failed (join 3)"),
         }
         error_code, message = err_map.get(
             wifi_rc, ("wifi_connect_failed", f"Wi-Fi join failed (code {wifi_rc})")
@@ -1710,17 +1709,21 @@ def decode_wifi_connect_reply(tlvs: list[dict[str, Any]]) -> dict[str, Any]:
         message = f"Joined Wi-Fi AP, but DHCP failed (code {dhcp_rc})"
         saved = False
         ok = False
-    elif dns_rc != 0 or probe_rc != 0 or ws_rc != 0:
+    elif dns_rc:
+        error_code = "wifi_target_lookup"
+        message = f"Joined Wi-Fi but could not resolve the test address (lookup {dns_rc}). The hub was not tested."
+        saved = ok = False
+    elif probe_rc or not target_ip:
         error_code = "wifi_hub_unreachable"
-        message = (
-            f"Connected to Wi-Fi ({ip_str or 'no IP'}), but Home Assistant hub probe failed "
-            f"(dns={dns_rc}, probe={probe_rc}, ws={ws_rc}); credentials not saved"
-        )
-        saved = False
-        ok = False
+        message = f"Joined Wi-Fi but the hub test did not succeed (probe {probe_rc})."
+        saved = ok = False
+    elif ws_rc:
+        error_code = "wifi_save_failed" if ws_rc == 3 else "wifi_association_failed"
+        message = f"The hub answered but the mat did not confirm saving Wi-Fi (setup {ws_rc})."
+        saved = ok = False
     else:
         error_code = ""
-        message = f"Connected and saved Wi-Fi ({ip_str})" if ip_str else "Connected and saved Wi-Fi"
+        message = "Connected and saved Wi-Fi"
         saved = True
         ok = True
 
@@ -1734,8 +1737,8 @@ def decode_wifi_connect_reply(tlvs: list[dict[str, Any]]) -> dict[str, Any]:
         "dns_rc": dns_rc,
         "probe_rc": probe_rc,
         "ws_rc": ws_rc,
-        "http_status": http_status,
-        "ip": ip_str,
+        "trial_stamp": stamp if 0x80000000 <= stamp < 0xFFFFFFFF else None,
+        "target_ip": target_ip,
         "bssid": bssid,
     }
 
@@ -1798,22 +1801,22 @@ async def configure_wifi_on_stream(
 ) -> dict[str, Any]:
     """Optionally update owner hub target, join + save Wi-Fi via WPP 0x0103, and reboot."""
     owner_updated = False
-    owner_target_error = ""
     target_host = owner_host.strip()
     if target_host:
-        try:
-            await _write_owner_target(stream, target_host, owner_transport)
-            owner_updated = True
-        except Exception as err:  # noqa: BLE001
-            owner_target_error = str(err)
+        await _write_owner_target(stream, target_host, owner_transport)
+        owner_updated = True
 
     payload = encode_wifi_connect_payload(ssid, password)
-    fr = await stream.request(0x0103, payload, timeout=45.0)
+    # Multiple radio attempts, DHCP and the target probe can exceed 45 seconds.
+    try:
+        fr = await stream.request(0x0103, payload, timeout=90.0)
+    except TimeoutError:
+        raise TimeoutError("No Bluetooth join result within 90 seconds") from None
+    except Exception:  # noqa: BLE001 - a transport exception can include the entire credential frame
+        raise RuntimeError("Bluetooth did not return a Wi-Fi join result") from None
     res = decode_wifi_connect_reply(fr["tlvs"])
     res["ssid"] = ssid
     res["owner_updated"] = owner_updated
-    if owner_target_error:
-        res["owner_target_error"] = owner_target_error
     res["reboot_sent"] = False
     res["device_disconnected"] = False
 

@@ -7,6 +7,8 @@ import struct
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from custom_components.openthings import ble_ota as ble_mod
@@ -206,11 +208,10 @@ class _FakeWifiClient:
                 self.stream.on_notify(None, bytearray(wpp_encode(0x0170, tlv_encode(0x0170, rep))))
             elif cmd == 0x0103:
                 if self.fail_connect:
-                    st = bytes([3, 0, 0, 0]) + bytes([0, 0]) + struct.pack(">i", 0)
+                    st = bytes.fromhex("0201ff00 ffff ffffffff")
                     self.stream.on_notify(None, bytearray(wpp_encode(0x0103, tlv_encode(0x0106, st))))
                 else:
-                    ip = b"192.0.2.20"
-                    st = bytes([0, 0, 0, len(ip)]) + ip + bytes([0, 0]) + struct.pack(">i", 200)
+                    st = bytes.fromhex("00000004 c0000214 0000 ffffffff")
                     bssid = bytes([6]) + bytes.fromhex("112233445566")
                     self.stream.on_notify(
                         None,
@@ -246,21 +247,33 @@ def test_wifi_tlv_codecs_and_reply_states() -> None:
         [
             {
                 "type": 0x0106,
-                "hex": (bytes([0, 0, 0, 12]) + b"192.0.2.42\x00\x00"[:12] + bytes([0, 0]) + struct.pack(">i", 200)).hex(),
+                "hex": "00000004 c000022a 0000 8000007b",
             }
         ]
     )
     assert ok_rep["saved"] is True
     assert ok_rep["error_code"] == ""
+    assert ok_rep["target_ip"] == "192.0.2.42" and ok_rep["trial_stamp"] == 0x8000007B
+
+    for wire, code in (
+        ("00000100 ffff ffffffff", "wifi_target_lookup"),
+        ("00000004 c000022a 0200 ffffffff", "wifi_hub_unreachable"),
+        ("00000004 c000022a 0001 ffffffff", "wifi_association_failed"),
+        ("00000004 c000022a 0003 ffffffff", "wifi_save_failed"),
+        ("00000004 c000022a 00", "wifi_connect_failed"),
+        ("00000000 0000 ffffffff", "wifi_hub_unreachable"),
+    ):
+        failure = decode_wifi_connect_reply([{"type": 0x0106, "hex": wire}])
+        assert not failure["saved"] and failure["error_code"] == code
 
     bad_key = decode_wifi_connect_reply(
-        [{"type": 0x0106, "hex": (bytes([3, 0, 0, 0, 0, 0]) + struct.pack(">i", 0)).hex()}]
+        [{"type": 0x0106, "hex": "0201ff00 ffff ffffffff"}]
     )
     assert bad_key["saved"] is False
     assert bad_key["error_code"] == "wifi_bad_key"
 
     no_ssid = decode_wifi_connect_reply(
-        [{"type": 0x0106, "hex": (bytes([2, 0, 0, 0, 0, 0]) + struct.pack(">i", 0)).hex()}]
+        [{"type": 0x0106, "hex": "0301ff00 ffff ffffffff"}]
     )
     assert no_ssid["error_code"] == "wifi_no_ssid"
 
@@ -270,10 +283,31 @@ def test_wifi_tlv_codecs_and_reply_states() -> None:
     assert dhcp_fail["error_code"] == "wifi_dhcp_failed"
 
     hub_fail = decode_wifi_connect_reply(
-        [{"type": 0x0106, "hex": (bytes([0, 0, 0, 10]) + b"192.0.2.42" + bytes([1, 0]) + struct.pack(">i", 0)).hex()}]
+        [{"type": 0x0106, "hex": "00000004 c000022a 01ff ffffffff"}]
     )
     assert hub_fail["saved"] is False
     assert hub_fail["error_code"] == "wifi_hub_unreachable"
+
+
+def test_join_does_not_send_credentials_after_owner_failure_or_expose_payload_on_write_error():
+    commands = []
+
+    class BrokenTransport:
+        async def request(self, command, payload, **kwargs):
+            commands.append(command)
+            raise RuntimeError(f"failed to write {payload.hex()}")
+
+    async def go():
+        stream = BrokenTransport()
+        with pytest.raises(RuntimeError):
+            await configure_wifi_on_stream(stream, "Network", "test-password", owner_host="192.0.2.1:8445")
+        assert commands == [0x0170]
+        with pytest.raises(RuntimeError) as exc:
+            await configure_wifi_on_stream(stream, "Network", "test-password")
+        assert commands[-1] == 0x0103
+        assert b"test-password".hex() not in str(exc.value) and "test-password" not in str(exc.value)
+
+    asyncio.run(go())
 
 
 def test_wifi_scan_and_configure_on_stream() -> None:
@@ -313,7 +347,8 @@ def test_wifi_scan_and_configure_on_stream() -> None:
         assert res["saved"] is True
         assert res["owner_updated"] is True
         assert client.owner_host == "192.0.2.10:8445"
-        assert res["ip"] == "192.0.2.20"
+        assert res["target_ip"] == "192.0.2.20"
+        assert res["trial_stamp"] is None
         assert res["bssid"] == "11:22:33:44:55:66"
         assert res["reboot_sent"] is True
         assert res["device_disconnected"] is True

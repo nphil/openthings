@@ -32,17 +32,26 @@ The mat answered, but none of its Bluetooth services is one OpenThings can talk 
 
 ## Moving a Mat to Another Wi-Fi Network
 
-Open **Settings > Firmware > Change Wi-Fi** on the card (admin only; the mat must have been set up through the wizard once, so OpenThings holds its Bluetooth address and key).
+Open **Settings > Firmware > Change Wi-Fi** as an administrator, with both sides of the bed empty.
+
+**Firmware 115 or later with a device secret:** type the 2.4 GHz network name and password and choose **Change Wi-Fi**. Leave the power connected. Allow 5 minutes for an encrypted check-in and up to 15 more for the mat to test the network and confirm the result. It normally needs no restart. A missed wake-up packet only means waiting for the next check-in.
+
+- **No encrypted check-in:** nothing was sent. Check that the mat can still reach the hub over HTTPS, or use **Use Bluetooth recovery**.
+- **No result:** the request was offered but the move is unconfirmed. Check which network the router shows before retrying. Do not start a second move while a trial is running.
+- **Mat reply 6 / 7:** join / address failed. Join 2 points to the key; join 3 can mean network not found or authentication failure. **8 / 9:** the hub could not be reached / the new network was lost. The mat attempted rollback. **10:** interrupted, for instance someone got into bed.
+- **Lookup 1:** the mat got an address but never tested Home Assistant. Earlier Bluetooth firmware first looks up a factory address. On 116 the test uses the configured hub. Check that the owner address is a reachable local IPv4 address. **Probe 1 / 2** means the hub test ran and failed; check routing and the configured port, not the Wi-Fi password.
+
+**Older firmware or Bluetooth recovery:** OpenThings needs the mat's Bluetooth address and login key from setup.
 
 1. Keep the mat within a few metres of a Home Assistant Bluetooth adapter or proxy. A set-up mat only turns on Bluetooth when asked: scanning and joining ask it, and it answers at its next check-in, usually within 4 minutes (the card shows a clock). To skip the wait, unplug the mat's power for 3 seconds and plug it back in; it answers within about 20 seconds. You can also skip the scan and type the network name.
 2. Pick the network from the list or type its name (2.4 GHz only), enter the password and click **Join network**. The mat restarts by itself to switch networks; you do not restart it.
-3. The mat joins, restarts, and OpenThings waits up to 3 minutes for it to check in again. The card then shows the new address.
+3. Older firmware gets 3 minutes to check in again. A 116 move waits for the signed result as above. The card shows the address from the check-in, not the test target.
 
 - **"The mat did not answer the wake request: no Bluetooth signal from it in N seconds"**: the mat never started advertising after the request. Unplug its power for 3 seconds, plug it back in and try again within a minute.
 - **"Home Assistant saw the mat's Bluetooth signal but could not connect ... best signal was -81 dBm (weak)"**: the signal reached Home Assistant but a connection did not hold, even after 3 tries that each woke the mat again. Move the mat closer to a Bluetooth adapter or proxy (the log line `connecting through source=... rssi=...` shows which one was used), then try again within a minute.
 - **"... rejected the Bluetooth login"**: OpenThings holds a different key than the mat. Run the Setup Wizard for this mat again.
 - **"The Bluetooth link dropped ... before the mat confirmed the change"**: the mat was connected and may have switched network anyway. Wait 3 minutes and see whether it appears again; if not, try again.
-- **The button is greyed out, "Someone is in this bed"**: the mat restarts when it changes network, which would cut the sleep tracking. This covers the mat and its partner on the same bed. Try again with the bed empty.
+- **The button is greyed out because the bed is occupied:** either mat on the same bed can block a change. Try again with both sides empty.
 - **"The Wi-Fi password was not accepted" / "cannot see that Wi-Fi network"**: the mat tried the network before saving it and was not restarted, so it is still on its old network. Check the name, the password and that it is a 2.4 GHz network.
 - **"Cannot reach Home Assistant from there"**: the mat joined but could not reach this Home Assistant from the new network (often a guest or isolated network). Pick the network Home Assistant is on.
 - **"Has not checked in for 3 minutes"**: the mat joined the new network but did not report. It may still be starting up and checks in by itself. If it never appears, copy the report and open an issue; as a last resort run the Setup Wizard again.
