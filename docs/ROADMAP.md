@@ -21,9 +21,10 @@ The short list: what is happening, what waits on the owner, what needs nights an
 
 **Needs nights in the bed (nothing to build first)**
 - Snoring clip level and triggering (B1, B9, B10), awake push before getting up (B8), slow card updates while in bed (B22), the partner-signal rule letting go late (B5), heart-rate coverage on the right mat (B11), air loss when empty (B12), sitting up in bed shown as away (B17, both mats now have the `111` exit rule), a listened-to clip (B3).
-- Bed state sensor in the automations (Away / Awake in bed / Asleep), then the position test with live readings (flat, elbow, sitting, out of bed).
+- The position test with live readings (flat, elbow, sitting, out of bed).
 
 **Needs nothing more (done)**
+- Bed state in the reference bed's automations: reviewed 2026-12-20, no change. The two that use the mats (noise machine, projector off after falling asleep) already use the right sensors: `Bed state` presence is exactly `In bed`, and its `asleep` comes after 3 minutes instead of 10, which would only switch the projector off sooner. `Asleep` stays the sensor for automations; `Bed state` is for the card and for future "awake in bed" automations.
 - Wi-Fi changes without Bluetooth, instant wake, re-key with account heal, the GitHub issue 3 setup hang (time limits, cancel, a report that names the stalled step), hub sessions and access control, stored-data safety, card accuracy and speed, the README and legal pages.
 
 ## Current Field Test and Open Items (state after the 0.10.19 beta)
@@ -134,7 +135,7 @@ Other open items:
 
 1. **Baseline release** with firmware `119` (see At a Glance), then `119` on both mats and clips plus Detailed night data on for both.
 2. **Nights on the baseline:** morning reviews in the order of the review steps above; the items under "Needs nights".
-3. **Bed state sensor in the automations**, then the position test with live readings.
+3. **Position test with live readings** (Bed state in automations reviewed: no change needed).
 4. **Score formula review** with the owner on 2026-12-27 (B14).
 5. **Mat pressure after restarts (B12):** find the stock startup routine that drives the pump and whether it has an upper limit; if it has none, skip the pump-up when the mat is already firm. Hub side: warn in the support report and on the card when a mat's empty pressure is unusually high, and keep test restarts to a minimum until then. Highest seen: 115 mmHg in bed and 88 mmHg empty (right mat, 2026-12-20).
 6. **Firmware follow-up from the `119` review:** when the mat cannot read its replay history (a flash read error, never seen), it drops a Wi-Fi change from the card without a report. The mat stays on its network; the card says "unconfirmed" after about 15 minutes. Fix: answer with a storage-error outcome for that request.
