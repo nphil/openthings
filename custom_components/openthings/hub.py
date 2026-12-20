@@ -1999,7 +1999,12 @@ class OpenThingsHub:
         if staged is None:
             return 0
         if int(staged.get("bytes_served") or 0) == 0 and self.bed_occupied_blocker(dev.mac) is not None:
+            staged["held"] = True  # remembered, so the nudge is armed again once the bed is empty
             return 0  # held: the offer is not made, so no nudge is spent either
+        if staged.pop("held", None) and int(staged.get("offers") or 0) == 0:
+            # The offer was held (or handed back) while the bed was occupied; the one reopen nudge
+            # may have been used before that. The mat keeps its session open, so ask again now.
+            staged["reopen_nudges"] = 0
         if (
             staged.get("completed")
             or int(staged.get("bytes_served") or 0) > 0
@@ -3004,6 +3009,7 @@ class OpenThingsHub:
                 staged = None
             elif staged is not None and self.bed_occupied_blocker(dev.mac) is not None:
                 # Someone is in that bed: the offer is held, not spent, until it is empty.
+                staged["held"] = True
                 if not staged.get("held_logged"):
                     staged["held_logged"] = True
                     _LOGGER.info("Holding Wi-Fi OTA offer mac=%s while the bed is occupied", dev.mac)
@@ -3442,6 +3448,7 @@ class OpenThingsHub:
             # begun is always finished. The offer is handed back for the next check-in.
             staged["offers"] = max(0, int(staged.get("offers") or 0) - 1)
             staged["close_nudges"] = min(int(staged.get("close_nudges") or 0), staged["offers"])
+            staged["held"] = True
             _LOGGER.info("Refused Wi-Fi OTA download mac=%s while the bed is occupied", mac)
             return web.Response(status=503, headers={"Retry-After": "120"}, text="Bed occupied")
 

@@ -263,3 +263,45 @@ def test_the_tick_and_the_download_agree_on_when_a_staged_update_has_expired(tmp
         assert resp.status == 404 and hub.wifi_ota_install_status(LEFT) == "expired"
 
     asyncio.run(go())
+
+
+def test_a_held_offer_asks_the_mat_to_reopen_its_session_again_once_the_bed_is_empty(tmp_path: Path) -> None:
+    """The one reopen nudge is used up before the bed fills; the mat keeps its session otherwise."""
+
+    async def go() -> None:
+        hub = make_hub(tmp_path)
+        image = make_container(116)
+        hub.devices[LEFT].firmware_version = 115
+        hub.stage_wifi_ota(LEFT, image, expected_sha256=digest(image))
+        assert hub._session_nudge_status(hub.devices[LEFT]) == 2555  # spent while the bed was empty
+        assert hub._session_nudge_status(hub.devices[LEFT]) == 0
+
+        get_in_bed(hub, RIGHT)
+        _sid, resp = await login(hub, LEFT, SECRET, remote="192.0.2.10", fw=115)
+        assert "blc" not in body_of(resp)["body"]["syp"]
+        assert hub._session_nudge_status(hub.devices[LEFT]) == 0
+
+        get_out_of_bed(hub, RIGHT)
+        assert hub._session_nudge_status(hub.devices[LEFT]) == 2555, "armed again by the release"
+        assert hub._session_nudge_status(hub.devices[LEFT]) == 0, "and only once"
+        _sid, resp = await login(hub, LEFT, SECRET, remote="192.0.2.10", fw=115)
+        assert body_of(resp)["body"]["syp"]["blc"].startswith("https://")
+
+    asyncio.run(go())
+
+
+def test_an_offer_handed_back_by_a_refused_download_is_nudged_again_when_the_bed_empties(tmp_path: Path) -> None:
+    async def go() -> None:
+        hub = make_hub(tmp_path)
+        image = make_container(116, 0x4000)
+        token = hub.stage_wifi_ota(LEFT, image, expected_sha256=digest(image))["token"]
+        staged = hub._wifi_ota[LEFT]
+        staged.update(offers=1, close_nudges=1, reopen_nudges=1)
+        get_in_bed(hub, LEFT)
+        assert (await hub._handle_firmware_download(DownloadReq(token))).status == 503
+
+        get_out_of_bed(hub, LEFT)
+        assert hub._session_nudge_status(hub.devices[LEFT]) == 2555
+        assert hub._session_nudge_status(hub.devices[LEFT]) == 0
+
+    asyncio.run(go())
