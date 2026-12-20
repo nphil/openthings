@@ -342,6 +342,15 @@ def _by_minute(rows: dict[int, Row] | None) -> dict[int, Row]:
     return {_minute(ts): row for ts, row in rows.items()} if rows else {}
 
 
+def index_rows(rows_by_section: Rows) -> Rows:
+    """Re-key every section by the minute each row starts in, once per revision of the rows.
+
+    `derive_night_detail` pays for this on every call unless it is handed rows that went
+    through here (``indexed=True``).
+    """
+    return {name: _by_minute(rows) for name, rows in rows_by_section.items()}
+
+
 def _pct(value: float, total: float) -> float:
     return round(max(0.0, min(100.0, value / total * 100.0)), 1)
 
@@ -369,18 +378,22 @@ def derive_night_detail(
     minute_ts: list[int],
     sleep_start_ts: int | None,
     sleep_end_ts: int | None,
+    indexed: bool = False,
 ) -> dict[str, Any]:
     """Per-minute series (aligned 1:1 with ``minute_ts``) and night statistics.
 
     ``rows_by_section`` is ``{NAME: {start_time: {column: int}}}``. A minute without a debug
     row gets ``None`` in the series of that section. Statistics only look at in-bed minutes
     inside ``[sleep_start_ts, sleep_end_ts]``; ``detail["available"]`` needs at least
-    ``MIN_DETAIL_MINUTES`` in-bed minutes that have an ASLEEP row.
+    ``MIN_DETAIL_MINUTES`` in-bed minutes that have an ASLEEP row. ``indexed=True`` says the
+    rows already went through `index_rows`.
     """
-    asleep = _by_minute(rows_by_section.get("ASLEEP"))
-    hrv = _by_minute(rows_by_section.get("HRV"))
-    snoring = _by_minute(rows_by_section.get("SNORING"))
-    limbs = _by_minute(rows_by_section.get("LM"))
+    if not indexed:
+        rows_by_section = index_rows(rows_by_section)
+    asleep = rows_by_section.get("ASLEEP") or {}
+    hrv = rows_by_section.get("HRV") or {}
+    snoring = rows_by_section.get("SNORING") or {}
+    limbs = rows_by_section.get("LM") or {}
 
     series: dict[str, list[Any]] = {k: [] for k in _SERIES_KEYS}
     in_window = sleep_start_ts is not None and sleep_end_ts is not None

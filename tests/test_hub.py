@@ -282,7 +282,9 @@ def test_tls13_keepalive_pipeline_and_hardware_switches(tmp_path: Path) -> None:
                 assert r7["status"] == 0
 
                 snap = hub.devices[TEST_MAC].engine.current_snapshot()
-                assert snap["heart_rate"] == 54.5
+                # The mat is empty now: the night's reading is history, not a live heart rate.
+                assert snap["heart_rate"] is None
+                assert snap["average_heart_rate"] == 54.5
                 assert snap["hrv_rmssd"] == 41
                 assert snap["mat_temperature"] == 29.1
             finally:

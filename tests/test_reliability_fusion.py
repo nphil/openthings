@@ -2,29 +2,16 @@
 
 from __future__ import annotations
 
-import ast
 import copy
-from pathlib import Path
-from typing import Any
 
 from custom_components.openthings.dual_mat_fusion import build_fused_snapshot, fuse_night_session
+from fusion_fixtures import build_cuddle_lockout_pair
 from custom_components.openthings.sleep_engine import MinuteSample, SleepEngine
 
 MAC = "aa:bb:cc:dd:ee:11"
 
 
-def _load_builder():
-    src = (Path(__file__).parent / "test_dual_mat_fusion.py").read_text()
-    fn = next(
-        x for x in ast.parse(src).body
-        if isinstance(x, ast.FunctionDef) and x.name == "_build_cuddle_lockout_pair"
-    )
-    ns: dict[str, Any] = {"SleepEngine": SleepEngine, "Any": Any}
-    exec(compile(ast.Module([fn], []), "builder", "exec"), ns)
-    return ns["_build_cuddle_lockout_pair"]
-
-
-build = _load_builder()
+build = build_cuddle_lockout_pair
 
 
 def _recovered(sn, pe) -> int:

@@ -12,7 +12,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import shutil
 import time
 from typing import Any
 import zipfile

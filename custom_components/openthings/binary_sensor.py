@@ -121,7 +121,7 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
         dev = self.hub.devices.get(self.mac)
         if dev is None:
             return None
-        if dev.last_seen == 0 and not dev.engine.nights and dev.engine.last_presence_ts == 0:
+        if dev.last_seen <= 0:
             if self._restored_state is not None:
                 return self._restored_state == "on"
             return None
@@ -232,18 +232,25 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
         )
 
 
-def build_shared_bed_entities(hub: OpenThingsHub) -> list[OpenThingsSharedBedBinarySensor]:
-    """Create shared-bed sensors strictly for beds with two or more mats."""
+def build_shared_bed_entities(
+    hub: OpenThingsHub, added_beds: set[str] | None = None
+) -> list[OpenThingsSharedBedBinarySensor]:
+    """Create shared-bed sensors strictly for beds with two or more mats.
+
+    Beds already in ``added_beds`` are skipped, and the beds returned are recorded in it.
+    """
+    seen = added_beds if added_beds is not None else set()
     entities: list[OpenThingsSharedBedBinarySensor] = []
     for bed in hub.list_beds():
-        if len(bed["device_macs"]) >= 2:
-            for kind in _SHARED_KINDS:
-                for mode in ("anyone", "both"):
-                    entities.append(
-                        OpenThingsSharedBedBinarySensor(
-                            hub, bed["bed_id"], bed["bed_name"], mode, kind
-                        )
-                    )
+        bed_id = bed["bed_id"]
+        if len(bed["device_macs"]) < 2 or bed_id in seen:
+            continue
+        seen.add(bed_id)
+        for kind in _SHARED_KINDS:
+            for mode in ("anyone", "both"):
+                entities.append(
+                    OpenThingsSharedBedBinarySensor(hub, bed_id, bed["bed_name"], mode, kind)
+                )
     return entities
 
 
@@ -267,18 +274,7 @@ async def async_setup_entry(
 
     @callback
     def _sync_shared_beds(_mac: str = "") -> None:
-        new_entities: list[BinarySensorEntity] = []
-        for bed in hub.list_beds():
-            bed_id = bed["bed_id"]
-            if len(bed["device_macs"]) >= 2 and bed_id not in added_beds:
-                added_beds.add(bed_id)
-                for kind in _SHARED_KINDS:
-                    for mode in ("anyone", "both"):
-                        new_entities.append(
-                            OpenThingsSharedBedBinarySensor(
-                                hub, bed_id, bed["bed_name"], mode, kind
-                            )
-                        )
+        new_entities: list[BinarySensorEntity] = list(build_shared_bed_entities(hub, added_beds))
         if new_entities:
             async_add_entities(new_entities)
 

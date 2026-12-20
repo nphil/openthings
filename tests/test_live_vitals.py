@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 import pytest
 
+from async_helpers import until
 from custom_components.openthings.live_vitals import LiveVitalsEstimator
 
 Frame = tuple[int, int, bool]
@@ -169,6 +170,18 @@ def test_uptime_restart_and_gap_do_not_produce_wild_values() -> None:
     assert res[-1]["state"] == "ok"
     # right after each break there is no stale number
     assert any(r["state"] == "measuring" for r in res[25:45])
+
+
+def test_a_late_packet_neither_restarts_nor_disturbs_the_estimate() -> None:
+    frames = synth(150, drop=0.0, jitter_ms=0)
+    # Every 7th frame arrives two frames late (the network reordered it).
+    swapped = list(frames)
+    for i in range(7, len(swapped) - 2, 7):
+        swapped[i], swapped[i + 1], swapped[i + 2] = swapped[i + 1], swapped[i + 2], swapped[i]
+    res = run(swapped)
+    assert [r["state"] for r in res].count("measuring") == [r["state"] for r in run(frames)].count("measuring")
+    assert res[-1]["state"] == "ok"
+    assert 59 <= res[-1]["hr_bpm"] <= 65
 
 
 def test_low_frame_rate_is_reported_not_guessed() -> None:
@@ -337,7 +350,7 @@ def test_websocket_vitals_subscription_and_time_limit(tmp_path: Path, monkeypatc
         _feed(hub, synth(30, drop=0.0))
         frame_events = [m for m in sent if m.get("event") == "frame"]
         assert any("vitals" in m["frame"] for m in frame_events)
-        await asyncio.sleep(0.35)
+        await until(lambda: 7 not in subs)
         assert 7 not in subs and TEST_MAC not in hub._calib_vitals
         assert sent[-1] == {"event": "ended", "reason": "time_limit"}
 
@@ -364,7 +377,7 @@ def test_record_live_stream_collects_frames_and_keeps_five_files(tmp_path: Path,
         async def feeder() -> None:
             for i, (up, press, in_bed) in enumerate(frames):
                 hub._on_udp_datagram(_packet(1 + i, up, press, in_bed), ("127.0.0.1", 40000))
-                await asyncio.sleep(0.004)
+                await asyncio.sleep(0)  # let the loop run between datagrams
 
         task = asyncio.create_task(feeder())
         res = await hub.async_record_live_stream(TEST_MAC, 0.4)
@@ -395,7 +408,7 @@ def test_record_live_stream_refuses_old_firmware_and_second_recording(tmp_path: 
         assert res["error"] == "firmware_upgrade_required"
         hub.devices[TEST_MAC].firmware_version = 104
         first = asyncio.create_task(hub.async_record_live_stream(TEST_MAC, 0.2))
-        await asyncio.sleep(0.02)
+        await until(lambda: TEST_MAC in hub._recording_macs)
         assert (await hub.async_record_live_stream(TEST_MAC, 0.01))["error"] == "already_recording"
         assert (await first)["ok"] is True
 
