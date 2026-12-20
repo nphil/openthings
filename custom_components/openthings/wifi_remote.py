@@ -93,6 +93,7 @@ OUTCOMES = {
     8: "hub_unreachable",
     9: "lost",
     10: "interrupted",
+    11: "radio_busy",  # firmware 117: the stock radio request failed, no join was tried
 }
 # Detail of `join_failed`: the stock Wi-Fi result code the mat saw on the new network.
 JOIN_DETAILS = {
@@ -108,6 +109,7 @@ _MESSAGES = {
     "no_dhcp": "The mat joined the new network but got no address from the router, so it stayed on its old network.",
     "hub_unreachable": "The mat joined the new network but could not reach this hub from there, so it went back to its old network. The new network needs to reach Home Assistant.",
     "lost": "The mat could not stay on the new network and is back on its old one.",
+    "radio_busy": "The mat's Wi-Fi radio was busy and could not start the test, so nothing was changed and it stayed on its old network.",
     "interrupted": "The bed was occupied or the check-in was interrupted. Try again with the bed empty.",
     "no_answer": "The mat did not answer after several check-ins. Nothing was changed on the Home Assistant side; try again.",
     "restarted": "Home Assistant restarted before the mat took the change. Nothing was changed; start it again.",

@@ -132,6 +132,8 @@ _JOIN_FAILURES: dict[str, tuple[str, str]] = {
         "Check the network name and password, and that it is a 2.4 GHz network, then try again.",
     ),
 }
+# Advice for the outcomes the mat itself reports (wifi_remote.OUTCOMES) that have a simple next step.
+_OUTCOME_HINTS = {"radio_busy": "Try again in a minute. If it keeps happening, restart the mat."}
 _NOT_CHANGED = " The mat was not restarted and keeps its current network."
 
 
@@ -546,7 +548,8 @@ class WifiChangeManager:
                     job.deadline_at = None
                     return
                 if reply["state"] != PENDING:
-                    self._fail(job, reply.get("outcome", "cancelled"), reply.get("message", "The change stopped."), "")
+                    outcome = reply.get("outcome", "cancelled")
+                    self._fail(job, outcome, reply.get("message", "The change stopped."), _OUTCOME_HINTS.get(outcome, ""))
                     return
                 if reply["offers"] and job.stage != "waiting_report":
                     job.stage = "waiting_report"

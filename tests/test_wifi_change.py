@@ -858,7 +858,7 @@ def _reply(hub, stamp, code):
     hub.wifi_remote.handle_report(dev, head + struct.pack("<Q", siphash24(admin_key(MAT_A, dev.secret), head)))
 
 
-@pytest.mark.parametrize(("version", "outcome"), [(115, 1), (116, 1), (116, 8)])
+@pytest.mark.parametrize(("version", "outcome"), [(115, 1), (116, 1), (116, 8), (117, 11)])
 def test_card_waits_for_the_signed_move_not_a_recent_checkin(tmp_path, monkeypatch, ble_calls, version, outcome):
     hub = _hub(tmp_path)
     dev = hub.devices[MAT_A]
@@ -888,8 +888,11 @@ def test_card_waits_for_the_signed_move_not_a_recent_checkin(tmp_path, monkeypat
         if outcome == 1:
             assert result["state"] == "done" and result["ip"] == dev.last_ip
         else:
-            assert result["state"] == "failed" and result["mat_report"]["reply"] == 8
-            assert "mat reply 8" in result["error"]
+            assert result["state"] == "failed" and result["mat_report"]["reply"] == outcome
+            assert f"mat reply {outcome}" in result["error"]
+            if outcome == 11:  # the radio request failed: its own code, never read as a join failure
+                assert result["error_code"] == "radio_busy" and "radio was busy" in result["error"]
+                assert "Try again in a minute" in result["hint"]
         assert PASSWORD not in repr(conn.out)
 
     asyncio.run(go())
