@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.16
 
 ### Fixed
 - **Change Wi-Fi no longer gives up on a stale Bluetooth signal.** A join after a scan used the scan's cached advertisement (up to 25 s old) through the same weak proxy and failed 46 s after the click while a stronger proxy existed. The join and the scan now connect only on an advertisement seen after they asked the mat to wake, through the proxy with the best recent signal (the scan's proxy is kept when nearly as strong), and a failed connect wakes the mat again and retries, up to 3 connects within 5 minutes.
