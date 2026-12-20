@@ -218,13 +218,20 @@ def decode_telemetry_packet(payload: bytes, key: bytes) -> dict[str, Any] | None
     }
 
 
+# A recording that caught fewer live frames than this says nothing about the spot.
+MIN_SPOT_SAMPLES = 5
+
+
 def compute_spot_recommendation(
     empty_mmhg: float | None,
     occ_samples: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Compute material/Z-height-agnostic placement score and calibrated thresholds."""
-    if not occ_samples:
-        raise ValueError("At least one occupied sample is required")
+    if len(occ_samples) < MIN_SPOT_SAMPLES:
+        raise ValueError(
+            f"At least {MIN_SPOT_SAMPLES} live samples are needed to score a spot "
+            f"(got {len(occ_samples)})"
+        )
 
     occ_press = [float(s["press_mmhg"]) for s in occ_samples if s.get("press_mmhg") is not None]
     if not occ_press:

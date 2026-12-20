@@ -58,6 +58,8 @@ from .const import (
     slugify_bed_id,
 )
 from .debug_streams import SECTION_NAMES
+from .hub import OVERVIEW_RECENT_NIGHTS
+from .presence import mat_freshness
 from .snore_clips import SNORE_CLIPS_MIN_FIRMWARE, valid_epoch
 from .importers import (
     async_discover_sleep_sources,
@@ -246,6 +248,15 @@ def _serialize_device_summary(
         "sleep_push_evidence": [dict(e) for e in dev.sleep_push_evidence],
         "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
         "last_seen": dev.last_seen,
+        # "never_seen" | "stale" | "fresh": what the card may call live. A mat that has not
+        # reported is never shown as asleep, in bed or live whatever its last stored state was.
+        "freshness": (
+            hub.mat_freshness(dev.mac)
+            if hub is not None
+            else mat_freshness(dev.last_seen, bool(dev.engine.in_bed), time.time())
+        )
+        if dev.model == MODEL_WSM02
+        else None,
         "last_ip": dev.last_ip,
         "last_sync_latency_ms": dev.last_sync_latency_ms,
         "session_count": dev.session_count,
@@ -318,7 +329,9 @@ async def ws_get_sleep_data(
     night_id = msg.get("night_id")
     current = hub.get_sleep_snapshot(dev.mac)
     detail = hub.get_night_detail(dev.mac, night_id)
-    overview = hub.get_sleep_overview(dev.mac, nights=MAX_STORED_NIGHTS)
+    # Only the recent nights travel with every refresh; the rest of the year is `get_sleep_history`,
+    # fetched when `history_rev` changes.
+    overview = await hub.async_get_sleep_overview(dev.mac, nights=OVERVIEW_RECENT_NIGHTS)
 
     # Find matching bed record (so UI renders shared King Left/Right or "+ Add mat")
     active_bed = None
@@ -350,6 +363,8 @@ async def ws_get_sleep_data(
             "current": current,
             "night_detail": detail,
             "overview": overview,
+            "history_rev": hub.sleep_history_rev(dev.mac),
+            "recent_nights": OVERVIEW_RECENT_NIGHTS,
             "ui_settings": dict(hub.ui_settings),
             "storage_status": hub.get_storage_status(),
             "devices": [_serialize_device_summary(d, hass, hub) for d in hub.devices.values()],
@@ -362,6 +377,7 @@ async def ws_get_sleep_data(
         vol.Required("type"): f"{DOMAIN}/get_sleep_history",
         vol.Optional("mac"): str,
         vol.Optional("nights", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=MAX_STORED_NIGHTS)),
+        vol.Optional("skip", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_STORED_NIGHTS)),
     }
 )
 @websocket_api.async_response
@@ -378,7 +394,10 @@ async def ws_get_sleep_history(
     if dev is None or dev.model != MODEL_WSM02:
         connection.send_result(msg["id"], {"nights": []})
         return
-    connection.send_result(msg["id"], hub.get_sleep_overview(dev.mac, nights=msg["nights"]))
+    page = await hub.async_get_sleep_overview(dev.mac, nights=msg["nights"], skip=msg["skip"])
+    connection.send_result(
+        msg["id"], {**page, "skip": msg["skip"], "history_rev": hub.sleep_history_rev(dev.mac)}
+    )
 
 
 @websocket_api.websocket_command(

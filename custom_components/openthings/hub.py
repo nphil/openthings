@@ -14,7 +14,7 @@ import secrets
 import socket
 import ssl
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -73,20 +73,27 @@ from .const import (
     slugify_bed_id,
 )
 from .dual_mat_fusion import (
+    FrozenFusionInput,
+    FusionCache,
     build_fused_night_detail,
-    build_fused_overview,
     build_fused_snapshot,
+    freeze_fusion_input,
+    fuse_frozen,
+    fused_overview_row,
+    fusion_key,
     live_partner_signal,
 )
-from .debug_streams import derive_night_detail
+from .debug_streams import derive_night_detail, index_rows
 from .live_vitals import LiveVitalsEstimator
-from .presence import mat_is_stale, newer_presence
+from .presence import mat_freshness, mat_is_stale, newer_presence
 from .sleep_engine import (
     SleepEngine,
     _derive_night_metrics,
     _opt_float,
     _opt_int,
     compute_withings_score,
+    history_page,
+    overview_row,
 )
 from .rekey import REPORT_MAGIC as REKEY_REPORT_MAGIC, RekeyManager
 from .wifi_remote import REPORT_MAGIC as WIFI_REPORT_MAGIC, WifiRemoteManager
@@ -115,6 +122,10 @@ WIFI_OTA_TTL_S = 7200
 STALE_CHECK_INTERVAL = timedelta(seconds=60)
 # Live view: a mat told to stream (header dispatched) that sends nothing for this long
 # cannot reach the hub's UDP port from where it is.
+# A live frame at most this far behind the newest one (in sequence and in mat uptime) is a
+# late packet; a mat restart drops both counters by far more.
+UDP_REORDER_SEQ = 64
+UDP_REORDER_MS = 5000
 LIVE_NO_FRAMES_S = 15.0
 # How long a mat normally takes to pick up the live command at its next check-in.
 LIVE_CHECKIN_MAX_S = 120
@@ -326,6 +337,68 @@ def _write_live_recording(out_dir: Path, mac: str, started: int, data: dict[str,
     return name
 
 
+# The card's refresh carries this many nights; the rest of the year is fetched separately and
+# only when `sleep_history_rev` says it changed.
+OVERVIEW_RECENT_NIGHTS = 14
+_OVERVIEW_SLICE = 8  # nights planned per event-loop turn when a long history page is built
+
+
+@dataclass
+class _OverviewEntry:
+    nid: str
+    row: dict[str, Any] | None
+    stats: dict[str, Any] | None
+    night: Any
+    rev: int
+    fusion_key: tuple[Any, ...] | None
+    scope: str
+    stats_key: tuple[Any, ...] | None
+
+
+@dataclass
+class _OverviewJob:
+    entry: _OverviewEntry
+    frozen: FrozenFusionInput | None
+    minute_ts: list[int] | None
+    partner_mac: str | None
+
+
+@dataclass
+class _OverviewPlan:
+    base: dict[str, Any]
+    mac: str
+    entries: list[_OverviewEntry]
+    jobs: list[_OverviewJob]
+    partner_mac: str | None
+    debug_rows: dict[str, dict[int, dict[str, int]]]
+
+
+def _compute_overview_jobs(
+    jobs: list[_OverviewJob], debug_rows: dict[str, dict[int, dict[str, int]]]
+) -> dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]]:
+    """Fuse and derive detail for the uncached nights. Pure: runs in an executor thread."""
+    out: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+    for job in jobs:
+        row = None
+        if job.frozen is not None:
+            row = fused_overview_row(job.frozen.night, fuse_frozen(job.frozen, job.partner_mac or ""))
+        known = row or job.entry.row
+        detail = None
+        if debug_rows and known is not None:
+            minute_ts = job.minute_ts
+            if job.frozen is not None:
+                minute_ts = sorted(job.frozen.night.samples)
+            detail = derive_night_detail(
+                debug_rows,
+                minute_ts or [],
+                known.get("sleep_start_ts"),
+                known.get("sleep_end_ts"),
+                indexed=True,
+            )["detail"]
+        out[job.entry.nid] = (row, detail)
+    return out
+
+
 class OpenThingsHub:
     """In-process TLS 1.3 and HTTP ingestion hub for Withings hardware."""
 
@@ -424,8 +497,8 @@ class OpenThingsHub:
             else None
         )
         self._mat_reports: dict[str, list[dict[str, int]]] = {}
-        # Opt-in snoring audio clips (WSM02 v107+): the store does disk I/O in the executor,
-        # the index is the in-memory list the event loop reads ({mac: [{epoch, duration_s, ...}]}).
+        # Opt-in snoring audio clips (WSM02 firmware SNORE_CLIPS_MIN_FIRMWARE and newer): the
+        # store does disk I/O in the executor, the index is the in-memory list the event loop reads ({mac: [{epoch, duration_s, ...}]}).
         self._clip_store: SnoreClipStore | None = (
             SnoreClipStore(Path(hass.config.path("openthings_data")) / "snore_clips")
             if hass is not None
@@ -438,7 +511,10 @@ class OpenThingsHub:
         # replaced wholesale (never edited in place) so reads on the event loop never touch disk.
         self._debug_rows: dict[str, dict[str, dict[int, dict[str, int]]]] = {}
         self._debug_rev: dict[str, int] = {}
-        self._detail_cache: dict[tuple[str, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        self._detail_cache: OrderedDict[
+            tuple[str, str], tuple[tuple[Any, ...], dict[str, Any]]
+        ] = OrderedDict()
+        self._fusion_cache = FusionCache()
         self._snap_detail_cache: dict[str, tuple[dict[str, Any], int, dict[str, Any]]] = {}
         self._store: Any = (
             Store(hass, STORAGE_VERSION, STORAGE_KEY)
@@ -626,7 +702,9 @@ class OpenThingsHub:
         cached = self._fusion_snap_cache.get(norm)
         if cached is not None and cached[0] == cache_key:
             return self._with_snapshot_detail(dev, cached[1])
-        snap = build_fused_snapshot(dev.engine, partner.engine, partner.mac)
+        snap = build_fused_snapshot(
+            dev.engine, partner.engine, partner.mac, self._fusion_cache, f"{norm}|{partner.mac}"
+        )
         if dev.engine.partner_signal and dev.engine.in_bed:
             # The mat's newest minutes describe the partner: no stage or vitals for this sleeper.
             snap = {**snap, "sleep_stage": "awake", "heart_rate": None, "respiratory_rate": None}
@@ -656,7 +734,12 @@ class OpenThingsHub:
             result = dev.engine.get_night_detail(night_id)
         else:
             result = build_fused_night_detail(
-                dev.engine, partner.engine, partner.mac, night_id=night_id
+                dev.engine,
+                partner.engine,
+                partner.mac,
+                night_id=night_id,
+                cache=self._fusion_cache,
+                scope=f"{norm}|{partner.mac}",
             )
         rows = self._debug_rows.get(norm)
         if result is None or not rows:
@@ -666,6 +749,7 @@ class OpenThingsHub:
             result["series"]["t"],
             result.get("sleep_start_ts"),
             result.get("sleep_end_ts"),
+            indexed=True,
         )
         if not derived["detail"]["matched_minutes"]:
             return result
@@ -675,32 +759,163 @@ class OpenThingsHub:
             "detail": derived["detail"],
         }
 
-    def get_sleep_overview(self, mac: str, nights: int = 14) -> dict[str, Any]:
-        """Return multi-night sleep overview, applying dual-mat fusion on shared beds."""
+    def get_sleep_overview(self, mac: str, nights: int = 14, skip: int = 0) -> dict[str, Any]:
+        """Multi-night overview (newest first, ``skip`` newest nights left out), fused on shared beds.
+
+        Per-night results come from caches keyed by the revisions they depend on, so a repeat
+        call is cheap; a cold call computes inline. The WebSocket API uses the awaitable
+        `async_get_sleep_overview`, which does the same work in an executor.
+        """
+        plan = self._plan_overview(mac, nights, skip)
+        return self._finish_overview(plan, _compute_overview_jobs(plan.jobs, plan.debug_rows))
+
+    async def async_get_sleep_overview(
+        self, mac: str, nights: int = 14, skip: int = 0
+    ) -> dict[str, Any]:
+        """`get_sleep_overview` with the uncached nights computed off the event loop.
+
+        A long page is planned and computed in slices of ``_OVERVIEW_SLICE`` nights, so the
+        copying of each slice's inputs never holds the event loop for long.
+        """
+        if nights <= _OVERVIEW_SLICE:
+            return await self._overview_slice(mac, nights, skip)
+        ordered_ids = None
+        dev = self.devices.get(normalize_mac(mac))
+        if dev is not None and dev.model == MODEL_WSM02:
+            ordered_ids = len(history_page(dev.engine.history_ids(), nights, skip))
+        total = ordered_ids or 0
+        result: dict[str, Any] | None = None
+        rows: list[dict[str, Any]] = []
+        # Slices run newest first: `skip` counts from the newest night.
+        done = 0
+        while done < total:
+            take = min(_OVERVIEW_SLICE, total - done)
+            part = await self._overview_slice(mac, take, skip + done)
+            result = result or part
+            rows.extend(part["nights"])
+            done += take
+        if result is None:
+            return await self._overview_slice(mac, nights, skip)
+        return {**result, "nights": rows}
+
+    async def _overview_slice(self, mac: str, nights: int, skip: int) -> dict[str, Any]:
+        plan = self._plan_overview(mac, nights, skip)
+        computed = (
+            await self._run_blocking(_compute_overview_jobs, plan.jobs, plan.debug_rows)
+            if plan.jobs
+            else {}
+        )
+        return self._finish_overview(plan, computed)
+
+    def sleep_history_rev(self, mac: str, recent: int = OVERVIEW_RECENT_NIGHTS) -> str:
+        """Opaque token that changes only when a night older than the newest ``recent`` changes.
+
+        The card refetches its long history when this changes, not on every refresh.
+        """
         norm = normalize_mac(mac)
         dev = self.devices.get(norm)
         if dev is None or dev.model != MODEL_WSM02:
-            return {"in_bed": False, "snapshot": {}, "nights": []}
+            return ""
+        engine = dev.engine
+        ids = history_page(engine.history_ids(), MAX_STORED_NIGHTS, recent)
+        older = [engine.nights[nid] for nid in ids]
+        sig: list[Any] = [tuple((n.night_id, n.rev, len(n.samples)) for n in older)]
         partner = self.get_partner_device(norm)
-        if partner is None:
-            result = dev.engine.get_overview(nights=nights)
-        else:
-            result = build_fused_overview(
-                dev.engine, partner.engine, partner.mac, nights=nights
-            )
-        snapshot = self._with_snapshot_detail(dev, result["snapshot"])
-        if not self._debug_rows.get(norm):
-            return {**result, "snapshot": snapshot}
-        rows = []
-        for row in result["nights"]:
-            night = dev.engine.nights.get(row["night_id"])
-            detail = (
-                self._night_detail_stats(
-                    norm, night, row.get("sleep_start_ts"), row.get("sleep_end_ts")
+        if partner is not None and older:
+            newest_old_end = max(n.end_ts for n in older)
+            sig.append(
+                tuple(
+                    sorted(
+                        (p.night_id, p.rev, len(p.samples))
+                        for p in partner.engine.nights.values()
+                        if p.start_ts <= newest_old_end + 3600
+                    )
                 )
-                if night is not None
-                else None
             )
+            sig.append(partner.mac)
+        sig.append(self._debug_rev.get(norm, 0))
+        return hashlib.sha1(repr(sig).encode()).hexdigest()[:16]
+
+    def _plan_overview(self, mac: str, nights: int, skip: int) -> "_OverviewPlan":
+        """Event loop: pick the nights, reuse cached rows, freeze the inputs of the rest."""
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or dev.model != MODEL_WSM02:
+            return _OverviewPlan(
+                {"in_bed": False, "snapshot": {}, "nights": []}, norm, [], [], None, {}
+            )
+        engine = dev.engine
+        partner = self.get_partner_device(norm)
+        ordered = engine.history_ids()
+        page = list(reversed(history_page(ordered, nights, skip)))
+        debug_rows = self._debug_rows.get(norm) or {}
+        rev = self._debug_rev.get(norm, 0)
+        peers = [engine.nights[nid] for nid in ordered] if partner is not None else []
+        scope = f"{norm}|{partner.mac}" if partner is not None else norm
+        entries: list[_OverviewEntry] = []
+        jobs: list[_OverviewJob] = []
+        for nid in page:
+            n = engine.nights[nid]
+            row = None
+            frozen = None
+            fkey = None
+            if partner is None:
+                row = overview_row(n)
+            else:
+                fkey = fusion_key(n, partner.engine, peers)
+                row = self._fusion_cache.get("rows", (scope, nid), fkey)
+                if row is None:
+                    frozen = freeze_fusion_input(n, partner.engine, peers)
+            stats_key = None
+            stats = None
+            minute_ts = None
+            if debug_rows:
+                if row is not None:
+                    stats_key = (rev, n.rev, len(n.samples), n.start_ts, n.end_ts,
+                                 row.get("sleep_start_ts"), row.get("sleep_end_ts"))
+                    stats = self._detail_cache_get((norm, nid), stats_key)
+                    if stats is None:
+                        minute_ts = sorted(n.samples)
+                else:
+                    minute_ts = []  # filled from the frozen copy inside the job
+            entry = _OverviewEntry(nid, row, stats, n, rev, fkey, scope, stats_key)
+            entries.append(entry)
+            if frozen is not None or (debug_rows and stats is None and row is not None):
+                jobs.append(
+                    _OverviewJob(entry, frozen, minute_ts, partner.mac if partner is not None else None)
+                )
+        snapshot = (
+            engine.current_snapshot()
+            if partner is None
+            else build_fused_snapshot(
+                engine, partner.engine, partner.mac, self._fusion_cache, scope
+            )
+        )
+        base = {"in_bed": engine.in_bed, "snapshot": self._with_snapshot_detail(dev, snapshot)}
+        return _OverviewPlan(
+            base, norm, entries, jobs, partner.mac if partner is not None else None, debug_rows
+        )
+
+    def _finish_overview(
+        self, plan: "_OverviewPlan", computed: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]]
+    ) -> dict[str, Any]:
+        """Event loop: store what the executor computed and assemble the payload."""
+        rows: list[dict[str, Any]] = []
+        for entry in plan.entries:
+            row, detail = entry.row, entry.stats
+            if entry.nid in computed:
+                new_row, new_detail = computed[entry.nid]
+                if row is None and new_row is not None:
+                    row = new_row
+                    self._fusion_cache.put("rows", (entry.scope, entry.nid), entry.fusion_key, row)
+                if new_detail is not None:
+                    detail = new_detail
+                    key = entry.stats_key or (
+                        entry.rev, entry.night.rev, len(entry.night.samples),
+                        entry.night.start_ts, entry.night.end_ts,
+                        row.get("sleep_start_ts"), row.get("sleep_end_ts"),
+                    )
+                    self._detail_cache_put((plan.mac, entry.nid), key, detail)
             if detail is not None and detail["available"]:
                 row = {
                     **row,
@@ -711,11 +926,7 @@ class OpenThingsHub:
                     "hrv_pnn50": detail["hrv"]["pnn50"],
                 }
             rows.append(row)
-        return {
-            **result,
-            "snapshot": snapshot,
-            "nights": rows,
-        }
+        return {**plan.base, "nights": rows}
 
     # -- debug-stream night detail (in-memory rows; see debug_streams.derive_night_detail) --
 
@@ -723,7 +934,7 @@ class OpenThingsHub:
         self, mac: str, rows: dict[str, dict[int, dict[str, int]]]
     ) -> None:
         """Swap in a mat's fresh in-memory debug rows (event loop only)."""
-        self._debug_rows[mac] = rows
+        self._debug_rows[mac] = index_rows(rows)
         self._debug_rev[mac] = self._debug_rev.get(mac, 0) + 1
         self._snap_detail_cache.pop(mac, None)
         self._notify_update(mac)
@@ -781,8 +992,21 @@ class OpenThingsHub:
                 _LOGGER.warning("Could not load debug streams for mac=%s", mac, exc_info=True)
                 continue
             if rows:
-                self._debug_rows[mac] = rows
+                self._debug_rows[mac] = index_rows(rows)
                 self._debug_rev[mac] = self._debug_rev.get(mac, 0) + 1
+
+    def _detail_cache_get(self, ident: tuple[str, str], key: tuple[Any, ...]) -> dict[str, Any] | None:
+        hit = self._detail_cache.get(ident)
+        if hit is None or hit[0] != key:
+            return None
+        self._detail_cache.move_to_end(ident)
+        return hit[1]
+
+    def _detail_cache_put(self, ident: tuple[str, str], key: tuple[Any, ...], detail: dict[str, Any]) -> None:
+        self._detail_cache[ident] = (key, detail)
+        self._detail_cache.move_to_end(ident)
+        while len(self._detail_cache) > 2 * MAX_STORED_NIGHTS + 32:
+            self._detail_cache.popitem(last=False)
 
     def _night_detail_stats(
         self, mac: str, night: Any, sleep_start_ts: int | None, sleep_end_ts: int | None
@@ -793,22 +1017,20 @@ class OpenThingsHub:
             return None
         key = (
             self._debug_rev.get(mac, 0),
+            night.rev,
             len(night.samples),
             night.start_ts,
             night.end_ts,
             sleep_start_ts,
             sleep_end_ts,
         )
-        cache_id = (mac, night.night_id)
-        cached = self._detail_cache.get(cache_id)
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        detail = derive_night_detail(rows, sorted(night.samples), sleep_start_ts, sleep_end_ts)[
-            "detail"
-        ]
-        if len(self._detail_cache) >= 64:
-            self._detail_cache.clear()
-        self._detail_cache[cache_id] = (key, detail)
+        cached = self._detail_cache_get((mac, night.night_id), key)
+        if cached is not None:
+            return cached
+        detail = derive_night_detail(
+            rows, sorted(night.samples), sleep_start_ts, sleep_end_ts, indexed=True
+        )["detail"]
+        self._detail_cache_put((mac, night.night_id), key, detail)
         return detail
 
     def _with_snapshot_detail(self, dev: OpenThingsDevice, base: dict[str, Any]) -> dict[str, Any]:
@@ -846,6 +1068,13 @@ class OpenThingsHub:
         if dev is None or dev.model != MODEL_WSM02:
             return False
         return mat_is_stale(dev.last_seen, bool(dev.engine.in_bed), time.time())
+
+    def mat_freshness(self, mac: str) -> str:
+        """`never_seen`, `stale` or `fresh` for a sleep mat (see presence.mat_freshness)."""
+        dev = self.devices.get(normalize_mac(mac))
+        if dev is None:
+            return "never_seen"
+        return mat_freshness(dev.last_seen, bool(dev.engine.in_bed), time.time())
 
     def _tick_sleep(self, dev: OpenThingsDevice) -> bool:
         """Sync push capability from the firmware version; advance the asleep latch and Bed state."""
@@ -1026,8 +1255,13 @@ class OpenThingsHub:
         prev_up = int(meta["last_uptime_ms"])
         if prev_seq > 0 and tx_seq <= prev_seq:
             if uptime_ms >= prev_up:
+                return  # a repeat of a frame already handled
+            if prev_seq - tx_seq <= UDP_REORDER_SEQ and prev_up - uptime_ms <= UDP_REORDER_MS:
+                # Slightly older in both counters: a packet that arrived out of order. The
+                # mat did not restart, and the newer frame already carries the state.
+                meta["reordered_frames"] = int(meta.get("reordered_frames", 0)) + 1
                 return
-            meta["last_tx_seq"] = 0
+            meta["last_tx_seq"] = 0  # counters fell far back together: the mat restarted
         elif prev_seq > 0 and tx_seq > prev_seq + 1:
             meta["dropped_frames"] = int(meta["dropped_frames"]) + (tx_seq - prev_seq - 1)
 
@@ -1324,11 +1558,11 @@ class OpenThingsHub:
             if empty_mmhg is not None:
                 empty_mmhg = float(empty_mmhg)
             occ_samples = list(opts.get("samples") or [])
-            return {
-                "ok": True,
-                "mac": norm,
-                "recommendation": compute_spot_recommendation(empty_mmhg, occ_samples),
-            }
+            try:
+                recommendation = compute_spot_recommendation(empty_mmhg, occ_samples)
+            except ValueError as err:
+                return {"ok": False, "error": "not_enough_samples", "message": str(err), "mac": norm}
+            return {"ok": True, "mac": norm, "recommendation": recommendation}
 
         if action == "rearm_http":
             self.queue_device_command(norm, "live")
@@ -1946,7 +2180,7 @@ class OpenThingsHub:
         return bool(hw.get("snore_clips", False)) and bool(hw.get("microphone_snoring", True))
 
     def _queue_clips_command(self, dev: OpenThingsDevice) -> None:
-        """Queue the mat's current clips state for its next response (v107+ only)."""
+        """Queue the mat's current clips state for its next response (firmware SNORE_CLIPS_MIN_FIRMWARE and newer only)."""
         if not self.supports_snore_clips(dev):
             return
         cmd = "clips_on" if self._clips_allowed(dev) else "clips_off"
@@ -2705,14 +2939,18 @@ class OpenThingsHub:
         state_dict = dev.thermo_state if is_thermo else dev.scale_state
         ts_field = "last_measurement" if is_thermo else "last_weigh_in"
 
+        # A device that was offline uploads its backlog in any order, and a bare check-in
+        # carries no measurements: apply groups oldest first, and let every value (and the
+        # "last measurement" time) only move forward in time.
+        now = int(time.time())
+        parsed: list[tuple[int, dict[str, float]]] = []
         for grp in groups:
             if not isinstance(grp, dict):
                 continue
             measures = grp.get("measures") or []
             if not isinstance(measures, list):
                 continue
-            ts = _opt_int(grp.get("date")) or int(time.time())
-            state_dict[ts_field] = ts
+            values: dict[str, float] = {}
             for item in measures:
                 if not isinstance(item, dict):
                     continue
@@ -2725,8 +2963,18 @@ class OpenThingsHub:
                 if mapping is None:
                     continue
                 field_name, scale = mapping
-                scaled = round(val * (10.0**unit) * scale, 3)
-                state_dict[field_name] = scaled
+                values[field_name] = round(val * (10.0**unit) * scale, 3)
+            if values:
+                parsed.append((_opt_int(grp.get("date")) or now, values))
+
+        measured_at = state_dict.setdefault("measured_at", {})
+        for ts, values in sorted(parsed, key=lambda g: g[0]):
+            for field_name, scaled in values.items():
+                if ts >= int(measured_at.get(field_name, 0)):
+                    state_dict[field_name] = scaled
+                    measured_at[field_name] = ts
+            if ts >= int(state_dict.get(ts_field) or 0):
+                state_dict[ts_field] = ts
 
     async def _handle_device(self, request: web.Request) -> web.Response:
         params = await self._merged_params(request)

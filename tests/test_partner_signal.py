@@ -299,3 +299,21 @@ def test_night_report_leaves_short_spells_and_lying_on_the_partner_s_side_alone(
     detail = build_fused_night_detail(a, b, "partner")
     assert detail["crosstalk"]["partner_signal_epochs"] == 0
     assert detail["sleep_start_ts"] == _minute(41)
+
+
+def test_snapshot_baseline_is_the_empty_bed_never_a_load() -> None:
+    eng = SleepEngine()
+    assert eng.current_snapshot()["idle_baseline_pressure"] is None  # nothing observed yet
+    _empty_bed(eng, EMPTY_A)
+    assert eng.current_snapshot()["idle_baseline_pressure"] == EMPTY_A
+    eng.ingest_event(EVENT_IN_BED, T0 + 21)
+    _feed(eng, 1, [(0, 60, 15, LYING_A) for _ in range(10)])
+    snap = eng.current_snapshot()
+    assert snap["idle_baseline_pressure"] == EMPTY_A  # the body's load is not a baseline
+    assert snap["bladder_pressure"] == LYING_A
+
+    # In bed with no empty-bed reading before getting in: unknown, not the latest load.
+    blind = SleepEngine()
+    blind.ingest_event(EVENT_IN_BED, T0 + 21)
+    _feed(blind, 1, [(0, 60, 15, LYING_A) for _ in range(10)])
+    assert blind.current_snapshot()["idle_baseline_pressure"] is None

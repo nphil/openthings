@@ -22,6 +22,22 @@ def mat_is_stale(last_seen: float, in_bed: bool, now: float) -> bool:
     return (now - last_seen) > limit
 
 
+MAT_NEVER_SEEN = "never_seen"
+MAT_FRESH = "fresh"
+MAT_STALE = "stale"
+
+
+def mat_freshness(last_seen: float, in_bed: bool, now: float) -> str:
+    """One authoritative word for the card: ``never_seen``, ``stale`` or ``fresh``.
+
+    Only a mat that has never reported is ``never_seen`` (imported history does not
+    count); a mat that reported before and went silent is ``stale``.
+    """
+    if last_seen <= 0:
+        return MAT_NEVER_SEEN
+    return MAT_STALE if mat_is_stale(last_seen, in_bed, now) else MAT_FRESH
+
+
 def shared_bed_available(members: Iterable[tuple[float, bool]], expected: int, now: float) -> bool:
     """Shared-bed sensors are available only when every member (``expected``
     of them, at least 2) has been seen and none is stale.

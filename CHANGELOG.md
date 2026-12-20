@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Hardware switches show the saved value and cannot double-send.** The card keeps one settings object per mat; a switch is locked while its change is saving, and an older refresh can no longer flip it back.
+- **A late reply never shows the wrong night or mat.** Replies are matched to the selection; the chart shows "Loading this night..." instead of another night.
+- **Mats that are not reporting say so.** A stale mat shows offline with its last-seen time and no vitals; a never-seen mat shows "Not seen yet". Imported history no longer counts as the mat having been seen, the bed and sleep stage sensors stay unknown for such a mat, heart and breathing rate expire when stale, and a mat out of bed reports no heart or breathing rate instead of last night's value.
+- **Irregular rhythm uses asleep minutes only** in the card (marks, peak and duration); a night with no asleep AFib data shows nothing instead of the raw maximum.
+- **Charts position by time and show gaps.** Gaps in the recording break the lines; the Snoring tab separates detected snoring, sound level and missing data, and the readout no longer calls a loud or missing minute snoring or quiet.
+- **Placement and calibration.** The empty-bed reference is the real empty-bed reading or unknown; calibration state belongs to one mat; a spot needs at least 5 live samples (the card needs 8 recent ones) and is never scored from a silent stream or a cached frame.
+- **A reordered live UDP packet is dropped** instead of being treated as a reboot of the mat.
+- **Scale and thermometer measurements are applied in time order**, and "last measurement" is separate from "last contact".
+- Fused heart-rate variability is part of the shared-bed current snapshot.
+
+### Changed
+- **Faster card refresh.** A refresh no longer recomputes a year of fused nights: the card gets the newest 14 nights with the current data and loads older ones separately (`get_sleep_history` with `skip`, only when `history_rev` changes). Fused nights are cached per revision and heavy work runs off the event loop. On a synthetic 365-night, two-mat dataset with detailed data a refresh went from about 2.6 s on the event loop to about 15 ms warm.
+- **Hydration is now a mass sensor in kg** (`Hydration mass`, device class weight). The old percent entity `{mac}_hydration` is removed from the registry on start; its statistics stay in the database under the old id.
+
 ## 0.10.18
 
 ### Added
