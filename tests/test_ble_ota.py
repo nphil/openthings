@@ -487,7 +487,7 @@ def test_provision_v103_safe_order_and_0134_codec() -> None:
         ble_mod._connect_and_auth = _fake_connect  # type: ignore[assignment]
         ble_mod.configure_wifi_on_stream = _fake_wifi_fail  # type: ignore[assignment]
 
-        async def _noop(_c: Any) -> None:
+        async def _noop(_c: Any, _address: str = "") -> None:
             return None
 
         ble_mod.async_safe_teardown = _noop  # type: ignore[assignment]

@@ -16,6 +16,8 @@ import aiohttp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from fwimage import make_container  # noqa: E402
+
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from custom_components.openthings import (
@@ -380,32 +382,30 @@ def test_firmware_upload_view_auth_size_magic_and_atomic_save(tmp_path: Path) ->
     )
     assert r413.status == 413
 
-    # 4. Valid WSM2 v103 binary saved atomically
-    buf = bytearray(8192)
-    buf[0:4] = b"WSM2"
-    struct.pack_into("<I", buf, 8, 103)
-    raw = bytes(buf)
+    # 4. A real container is saved atomically, in the folder for the administrator's own images
+    raw = make_container(103)
     r200 = asyncio.run(view.post(_Req(True, [_MockPart("file", raw)])))  # type: ignore[arg-type]
     assert r200.status == 200
     body = json.loads(r200.text)
     assert body["ok"] is True
     assert body["version"] == 103
     assert body["sha256"] == hashlib.sha256(raw).hexdigest()
-    saved = tmp_path / "openthings_firmware" / "wsm02_yow_103.bin"
+    saved = tmp_path / "openthings_firmware" / "custom" / "wsm02_yow_103.bin"
     assert saved.read_bytes() == raw
+    assert not (tmp_path / "openthings_firmware" / "wsm02_yow_103.bin").exists(), "builds OpenThings made live one level up"
 
-    # 5. Real container layout (first word = total file length) is accepted too
-    real = bytearray(8192)
-    struct.pack_into("<I", real, 0, len(real))
-    struct.pack_into("<I", real, 8, 105)
-    r_real = asyncio.run(view.post(_Req(True, [_MockPart("file", bytes(real))])))  # type: ignore[arg-type]
-    assert r_real.status == 200
-    assert (tmp_path / "openthings_firmware" / "wsm02_yow_105.bin").read_bytes() == bytes(real)
+    # 5. A file that only looks like an image (right first words, the rest zeros) is refused
+    fake = bytearray(8192)
+    struct.pack_into("<I", fake, 0, len(fake))
+    struct.pack_into("<I", fake, 8, 105)
+    r_fake = asyncio.run(view.post(_Req(True, [_MockPart("file", bytes(fake))])))  # type: ignore[arg-type]
+    assert r_fake.status == 400 and not (tmp_path / "openthings_firmware" / "custom" / "wsm02_yow_105.bin").exists()
 
-    # 6. A length word that does not match the file is rejected
-    struct.pack_into("<I", real, 0, len(real) + 4)
-    r_bad = asyncio.run(view.post(_Req(True, [_MockPart("file", bytes(real))])))  # type: ignore[arg-type]
-    assert r_bad.status == 400
+    # 6. A damaged copy, and the vendor's own image number, are refused
+    damaged = bytearray(make_container(105))
+    damaged[0x100] ^= 0xFF
+    assert asyncio.run(view.post(_Req(True, [_MockPart("file", bytes(damaged))]))).status == 400  # type: ignore[arg-type]
+    assert asyncio.run(view.post(_Req(True, [_MockPart("file", make_container(6201))]))).status == 400  # type: ignore[arg-type]
 
 
 def test_ws_set_hardware_setting_and_ota_security(tmp_path: Path) -> None:

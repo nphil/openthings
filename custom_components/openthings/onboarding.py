@@ -20,6 +20,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 
 from .ble_ota import (
+    FIRST_CHECK_DEADLINE_S,
+    FIRST_CHECK_WAIT_S,
     BleAdapterRefusedError,
     BleAuthRequiredError,
     BleBusyError,
@@ -59,30 +61,49 @@ from .const import (
     MODEL_CODES,
     MODEL_LABELS,
     MODEL_WSM02,
+    CUSTOM_FIRMWARE_LIMIT,
     TARGET_YOW_FIRMWARE_VERSION,
     find_registry_device,
+    firmware_at_least,
     normalize_mac,
     normalize_person_entity_id,
     slugify_bed_id,
 )
-from .firmware_images import RECOMMENDED_FIRMWARE, FirmwareBuildError, async_ensure_firmware
+from .firmware_images import (
+    RECOMMENDED_FIRMWARE,
+    FirmwareBuildError,
+    _read_if_matches,
+    async_ensure_firmware,
+    image_filename,
+    load_recipe,
+)
+from .hub import validate_wsm02_container
 
 _LOGGER = logging.getLogger(__name__)
 
 FIRMWARE_FILE_PATTERN = re.compile(r"^wsm02_yow_(\d+)\.bin$")
+CUSTOM_FIRMWARE_SUBDIR = "custom"  # an image the administrator uploaded; the folder above holds only builds OpenThings made
+CUSTOM_FIRMWARE_MIN = 100
 RELOAD_WAIT_S = 20.0  # longest wait for the integration to reload after the mat is saved
 RELOAD_POLL_S = 0.2
+PROBE_ABANDONED_WAIT_S = 10.0  # most an abandoned earlier first check is waited for before a new one
+PROBE_ANSWER_GRACE_S = 8.0  # after the deadline, the check may take this long to hand back its own answer
 
 
-def is_wsm02_image(raw: bytes) -> bool:
-    """Whether `raw` looks like a WSM02 firmware container.
+def validate_custom_image(raw: bytes) -> int:
+    """Check an administrator's own image and return its version.
 
-    A real container starts with its own total length (little-endian); the legacy
-    `WSM2` marker is still accepted. Anything under 4 KB is not an image.
+    The same container check as staging an update (`validate_wsm02_container`: length, identity,
+    header and section checksums), and the version must be an OpenThings number (100 to 999): the
+    vendor's own image (6201) is never a custom build. Raises ValueError with a plain reason.
     """
-    if len(raw) < 0x1000:
-        return False
-    return raw[:4] == b"WSM2" or int.from_bytes(raw[:4], "little") == len(raw)
+    version = validate_wsm02_container(raw)
+    if not firmware_at_least(version, CUSTOM_FIRMWARE_MIN):
+        raise ValueError(
+            f"Unsupported custom firmware version ({version}); OpenThings builds are numbered "
+            f"{CUSTOM_FIRMWARE_MIN} to {CUSTOM_FIRMWARE_LIMIT - 1}"
+        )
+    return version
 
 
 def is_custom_firmware_ready(current_fw: int | None, target_fw: int) -> bool:
@@ -94,7 +115,7 @@ def is_custom_firmware_ready(current_fw: int | None, target_fw: int) -> bool:
     if current_fw is None:
         return False
     fw = int(current_fw)
-    return int(target_fw) <= fw < 1000
+    return int(target_fw) <= fw < CUSTOM_FIRMWARE_LIMIT
 
 
 @dataclass(frozen=True)
@@ -108,39 +129,64 @@ class FirmwareArtifact:
     sha256: str
 
 
-def _scan_firmware_sync(search_dirs: list[Path]) -> tuple[FirmwareArtifact | None, bytes | None]:
-    """Synchronously locate and validate a local WSM02 YOW firmware image."""
+def _artifact_info(art: "FirmwareArtifact | None") -> dict[str, Any] | None:
+    if art is None:
+        return None
+    return {"filename": art.filename, "version": art.version, "size": art.size, "sha256": art.sha256}
+
+
+def _artifact(path: Path, raw: bytes, version: int) -> FirmwareArtifact:
+    return FirmwareArtifact(
+        path=str(path), filename=path.name, size=len(raw), version=version, sha256=hashlib.sha256(raw).hexdigest()
+    )
+
+
+def _scan_custom_firmware_sync(folder: Path) -> tuple[FirmwareArtifact | None, bytes | None]:
+    """The administrator's uploaded image: the highest valid `wsm02_yow_<n>.bin` in the custom folder."""
+    if not folder.is_dir():
+        return None, None
     best: tuple[FirmwareArtifact, bytes] | None = None
-    for folder in search_dirs:
-        if not folder.is_dir():
+    for path in folder.iterdir():
+        if FIRMWARE_FILE_PATTERN.match(path.name) is None:
             continue
-        named = [
-            (int(match.group(1)), path)
-            for path in folder.iterdir()
-            if (match := FIRMWARE_FILE_PATTERN.match(path.name)) is not None
-        ]
-        # Highest number first; the first file that really is an image is this folder's pick.
-        for _number, fpath in sorted(named, key=lambda item: item[0], reverse=True):
-            try:
-                raw = fpath.read_bytes()
-            except OSError:
-                continue
-            if not is_wsm02_image(raw):
-                continue
-            ver = int.from_bytes(raw[8:12], "little")
-            if best is None or ver > best[0].version:
-                best = (
-                    FirmwareArtifact(
-                        path=str(fpath),
-                        filename=fpath.name,
-                        size=len(raw),
-                        version=ver,
-                        sha256=hashlib.sha256(raw).hexdigest(),
-                    ),
-                    raw,
-                )
-            break
+        try:
+            raw = path.read_bytes()
+            version = validate_custom_image(raw)
+        except (OSError, ValueError):
+            continue
+        if best is None or version > best[0].version:
+            best = (_artifact(path, raw, version), raw)
     return best if best is not None else (None, None)
+
+
+def _recommended_cached_sync(folder: Path) -> tuple[FirmwareArtifact | None, bytes | None]:
+    """The recommended build if it is already prepared (no download, no build)."""
+    try:
+        recipe = load_recipe(RECOMMENDED_FIRMWARE)
+    except FirmwareBuildError:
+        return None, None
+    path = folder / image_filename(RECOMMENDED_FIRMWARE)
+    raw = _read_if_matches(path, recipe["outputSha256"])
+    if raw is None:
+        return None, None
+    return _artifact(path, raw, RECOMMENDED_FIRMWARE), raw
+
+
+async def async_find_custom_firmware(
+    hass: HomeAssistant, *, load_bytes: bool = False
+) -> tuple[FirmwareArtifact | None, bytes | None]:
+    """The image the administrator uploaded, if any (it is used only when chosen)."""
+    folder = Path(hass.config.path(FIRMWARE_DIR_NAME)) / CUSTOM_FIRMWARE_SUBDIR
+    art, data = await hass.async_add_executor_job(_scan_custom_firmware_sync, folder)
+    return art, (data if load_bytes else None)
+
+
+async def async_cached_recommended_firmware(
+    hass: HomeAssistant, *, load_bytes: bool = False
+) -> tuple[FirmwareArtifact | None, bytes | None]:
+    """The recommended build when it is already on disk; never downloads."""
+    art, data = await hass.async_add_executor_job(_recommended_cached_sync, Path(hass.config.path(FIRMWARE_DIR_NAME)))
+    return art, (data if load_bytes else None)
 
 
 async def async_find_local_firmware(
@@ -148,33 +194,19 @@ async def async_find_local_firmware(
     *,
     load_bytes: bool = False,
 ) -> tuple[FirmwareArtifact | None, bytes | None]:
-    """Find the firmware to flash: a local YOW image, else the recommended build.
+    """The recommended build, prepared from the vendor's stock download when it is not on disk yet.
 
-    A local image at or above the recommended version wins (so a self-built one is
-    used as is). Otherwise the recommended image is built from the vendor's stock
-    download; when that is not possible an older local image is still returned.
+    Other images in the firmware folder (a build another update cached) are never picked here, and
+    neither is an uploaded image: that one is used only when chosen (`async_find_custom_firmware`).
+    May download (up to a minute): only call it when the image is needed. Returns (None, None)
+    when the build cannot be prepared.
     """
-    dirs = [
-        Path(hass.config.path(FIRMWARE_DIR_NAME)),
-        Path(__file__).resolve().parent / "firmware",
-        Path(hass.config.path("openwithings_firmware")),
-    ]
-    art, data = await hass.async_add_executor_job(_scan_firmware_sync, dirs)
-    if art is None or art.version < RECOMMENDED_FIRMWARE:
-        try:
-            path, image = await async_ensure_firmware(hass)
-        except FirmwareBuildError as exc:
-            _LOGGER.warning("Recommended firmware could not be prepared: %s", exc)
-        else:
-            art = FirmwareArtifact(
-                path=str(path),
-                filename=path.name,
-                size=len(image),
-                version=int.from_bytes(image[8:12], "little"),
-                sha256=hashlib.sha256(image).hexdigest(),
-            )
-            data = image
-    return art, (data if load_bytes else None)
+    try:
+        path, image = await async_ensure_firmware(hass)
+    except FirmwareBuildError as exc:
+        _LOGGER.warning("Recommended firmware could not be prepared: %s", exc)
+        return None, None
+    return _artifact(path, image, int.from_bytes(image[8:12], "little")), (image if load_bytes else None)
 
 
 def _get_current_hub(hass: HomeAssistant):
@@ -394,6 +426,7 @@ class OnboardingSession:
     password: str = field(default="", repr=False)
     preferred_source: str = ""
     owner_transport: str = "https"
+    use_custom_firmware: bool = False  # the administrator's uploaded image, chosen in the wizard
 
     auth_mode: str = ""
     current_fw: int | None = None
@@ -516,7 +549,9 @@ class OpenThingsOnboardingManager:
             include_all=include_all,
         )
         discovered = scan.get("devices") or []
-        firmware, _ = await async_find_local_firmware(self.hass, load_bytes=False)
+        # Nothing is downloaded here: the recommended build is only reported when it is already prepared.
+        firmware, _ = await async_cached_recommended_firmware(self.hass)
+        custom, _ = await async_find_custom_firmware(self.hass)
 
         configured_by_mac: dict[str, Any] = {}
         configured_by_ble: dict[str, Any] = {}
@@ -558,17 +593,10 @@ class OpenThingsOnboardingManager:
             "recommended_source": scan.get("recommended_source", ""),
             "beds": beds,
             "firmware_ready": firmware is not None,
+            "recommended_version": RECOMMENDED_FIRMWARE,
             "http_enabled": bool(getattr(hub, "enable_http", True)),
-            "firmware": (
-                {
-                    "filename": firmware.filename,
-                    "version": firmware.version,
-                    "size": firmware.size,
-                    "sha256": firmware.sha256,
-                }
-                if firmware is not None
-                else None
-            ),
+            "firmware": _artifact_info(firmware),
+            "custom_firmware": _artifact_info(custom),
             "hub_ready": hub is not None,
             "lan_host": hub.lan_host if hub is not None else "",
             "tls_port": hub.bound_tls_port if hub is not None else 8445,
@@ -590,38 +618,60 @@ class OpenThingsOnboardingManager:
         closing the wizard) can stop it and release the Bluetooth link at once.
         """
         addr = ble_address.strip().upper()
+        # One absolute deadline from here: the wait for an abandoned check, the mat's lock, the
+        # advertisement wait, connecting, the scan and the cleanup all come out of it.
+        started = time.monotonic()
+        deadline_at = started + FIRST_CHECK_DEADLINE_S
         running = self._probe_tasks.get(addr)
         if running is not None and not running.done():
-            running.cancel()  # an abandoned earlier check must not make the new one wait
-            await asyncio.wait({running}, timeout=10)
+            if not running.cancelling():  # one already tearing down is never cancelled again
+                running.cancel()  # an abandoned earlier check must not make the new one wait
+            await asyncio.wait({running}, timeout=PROBE_ABANDONED_WAIT_S)
         task = self.hass.async_create_task(
             self._probe_candidate(
-                addr, kl_secret=kl_secret, preferred_source=preferred_source, scan_wifi=scan_wifi
+                addr,
+                kl_secret=kl_secret,
+                preferred_source=preferred_source,
+                scan_wifi=scan_wifi,
+                deadline_at=deadline_at,
             )
         )
         self._probe_tasks[addr] = task
         try:
-            result = await task
+            # The check keeps to the deadline itself; this is the backstop that always answers the browser.
+            done, _pending = await asyncio.wait({task}, timeout=max(0.0, deadline_at - time.monotonic()) + PROBE_ANSWER_GRACE_S)
+            if not done:
+                task.cancel()  # its link cleanup carries on in the background, shielded
+                code, msg, hint = classify_onboarding_error(
+                    BleSetupTimeoutError(FIRST_CHECK_DEADLINE_S, "waiting for the Bluetooth adapter"), "preflight"
+                )
+                result = self._probe_failure(addr, code, msg, hint)
+            else:
+                result = task.result()
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if current is not None and current.cancelling():
                 task.cancel()  # this caller is being cancelled (shutdown): stop the check too
                 raise
             code, msg, hint = classify_onboarding_error(asyncio.CancelledError(), "preflight")
-            result = {
-                "ok": False,
-                "needs_auth": False,
-                "ble_address": addr,
-                "error_code": code,
-                "error": msg,
-                "action_hint": hint,
-                "firmware_ready": False,
-            }
+            result = self._probe_failure(addr, code, msg, hint)
         finally:
-            if self._probe_tasks.get(addr) is task:
+            if self._probe_tasks.get(addr) is task and task.done():
                 del self._probe_tasks[addr]
         self.last_probe[addr] = result
         return result
+
+    @staticmethod
+    def _probe_failure(addr: str, code: str, msg: str, hint: str, *, firmware_ready: bool = False) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "needs_auth": code in {"auth_required", "auth_rejected"},
+            "ble_address": addr,
+            "error_code": code,
+            "error": msg,
+            "action_hint": hint,
+            "firmware_ready": firmware_ready,
+        }
 
     async def async_shutdown(self) -> None:
         """Stop every running first check and setup and wait until their Bluetooth links are released."""
@@ -637,14 +687,16 @@ class OpenThingsOnboardingManager:
         task = self._probe_tasks.get(ble_address.strip().upper())
         if task is None or task.done():
             return False
-        task.cancel()
+        if not task.cancelling():  # a cancel in progress is finished, never interrupted again
+            task.cancel()
         return True
 
     async def _probe_candidate(
-        self, addr: str, *, kl_secret: str, preferred_source: str, scan_wifi: bool
+        self, addr: str, *, kl_secret: str, preferred_source: str, scan_wifi: bool, deadline_at: float
     ) -> dict[str, Any]:
         hub, _entry = _get_current_hub(self.hass)
-        firmware, _ = await async_find_local_firmware(self.hass, load_bytes=False)
+        # The firmware is not prepared here (that can download for a minute): setup does it when needed.
+        firmware, _ = await async_cached_recommended_firmware(self.hass)
 
         try:
             probe = await async_probe_for_onboarding(
@@ -653,24 +705,17 @@ class OpenThingsOnboardingManager:
                 kl_secret=kl_secret.strip(),
                 allow_noauth=True,
                 preferred_source=preferred_source.strip(),
-                wait_seconds=35,
+                wait_seconds=FIRST_CHECK_WAIT_S,
                 scan_wifi=scan_wifi,
+                deadline_at=deadline_at,
             )
         except Exception as exc:  # noqa: BLE001
             code, msg, hint = classify_onboarding_error(exc, "preflight")
             _LOGGER.warning("First check of %s failed: %s (%s)", addr, msg, code)
-            return {
-                "ok": False,
-                "needs_auth": code in {"auth_required", "auth_rejected"},
-                "ble_address": addr,
-                "error_code": code,
-                "error": msg,
-                "action_hint": hint,
-                "firmware_ready": firmware is not None,
-            }
+            return self._probe_failure(addr, code, msg, hint, firmware_ready=firmware is not None)
 
         fw_ver = probe.get("firmware_version")
-        target_ver = firmware.version if firmware else TARGET_YOW_FIRMWARE_VERSION
+        target_ver = RECOMMENDED_FIRMWARE
         needs_flash = not is_custom_firmware_ready(fw_ver, target_ver)
         pid_raw = probe.get("pid")
         pid = int(pid_raw) if isinstance(pid_raw, int) and pid_raw > 0 else MODEL_WSM02
@@ -755,6 +800,7 @@ class OpenThingsOnboardingManager:
             password=str(params.get("password") or ""),
             preferred_source=str(params.get("preferred_source") or "").strip(),
             owner_transport=str(params.get("owner_transport") or "https").strip().lower() or "https",
+            use_custom_firmware=bool(params.get("use_custom_firmware")),
             flash_completed=preserve_flash_ckpt,
         )
         self.sessions[addr] = session
@@ -799,6 +845,7 @@ class OpenThingsOnboardingManager:
                 "password": session.password,
                 "preferred_source": session.preferred_source,
                 "owner_transport": session.owner_transport,
+                "use_custom_firmware": session.use_custom_firmware,
             }
         )
 
@@ -885,10 +932,19 @@ class OpenThingsOnboardingManager:
             if session.cancel_event.is_set():
                 raise asyncio.CancelledError
 
-            fw_art, fw_bytes = await async_find_local_firmware(self.hass, load_bytes=True)
+            if session.use_custom_firmware:
+                fw_art, fw_bytes = await async_find_custom_firmware(self.hass, load_bytes=True)
+                if fw_art is None:
+                    raise FirmwareBuildError(
+                        "The firmware file you chose is no longer there; upload it again or untick it"
+                    )
+            else:
+                session.set_check("firmware_file", "running", "Preparing the recommended firmware (it may download once)")
+                fw_art, fw_bytes = await async_find_local_firmware(self.hass, load_bytes=True)
             if fw_art is not None:
                 session.target_fw = fw_art.version
-                session.set_check("firmware_file", "pass", f"Ready: version {fw_art.version}")
+                what = "your own file, " if session.use_custom_firmware else ""
+                session.set_check("firmware_file", "pass", f"Ready: {what}version {fw_art.version}")
             else:
                 session.set_check("firmware_file", "warn", "Not prepared yet")
 
@@ -1235,7 +1291,7 @@ MAX_FIRMWARE_UPLOAD_BYTES = 0xFA000  # 1,024,000 byte ceiling matching WSM02 slo
 
 
 def _save_validated_firmware_sync(dest_dir: Path, raw: bytes) -> dict[str, Any]:
-    """Atomically write validated WSM2 firmware image to <config>/openthings_firmware/."""
+    """Atomically write validated WSM2 firmware image to <config>/openthings_firmware/custom/."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     ver = int.from_bytes(raw[8:12], "little")
     sha256 = hashlib.sha256(raw).hexdigest()
@@ -1304,19 +1360,12 @@ class OpenThingsFirmwareUploadView(HomeAssistantView):
 
         if raw_bytes is None:
             return web.json_response({"ok": False, "error": "Missing multipart firmware file"}, status=400)
-        if not is_wsm02_image(raw_bytes):
-            return web.json_response(
-                {"ok": False, "error": "Invalid WSM02 firmware image (bad container header or smaller than 4 KB)"},
-                status=400,
-            )
-        ver = int.from_bytes(raw_bytes[8:12], "little")
-        if ver < 100 or ver > 99999:
-            return web.json_response(
-                {"ok": False, "error": f"Unsupported custom firmware version ({ver}); expected YOW >= 100"},
-                status=400,
-            )
+        try:
+            validate_custom_image(raw_bytes)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": f"Not a usable WSM02 firmware image: {exc}"}, status=400)
 
-        dest_dir = Path(hass.config.path(FIRMWARE_DIR_NAME))
+        dest_dir = Path(hass.config.path(FIRMWARE_DIR_NAME)) / CUSTOM_FIRMWARE_SUBDIR
         res = await hass.async_add_executor_job(_save_validated_firmware_sync, dest_dir, raw_bytes)
         _LOGGER.info("Uploaded custom firmware %s v%d sha256=%s", res["filename"], res["version"], res["sha256"][:12])
         return web.json_response(res)
