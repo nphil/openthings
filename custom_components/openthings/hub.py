@@ -14,7 +14,7 @@ import secrets
 import socket
 import ssl
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -60,14 +60,19 @@ from .const import (
     MODEL_SCT01,
     MODEL_WBS05,
     MODEL_WSM02,
-    NONCE_HISTORY_LIMIT,
+    NONCE_PER_SOURCE,
+    NONCE_SOURCES,
+    NONCE_TTL_S,
     SCALE_MEASURE_TYPES,
+    SESSION_LIMIT,
+    SESSIONS_PER_MAT,
     SIGNAL_DEVICE_NEW,
     SLEEP_PUSH_MIN_FIRMWARE,
     SIGNAL_DEVICE_UPDATE,
     STORAGE_KEY,
     THERMO_MEASURE_TYPES,
     VALID_BED_SIDES,
+    firmware_at_least,
     normalize_mac,
     normalize_person_entity_id,
     slugify_bed_id,
@@ -172,6 +177,8 @@ class OpenThingsDevice:
     thermo_state: dict[str, Any] = field(default_factory=dict)
     last_seen: float = 0.0
     last_ip: str = ""
+    # Whether the mat's last authenticated request came over TLS (None: not since this run).
+    last_secure: bool | None = None
     last_sync_latency_ms: float = 0.0
     firmware_version: int | None = None
     bootloader_version: int | None = None
@@ -358,7 +365,9 @@ class OpenThingsHub:
             self.certs_dir = Path("/tmp/openthings_certs")
 
         self.devices: dict[str, OpenThingsDevice] = {}
-        self._nonces: deque[str] = deque(maxlen=NONCE_HISTORY_LIMIT)
+        # Login nonces per source address (a mat answers on the connection that asked), each with
+        # its issue time; a nonce works once. Sessions are sid -> mat MAC, oldest first.
+        self._nonces: OrderedDict[str, deque[tuple[str, float]]] = OrderedDict()
         self._sessions: dict[str, str] = {}
         self._pending_cmds: dict[str, str] = {}
         # One-shot `clips_on` / `clips_off` per mat; kept apart from `_pending_cmds` so it
@@ -367,6 +376,8 @@ class OpenThingsHub:
         # Mats this run has already given the live key to; a Bluetooth key change is offered
         # only after that, because the mat checks its proof under the live key.
         self._live_key_sent: set[str] = set()
+        # Mats whose live view was held back because they check in over plain HTTP (logged once).
+        self._live_key_withheld: set[str] = set()
         self.rekey = RekeyManager(self)
         self.wifi_remote = WifiRemoteManager(self)
         self._wifi_ota: dict[str, dict[str, Any]] = {}
@@ -852,7 +863,7 @@ class OpenThingsHub:
         if dev.model != MODEL_WSM02:
             return False
         dev.engine.set_sleep_push_supported(
-            (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE
+            firmware_at_least(dev.firmware_version, SLEEP_PUSH_MIN_FIRMWARE)
         )
         changed = self._refresh_partner_signal(dev)
         return dev.engine.tick(int(time.time())) or changed
@@ -1116,7 +1127,7 @@ class OpenThingsHub:
         return {
             "mac": norm,
             "supports_live_calibration": bool(
-                dev and dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104
+                dev and dev.model == MODEL_WSM02 and firmware_at_least(dev.firmware_version, 104)
             ),
             "firmware_version": dev.firmware_version if dev else None,
             "udp_port": self.bound_udp_port,
@@ -1189,6 +1200,9 @@ class OpenThingsHub:
             return {"state": "streaming"}
         if got_frames:
             return {"state": "stalled"}
+        if armed_at is None and dev is not None and dev.last_secure is False:
+            # The command and the live key only go to a mat that checks in over TLS.
+            return {"state": "needs_tls"}
         if armed_at is None:
             return {"state": "waiting_checkin", "checkin_max_s": LIVE_CHECKIN_MAX_S}
         if now - armed_at <= LIVE_NO_FRAMES_S:
@@ -1215,7 +1229,7 @@ class OpenThingsHub:
         dev = self.devices.get(norm)
         if dev is None or dev.model != MODEL_WSM02:
             return {"ok": False, "error": "not_found", "mac": norm}
-        if (dev.firmware_version or 0) < 104:
+        if not firmware_at_least(dev.firmware_version, 104):
             return {
                 "ok": False,
                 "error": "firmware_upgrade_required",
@@ -1335,7 +1349,7 @@ class OpenThingsHub:
             return {"ok": True, "mac": norm, "queued": "live"}
 
         if action in ("ping", "capture_baseline", "save_profile", "reset_defaults"):
-            if dev.firmware_version is not None and dev.firmware_version < 104:
+            if dev.firmware_version is not None and not firmware_at_least(dev.firmware_version, 104):
                 return {
                     "ok": False,
                     "error": "firmware_upgrade_required",
@@ -1616,8 +1630,15 @@ class OpenThingsHub:
         if dev is None:
             return None
         headers: dict[str, str] = {}
-        cmd = self._pending_cmds.pop(dev.mac, None) or self._pending_clips.pop(dev.mac, None)
-        if not cmd and self._calib_subs.get(dev.mac):
+        # The live view needs the live key, and that key only ever goes over TLS: on plain HTTP
+        # a queued `live` stays queued and none is started.
+        tls = bool(getattr(request, "secure", False))
+        queued = self._pending_cmds.get(dev.mac)
+        if queued and (queued != "live" or tls):
+            cmd = self._pending_cmds.pop(dev.mac)
+        else:
+            cmd = self._pending_clips.pop(dev.mac, None)
+        if not cmd and tls and self._calib_subs.get(dev.mac):
             meta = self._calib_rx_meta.get(dev.mac) or {}
             last_rx = float(meta.get("last_rx_monotonic", 0.0))
             if (time.monotonic() - last_rx) > 2.5:
@@ -1636,12 +1657,20 @@ class OpenThingsHub:
             wifi = self.wifi_remote.header_for(dev)
             if wifi:
                 headers["X-Yow-Wifi"] = wifi
-        if (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
+        if not tls and include_live_config and dev.model == MODEL_WSM02 and dev.secret:
+            if dev.mac not in self._live_key_withheld:
+                self._live_key_withheld.add(dev.mac)
+                _LOGGER.warning(
+                    "Mat %s checks in over plain HTTP, so the live key is not sent: its live view "
+                    "and the Bluetooth key change stay off until it uses the encrypted port",
+                    dev.mac,
+                )
+        if tls and (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
             target_ip = self._resolve_target_ipv4(request)
             if target_ip:
                 headers["X-Yow-Live-Key"] = derive_live_key(dev.mac, dev.secret).hex()
-                if secure:
-                    self._live_key_sent.add(dev.mac)
+                self._live_key_withheld.discard(dev.mac)
+                self._live_key_sent.add(dev.mac)
                 headers["X-Yow-Live-Target"] = f"{target_ip}:{self.bound_udp_port}"
                 watch = self._live_watch.get(dev.mac)
                 if cmd == "live" and watch is not None:
@@ -1936,7 +1965,7 @@ class OpenThingsHub:
     def supports_snore_clips(dev: OpenThingsDevice) -> bool:
         return (
             dev.model == MODEL_WSM02
-            and (dev.firmware_version or 0) >= SNORE_CLIPS_MIN_FIRMWARE
+            and firmware_at_least(dev.firmware_version, SNORE_CLIPS_MIN_FIRMWARE)
         )
 
     @staticmethod
@@ -2222,72 +2251,117 @@ class OpenThingsHub:
                         merged[key] = vals[-1]
         return merged
 
+    @staticmethod
+    def _source(request: Any) -> str:
+        """The address a request came from ("" when the transport does not say)."""
+        return str(getattr(request, "remote", "") or "")
+
+    def _issue_nonce(self, source: str, now: float | None = None) -> str:
+        """A fresh login nonce for ``source``. One address cannot flush another's nonces."""
+        now = time.monotonic() if now is None else now
+        nonce = secrets.token_hex(8)
+        held = self._nonces.pop(source, None)
+        if held is None:
+            held = deque(maxlen=NONCE_PER_SOURCE)
+        held.append((nonce, now))
+        self._nonces[source] = held  # most recently active last
+        while len(self._nonces) > NONCE_SOURCES:
+            self._nonces.popitem(last=False)
+        return nonce
+
     def _verify_session_hash(
-        self, dev: OpenThingsDevice, mac_raw: str, digest_hex: str
+        self, dev: OpenThingsDevice, mac_raw: str, digest_hex: str, source: str = ""
     ) -> bool:
+        """True when ``digest_hex`` answers a nonce this ``source`` was given; that nonce is spent."""
         target = digest_hex.strip().lower()
-        if not dev.secret or not target:
+        held = self._nonces.get(source)
+        if not dev.secret or not target or not held:
             return False
         mac_candidates = [dev.mac]
         if mac_raw and mac_raw not in mac_candidates:
             mac_candidates.append(mac_raw)
         if mac_raw.upper() not in mac_candidates:
             mac_candidates.append(mac_raw.upper())
-        for nonce in reversed(self._nonces):
+        now = time.monotonic()
+        for entry in reversed(held):
+            nonce, issued = entry
+            if now - issued > NONCE_TTL_S:
+                continue
             for mac in mac_candidates:
                 mat = f"{mac}:{dev.secret}:{nonce}".encode("utf-8")
                 sha = hashlib.sha256(mat).hexdigest()
                 md5 = hashlib.md5(mat).hexdigest()
                 if hmac.compare_digest(sha, target) or hmac.compare_digest(md5, target):
+                    held.remove(entry)
+                    if not held:
+                        self._nonces.pop(source, None)
                     return True
         return False
 
+    def _remember_session(self, sid: str, mac: str) -> None:
+        """Record ``sid`` for ``mac``; each mat and the table as a whole keep a bounded number."""
+        self._sessions.pop(sid, None)
+        self._sessions[sid] = mac
+        mine = [s for s, m in self._sessions.items() if m == mac]
+        for old in mine[:-SESSIONS_PER_MAT]:
+            self._sessions.pop(old, None)
+        while len(self._sessions) > SESSION_LIMIT:
+            self._sessions.pop(next(iter(self._sessions)), None)
+
     def _resolve_device_by_session(
-        self, params: dict[str, str], expected_model: int | None = None
+        self,
+        params: dict[str, str],
+        request: Any,
+        expected_model: int | None = None,
     ) -> OpenThingsDevice | None:
+        """The mat that owns this request, or None (the caller then answers 2555 and the mat logs in again).
+
+        Every request of a mat carries the ``sessionid`` the hub issued at its login (a form field,
+        or the ``Session-Id`` header of a binary upload). A session the hub no longer knows (a
+        crash before it was saved) is accepted only from the address of that mat's last
+        authenticated check-in and only when the request names the same mat (its MAC or user id);
+        it is then remembered again. Nothing else identifies a mat.
+        """
         sid = params.get("sessionid", "").strip()
+        if not sid:
+            return None
         mac = self._sessions.get(sid)
         if mac and mac in self.devices:
             return self.devices[mac]
-        auth_mac = normalize_mac(params.get("auth") or params.get("mac") or "")
-        if auth_mac in self.devices:
-            return self.devices[auth_mac]
+        source = self._source(request)
+        if not source:
+            return None
+        claimed = normalize_mac(params.get("auth") or params.get("mac") or "")
         uid = _opt_int(params.get("userid"))
-        if uid is not None:
-            matches = [
-                d
-                for d in self.devices.values()
-                if d.user_id == uid and (expected_model is None or d.model == expected_model)
-            ]
-            if len(matches) == 1:
-                if sid:
-                    self._sessions[sid] = matches[0].mac
-                return matches[0]
-        if len(self.devices) == 1 and not sid:
-            return next(iter(self.devices.values()))
-        return None
+        if not claimed and uid is None:
+            return None
+        matches = [
+            d
+            for d in self.devices.values()
+            if d.last_ip == source
+            and (expected_model is None or d.model == expected_model)
+            and (d.mac == claimed if claimed else d.user_id == uid)
+        ]
+        if len(matches) != 1:
+            return None
+        _LOGGER.info("Session of mat=%s not known any more; continued from its address", matches[0].mac)
+        self._remember_session(sid, matches[0].mac)
+        return matches[0]
 
     def _touch_device(self, dev: OpenThingsDevice, request: web.Request, t0: float) -> None:
         dev.last_seen = time.time()
         dev.last_ip = request.remote or ""
+        dev.last_secure = bool(getattr(request, "secure", False))
         dev.last_sync_latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
     async def _handle_once(self, request: web.Request) -> web.Response:
+        """Hand out a login nonce. Nothing else: no one has proven who they are yet, so no command
+        or offer is attached (a one-shot would be spent on whoever asked)."""
         params = await self._merged_params(request)
         if params.get("action") == "probe":
             return _json_keepalive_response({"status": 0})
-        nonce = secrets.token_hex(8)
-        self._nonces.append(nonce)
-        matches = [
-            d
-            for d in self.devices.values()
-            if d.last_ip and d.last_ip == (request.remote or "")
-        ]
-        dev = matches[0] if len(matches) == 1 else None
-        return _json_keepalive_response(
-            {"status": 0, "body": {"once": nonce}},
-            extra_headers=self._cmd_headers(dev, request),
-        )
+        nonce = self._issue_nonce(self._source(request))
+        return _json_keepalive_response({"status": 0, "body": {"once": nonce}})
 
     async def _handle_session(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
@@ -2302,16 +2376,13 @@ class OpenThingsHub:
                 _LOGGER.warning("Rejected /session from unregistered MAC %s", mac_raw)
                 return _json_keepalive_response({"status": 2555})
 
-            if not self._verify_session_hash(dev, mac_raw, params.get("hash", "")):
+            if not self._verify_session_hash(dev, mac_raw, params.get("hash", ""), self._source(request)):
                 _LOGGER.warning("Rejected /session bad auth hash for %s", mac)
                 return _json_keepalive_response({"status": 2555})
 
             # Keep sessionid <= 30 chars so WSM02's 31-byte buffer never truncates it.
             sid = secrets.token_hex(15)
-            self._sessions[sid] = dev.mac
-            if len(self._sessions) > 128:
-                oldest = next(iter(self._sessions))
-                self._sessions.pop(oldest, None)
+            self._remember_session(sid, dev.mac)
 
             fw = _opt_int(params.get("currentfw"))
             if fw is not None:
@@ -2422,7 +2493,7 @@ class OpenThingsHub:
     async def _handle_event(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
         params = await self._merged_params(request)
-        dev = self._resolve_device_by_session(params, expected_model=MODEL_WSM02)
+        dev = self._resolve_device_by_session(params, request, expected_model=MODEL_WSM02)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2512,7 +2583,7 @@ class OpenThingsHub:
         sid = request.headers.get("Session-Id", "").strip()
         if sid:
             params["sessionid"] = sid
-        dev = self._resolve_device_by_session(params)
+        dev = self._resolve_device_by_session(params, request)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2589,7 +2660,7 @@ class OpenThingsHub:
         if self._is_binary_upload(request):
             return await self._handle_binary_upload(request, t0)
         params = await self._merged_params(request)
-        dev = self._resolve_device_by_session(params)
+        dev = self._resolve_device_by_session(params, request)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2620,7 +2691,7 @@ class OpenThingsHub:
     async def _handle_activity(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
         params = await self._merged_params(request)
-        dev = self._resolve_device_by_session(params)
+        dev = self._resolve_device_by_session(params, request)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2649,7 +2720,7 @@ class OpenThingsHub:
     async def _handle_measure(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
         params = await self._merged_params(request)
-        dev = self._resolve_device_by_session(params)
+        dev = self._resolve_device_by_session(params, request)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 

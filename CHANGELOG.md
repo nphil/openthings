@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
+- **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
+
+### Fixed
+- **Firmware gates no longer count the vendor image as new.** A stock mat (firmware 6201) is not treated as supporting live calibration or snoring clips.
+
 ## 0.10.18
 
 ### Added
