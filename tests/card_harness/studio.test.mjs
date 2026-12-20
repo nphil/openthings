@@ -54,3 +54,35 @@ test("the hub's cached last frame is stamped with when it arrived and ignored on
   assert.equal(card._calibLatest?.cached, true);
   assert.ok(Date.now() - card._calibLatest.t < 3000);
 });
+
+test("the live view tells you when its stream ended and can start it again", () => {
+  const { card, html } = studioCard();
+  card.openStudio(MAC_A);
+  card._calibMeta.supportsLive = true;
+  card._calibMeta.connected = true;
+  card._calibMeta.streamActive = true;
+  card._calibLatest = { press_mmhg: 40, delta_mmhg: 9, bcg_amp: 1, ml_pct: 80, t: Date.now() };
+  card._onCalibEvent({ event: "ended", reason: "time_limit" });
+  assert.equal(card._calibMeta.ended, "time_limit");
+  assert.equal(card._calibMeta.streamActive, false);
+  assert.equal(card._calibLatest, null);
+  card._render();
+  assert.match(html(), /Live view ended after its time limit/);
+  assert.match(html(), /data-action="st-restart-live"/);
+
+  let started = 0;
+  card._startCalibStream = () => {
+    started += 1;
+  };
+  card._restartCalibStream();
+  assert.equal(started, 1);
+});
+
+test("a recording cut short by the end of the live view is not scored", () => {
+  const { card } = studioCard();
+  card.openStudio(MAC_A);
+  card._calibSpot.recording = true;
+  card._onCalibEvent({ event: "ended", reason: "time_limit" });
+  assert.equal(card._calibSpot.recording, false);
+  assert.match(card._calibMeta.error, /nothing was scored/);
+});

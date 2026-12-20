@@ -1,5 +1,7 @@
 # Changelog
 
+## Unreleased
+
 ### Security
 - **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
 - **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
@@ -11,6 +13,8 @@
 - **Support report:** a step-by-step record of the newest Bluetooth task (also while it is still running, with the last step and how long ago it was), the adapter type, the bleak, bleak-retry-connector and habluetooth versions, the BlueZ version, and the age of the service table. Snoring clip log lines are counted, not listed.
 
 ### Fixed
+- **The live calibration view says when it ended.** The hub ends a live stream after its time limit; the card now shows "Live view ended" with a "Start again" button instead of leaving the last frame on screen, and a spot recording cut short by it is not scored.
+- **A remembered sensor value is not shown for a mat that never checked in.** Sensors report unknown until the mat's first real check-in, as the bed sensors already did.
 - **A nap after a short break is its own session.** Out of bed 30 min or more after a stay of 6 h or more with 4 h of sleep, then 20 min or more of sleep, used to join the night (the new-night gap is 45 min), so last night's totals and score included the nap. It is now cut at the break, and a night already stored that way is repaired when the hub starts. Replayed on 14 stored nights per mat, only two nights changed: the 2026-12-19 night (01:58 to 13:27, 532 min of sleep, score 75) became 01:58 to 10:07 (414 min, score 83) plus a 118 min nap, and 2026-12-20 (03:19 to 14:12, 381 min, score 54) became 03:19 to 09:48 (274 min, score 50) plus a 107 min nap. Breaks that are not a nap (a bathroom trip, 27 min out of bed, a break before 6 h) leave the night whole. (B21)
 - **Coverage of the last hours of a night no longer reads too high.** Minutes that came only from the live upload have no gain column and always counted as valid heart rate. They are now marked pending, and the night detail reports `vitals_coverage` on the minutes the 6-hourly CSV has confirmed, with the pending minutes counted separately. Heart rate and breathing values are unchanged. (B6)
 - **Someone back in bed awake no longer shows asleep at once.** A stay that started or ended from sample rows or a completed activity did not clear the previous visit's asleep state like the in-bed and out-of-bed events do; all sources now share one start and one end of a stay. A lost asleep push is also healed only from rows after the entry settling period of the current stay.
