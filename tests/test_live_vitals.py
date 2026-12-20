@@ -364,7 +364,7 @@ def test_websocket_vitals_subscription_and_time_limit(tmp_path: Path, monkeypatc
         # a stream without the heart-rate view ends by itself too, and when the integration unloads
         sent.clear()
         await fn(hass, conn, {**base, "id": 9, "max_s": 0.2})
-        await asyncio.sleep(0.35)
+        await until(lambda: 9 not in subs)
         assert 9 not in subs and sent[-1] == {"event": "ended", "reason": "time_limit"}
         await fn(hass, conn, {**base, "id": 10, "max_s": 60})
         from custom_components.openthings.websocket_api import async_end_live_subscriptions
@@ -387,14 +387,13 @@ def test_record_live_stream_collects_frames_and_keeps_five_files(tmp_path: Path,
     frames = synth(3, drop=0.0)
 
     async def scenario() -> dict[str, Any]:
-        async def feeder() -> None:
-            for i, (up, press, in_bed) in enumerate(frames):
-                hub._on_udp_datagram(_packet(1 + i, up, press, in_bed), ("127.0.0.1", 40000))
-                await asyncio.sleep(0)  # let the loop run between datagrams
-
-        task = asyncio.create_task(feeder())
-        res = await hub.async_record_live_stream(TEST_MAC, 0.4)
-        await task
+        recording = asyncio.create_task(hub.async_record_live_stream(TEST_MAC, 0.01))
+        # The subscription exists as soon as the recording does; the frames arrive before the
+        # (short) window can end because nothing awaits in between.
+        await until(lambda: TEST_MAC in hub._recording_macs)
+        for i, (up, press, in_bed) in enumerate(frames):
+            hub._on_udp_datagram(_packet(1 + i, up, press, in_bed), ("127.0.0.1", 40000))
+        res = await recording
         assert not hub._calib_subs and not hub._recording_macs
         return res
 

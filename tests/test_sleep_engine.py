@@ -989,6 +989,8 @@ def test_nap_after_a_short_break_is_its_own_session_and_not_last_night() -> None
     assert night.completed and not night.in_progress
     # Last night's totals and score are the night's, not the nap's.
     assert eng._latest_night() is night
+    # The newest history night is the nap; the card's Last Night follows the main night.
+    assert eng.history_ids()[-1] == nap.night_id and eng.main_night_id() == night.night_id
     assert eng.current_snapshot()["sleep_score"] == night.withings_score["score"]
     assert night.withings_score["metrics"]["total_sleep_s"] == 350 * 60
     # Stored and loaded again, the sessions stay as they are.

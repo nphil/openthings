@@ -423,6 +423,7 @@ def _write_live_recording(out_dir: Path, mac: str, started: int, data: dict[str,
 # The card's refresh carries this many nights; the rest of the year is fetched separately and
 # only when `sleep_history_rev` says it changed.
 OVERVIEW_RECENT_NIGHTS = 14
+_OVERVIEW_ATTEMPTS = 3  # a history page rebuilt this often if the history keeps changing under it
 _OVERVIEW_SLICE = 8  # nights planned per event-loop turn when a long history page is built
 
 
@@ -431,11 +432,15 @@ class _OverviewEntry:
     nid: str
     row: dict[str, Any] | None
     stats: dict[str, Any] | None
-    night: Any
+    night_sig: tuple[int, int, int, int]  # (rev, samples, start, end) as frozen when planned
     rev: int
     fusion_key: tuple[Any, ...] | None
     scope: str
     stats_key: tuple[Any, ...] | None
+
+
+class _HistoryChanged(Exception):
+    """A night of a history page disappeared while the page was being built."""
 
 
 @dataclass
@@ -454,6 +459,11 @@ class _OverviewPlan:
     jobs: list[_OverviewJob]
     partner_mac: str | None
     debug_rows: dict[str, dict[int, dict[str, int]]]
+
+
+def sig_of(n: Any) -> tuple[int, int, int, int]:
+    """What a night's cached detail depends on: revision, sample count and span."""
+    return (n.rev, len(n.samples), n.start_ts, n.end_ts)
 
 
 def _compute_overview_jobs(
@@ -866,7 +876,7 @@ class OpenThingsHub:
         call is cheap; a cold call computes inline. The WebSocket API uses the awaitable
         `async_get_sleep_overview`, which does the same work in an executor.
         """
-        plan = self._plan_overview(mac, nights, skip)
+        plan = self._plan_overview(mac, None, nights, skip)
         return self._finish_overview(plan, _compute_overview_jobs(plan.jobs, plan.debug_rows))
 
     async def async_get_sleep_overview(
@@ -874,38 +884,48 @@ class OpenThingsHub:
     ) -> dict[str, Any]:
         """`get_sleep_overview` with the uncached nights computed off the event loop.
 
-        A long page is planned and computed in slices of ``_OVERVIEW_SLICE`` nights, so the
-        copying of each slice's inputs never holds the event loop for long.
+        The page is a fixed list of night ids, captured together with its revision
+        (``history_rev``), and built in slices of ``_OVERVIEW_SLICE`` nights so the copying of
+        each slice's inputs never holds the event loop for long. If the history changed while
+        the slices ran, the page is rebuilt; the delivered ``history_rev`` is always the
+        revision the delivered rows were built from.
         """
-        if nights <= _OVERVIEW_SLICE:
-            return await self._overview_slice(mac, nights, skip)
-        ordered_ids = None
-        dev = self.devices.get(normalize_mac(mac))
-        if dev is not None and dev.model == MODEL_WSM02:
-            ordered_ids = len(history_page(dev.engine.history_ids(), nights, skip))
-        total = ordered_ids or 0
-        result: dict[str, Any] | None = None
-        rows: list[dict[str, Any]] = []
-        # Slices run newest first: `skip` counts from the newest night.
-        done = 0
-        while done < total:
-            take = min(_OVERVIEW_SLICE, total - done)
-            part = await self._overview_slice(mac, take, skip + done)
-            result = result or part
-            rows.extend(part["nights"])
-            done += take
-        if result is None:
-            return await self._overview_slice(mac, nights, skip)
-        return {**result, "nights": rows}
+        for attempt in range(_OVERVIEW_ATTEMPTS):
+            last = attempt == _OVERVIEW_ATTEMPTS - 1
+            try:
+                page = await self._overview_pass(mac, nights, skip, strict=not last)
+            except _HistoryChanged:
+                continue
+            if last or page["history_rev"] == self.sleep_history_rev(mac, skip):
+                return page
+        raise RuntimeError("unreachable")  # the last attempt always returns
 
-    async def _overview_slice(self, mac: str, nights: int, skip: int) -> dict[str, Any]:
-        plan = self._plan_overview(mac, nights, skip)
-        computed = (
-            await self._run_blocking(_compute_overview_jobs, plan.jobs, plan.debug_rows)
-            if plan.jobs
-            else {}
-        )
-        return self._finish_overview(plan, computed)
+    async def _overview_pass(self, mac: str, nights: int, skip: int, *, strict: bool) -> dict[str, Any]:
+        norm = normalize_mac(mac)
+        dev = self.devices.get(norm)
+        if dev is None or dev.model != MODEL_WSM02:
+            return {"in_bed": False, "snapshot": {}, "nights": [], "history_rev": ""}
+        # Ids and revision are read in the same event-loop turn, so they describe one history.
+        ids = history_page(dev.engine.history_ids(), nights, skip)
+        rev = self.sleep_history_rev(norm, skip)
+        newest_first = ids[::-1]
+        chunks = [
+            newest_first[i : i + _OVERVIEW_SLICE]
+            for i in range(0, len(newest_first), _OVERVIEW_SLICE)
+        ] or [[]]
+        base: dict[str, Any] | None = None
+        rows: list[dict[str, Any]] = []
+        for chunk in chunks:
+            plan = self._plan_overview(norm, chunk, strict=strict)
+            computed = (
+                await self._run_blocking(_compute_overview_jobs, plan.jobs, plan.debug_rows)
+                if plan.jobs
+                else {}
+            )
+            part = self._finish_overview(plan, computed)
+            base = base or {k: v for k, v in part.items() if k != "nights"}
+            rows.extend(part["nights"])
+        return {**(base or {}), "nights": rows, "history_rev": rev}
 
     def sleep_history_rev(self, mac: str, recent: int = OVERVIEW_RECENT_NIGHTS) -> str:
         """Opaque token that changes only when a night older than the newest ``recent`` changes.
@@ -936,8 +956,20 @@ class OpenThingsHub:
         sig.append(self._debug_rev.get(norm, 0))
         return hashlib.sha1(repr(sig).encode()).hexdigest()[:16]
 
-    def _plan_overview(self, mac: str, nights: int, skip: int) -> "_OverviewPlan":
-        """Event loop: pick the nights, reuse cached rows, freeze the inputs of the rest."""
+    def _plan_overview(
+        self,
+        mac: str,
+        page_ids: list[str] | None,
+        nights: int = 14,
+        skip: int = 0,
+        *,
+        strict: bool = True,
+    ) -> "_OverviewPlan":
+        """Event loop: pick the nights, reuse cached rows, freeze the inputs of the rest.
+
+        ``page_ids`` (newest first) is a page fixed by the caller; a night that is gone since
+        raises `_HistoryChanged` when ``strict``, and is left out otherwise.
+        """
         norm = normalize_mac(mac)
         dev = self.devices.get(norm)
         if dev is None or dev.model != MODEL_WSM02:
@@ -947,7 +979,12 @@ class OpenThingsHub:
         engine = dev.engine
         partner = self.get_partner_device(norm)
         ordered = engine.history_ids()
-        page = list(reversed(history_page(ordered, nights, skip)))
+        if page_ids is None:
+            page = list(reversed(history_page(ordered, nights, skip)))
+        elif strict and any(nid not in engine.nights for nid in page_ids):
+            raise _HistoryChanged
+        else:
+            page = [nid for nid in page_ids if nid in engine.nights]
         debug_rows = self._debug_rows.get(norm) or {}
         rev = self._debug_rev.get(norm, 0)
         peers = [engine.nights[nid] for nid in ordered] if partner is not None else []
@@ -971,14 +1008,15 @@ class OpenThingsHub:
             minute_ts = None
             if debug_rows:
                 if row is not None:
-                    stats_key = (rev, n.rev, len(n.samples), n.start_ts, n.end_ts,
+                    stats_key = (rev, *sig_of(n),
                                  row.get("sleep_start_ts"), row.get("sleep_end_ts"))
                     stats = self._detail_cache_get((norm, nid), stats_key)
                     if stats is None:
                         minute_ts = sorted(n.samples)
                 else:
                     minute_ts = []  # filled from the frozen copy inside the job
-            entry = _OverviewEntry(nid, row, stats, n, rev, fkey, scope, stats_key)
+            sig = sig_of(n)
+            entry = _OverviewEntry(nid, row, stats, sig, rev, fkey, scope, stats_key)
             entries.append(entry)
             if frozen is not None or (debug_rows and stats is None and row is not None):
                 jobs.append(
@@ -1011,8 +1049,7 @@ class OpenThingsHub:
                 if new_detail is not None:
                     detail = new_detail
                     key = entry.stats_key or (
-                        entry.rev, entry.night.rev, len(entry.night.samples),
-                        entry.night.start_ts, entry.night.end_ts,
+                        entry.rev, *entry.night_sig,
                         row.get("sleep_start_ts"), row.get("sleep_end_ts"),
                     )
                     self._detail_cache_put((plan.mac, entry.nid), key, detail)

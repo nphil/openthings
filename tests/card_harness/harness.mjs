@@ -1,7 +1,7 @@
 import "./dom_stub.mjs";
 
 const mod = await import("../../custom_components/openthings/www/openthings-sleep-card.js");
-export const { OpenThingsSleepCard, afibSummary, chartAxis, chartPath, nearestSampleIndex, spotRecordingProblem } = mod;
+export const { OpenThingsSleepCard, afibRuns, afibSummary, chartAxis, chartPath, nearestSampleIndex, normalizeMac, spotRecordingProblem } = mod;
 
 // A card wired to a scripted Home Assistant. `handlers[type](msg)` answers a websocket call
 // (it may return a promise); every call is recorded in `calls`.
