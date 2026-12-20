@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import gzip
 import hashlib
 import hmac
@@ -174,6 +175,19 @@ DEFAULT_HW_SETTINGS: dict[str, bool] = {
     "debug_streams": False,
     "snore_clips": False,
 }
+# Settings that switch a microphone or audio upload on. When the archive could only be
+# recovered from an older copy, the owner may have turned one of these off after that
+# copy was written; it is not known, so each comes back off and the owner turns it on again.
+PRIVACY_SETTINGS_OFF_ON_STALE_RECOVERY = ("microphone_snoring", "snore_clips", "debug_streams")
+
+
+def _opt_stamp(value: Any) -> float:
+    """A saved epoch-seconds stamp, 0.0 when absent or unusable."""
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return stamp if stamp > 0 and stamp == stamp else 0.0
 
 
 def _subnet24(ip: str) -> str:
@@ -213,6 +227,9 @@ class OpenThingsDevice:
     hardware_settings: dict[str, bool] = field(
         default_factory=lambda: dict(DEFAULT_HW_SETTINGS)
     )
+    # When the owner last changed a hardware setting (epoch seconds; 0 = never, or saved
+    # before this was kept). Storage copies are merged by it: the newest choice wins.
+    hardware_settings_at: float = 0.0
     engine: SleepEngine = field(default_factory=SleepEngine)
     scale_state: dict[str, Any] = field(default_factory=dict)
     thermo_state: dict[str, Any] = field(default_factory=dict)
@@ -245,10 +262,11 @@ class OpenThingsDevice:
             "bed_name": self.bed_name,
             "bed_side": self.bed_side,
             "hardware_settings": dict(self.hardware_settings),
-            "calibration_profile": dict(self.calibration_profile),
+            "hardware_settings_at": self.hardware_settings_at,
+            "calibration_profile": copy.deepcopy(self.calibration_profile),
             "engine": self.engine.to_storage_dict(max_nights=max_nights),
-            "scale_state": dict(self.scale_state),
-            "thermo_state": dict(self.thermo_state),
+            "scale_state": copy.deepcopy(self.scale_state),
+            "thermo_state": copy.deepcopy(self.thermo_state),
             "last_seen": self.last_seen,
             "last_ip": self.last_ip,
             "last_sync_latency_ms": self.last_sync_latency_ms,
@@ -472,6 +490,11 @@ class OpenThingsHub:
         self.ui_settings: dict[str, Any] = dict(DEFAULT_UI_SETTINGS)
         self._storage_loaded: bool = False
         self._archive_save_handle: Any = None
+        # One archive writer at a time; a save asked for while another runs is folded into
+        # the next one (see _async_save_archive_only).
+        self._archive_lock = asyncio.Lock()
+        self._archive_dirty = False
+        self._archive_task: asyncio.Task[None] | None = None
         self._archive_status: dict[str, Any] = {}
         self._archive_store: RedundantSleepStore | None = (
             RedundantSleepStore(Path(hass.config.path("openthings_data")))
@@ -1839,18 +1862,32 @@ class OpenThingsHub:
     def _trigger_archive_save_task(self) -> None:
         self._archive_save_handle = None
         if self.hass is not None and self._archive_store is not None:
-            self.hass.async_create_task(self._async_save_archive_only())
+            self._archive_task = self.hass.async_create_task(self._async_save_archive_only())
 
     async def _async_save_archive_only(self) -> None:
+        """Write the archive; returns once everything changed before the call is on disk.
+
+        Writers queue on one lock, and the snapshot is taken only when a writer holds it,
+        so a request that arrives while another save runs is covered by the next write
+        (a second request that finds it already covered returns at once). Revisions
+        reach the disk in order and the executor never runs two saves at the same time.
+        """
         if self._archive_store is None or self.hass is None:
             return
-        payload = self._build_storage_payload()
-        try:
-            self._archive_status = await self.hass.async_add_executor_job(
-                self._archive_store.save_sync, payload
-            )
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("Failed saving compressed OpenThings sleep archive")
+        self._archive_dirty = True
+        async with self._archive_lock:
+            if not self._archive_dirty:
+                return  # the writer ahead of us took its snapshot after our request
+            self._archive_dirty = False
+            # Built here on the event loop, then handed over; it shares nothing live.
+            payload = self._build_storage_payload()
+            try:
+                self._archive_status = await self.hass.async_add_executor_job(
+                    self._archive_store.save_sync, payload
+                )
+            except Exception:  # noqa: BLE001
+                self._archive_dirty = True
+                _LOGGER.exception("Failed saving compressed OpenThings sleep archive")
 
     async def async_save_storage(self) -> None:
         """Persist both the compressed redundant archive and the lean HA .storage mirror now."""
@@ -1933,10 +1970,12 @@ class OpenThingsHub:
         self._storage_loaded = True
         archive_data: dict[str, Any] | None = None
         archive_source = ""
+        archive_ambiguous = False
         if self._archive_store is not None and self.hass is not None:
             archive_data, archive_source = await self.hass.async_add_executor_job(
                 self._archive_store.load_sync
             )
+            archive_ambiguous = bool(archive_data is not None and self._archive_store.last_load_ambiguous)
             self._archive_status = await self.hass.async_add_executor_job(
                 self._archive_store.status_sync
             )
@@ -1982,6 +2021,7 @@ class OpenThingsHub:
                 for key in DEFAULT_HW_SETTINGS:
                     if key in hw:
                         dev.hardware_settings[key] = bool(hw[key])
+            dev.hardware_settings_at = _opt_stamp(state.get("hardware_settings_at"))
             if isinstance(state.get("engine"), dict):
                 dev.engine = SleepEngine.from_storage_dict(state["engine"])
             if isinstance(state.get("scale_state"), dict):
@@ -2021,6 +2061,7 @@ class OpenThingsHub:
 
         # If archive was loaded alongside an HA .storage mirror, merge any missing
         # nights from .storage (e.g. if a crash happened between mirror and archive).
+        merged_from_mirror = False
         if isinstance(archive_data, dict) and isinstance(ha_data, dict):
             ha_devs = ha_data.get("devices")
             if isinstance(ha_devs, dict):
@@ -2031,6 +2072,15 @@ class OpenThingsHub:
                         continue
                     mirror_eng = SleepEngine.from_storage_dict(state["engine"])
                     added = False
+                    # The newest choice of a setting wins, whichever copy holds it.
+                    mirror_hw = state.get("hardware_settings")
+                    mirror_hw_at = _opt_stamp(state.get("hardware_settings_at"))
+                    if isinstance(mirror_hw, dict) and mirror_hw_at > dev.hardware_settings_at:
+                        for key in DEFAULT_HW_SETTINGS:
+                            if key in mirror_hw:
+                                dev.hardware_settings[key] = bool(mirror_hw[key])
+                        dev.hardware_settings_at = mirror_hw_at
+                        merged_from_mirror = True
                     presence = newer_presence(
                         dev.engine.last_presence_ts,
                         mirror_eng.last_presence_ts,
@@ -2041,15 +2091,43 @@ class OpenThingsHub:
                         added = True
                     for nid, mnight in mirror_eng.nights.items():
                         cur_n = dev.engine.nights.get(nid)
-                        if cur_n is None or len(mnight.samples) > len(cur_n.samples):
+                        if (
+                            cur_n is None
+                            or len(mnight.samples) > len(cur_n.samples)
+                            # The mirror saw the night finish, the archive copy did not.
+                            or (
+                                mnight.completed
+                                and not cur_n.completed
+                                and len(mnight.samples) >= len(cur_n.samples)
+                            )
+                        ):
                             dev.engine.nights[nid] = mnight
                             added = True
                     if added:
+                        merged_from_mirror = True
                         dev.engine._prune_nights()
                         dev.engine._bump_rev()
 
+        if archive_ambiguous:
+            for dev in self.devices.values():
+                revoked = [k for k in PRIVACY_SETTINGS_OFF_ON_STALE_RECOVERY if dev.hardware_settings.get(k)]
+                if revoked:
+                    for key in revoked:
+                        dev.hardware_settings[key] = False
+                    dev.hardware_settings_at = time.time()
+                    merged_from_mirror = True
+                    _LOGGER.warning(
+                        "OpenThings archive was recovered from an older copy (%s); %s switched off for %s "
+                        "until you turn them on again",
+                        archive_source,
+                        ", ".join(revoked),
+                        dev.mac,
+                    )
+
         # Bootstrap compressed redundant archive on first upgrade or migration
-        if self._archive_store is not None and (archive_data is None or archive_source != "primary" or migrated_from):
+        if self._archive_store is not None and (
+            archive_data is None or archive_source != "primary" or migrated_from or merged_from_mirror
+        ):
             await self.async_save_storage()
 
         if migrated_from:
@@ -2104,6 +2182,7 @@ class OpenThingsHub:
             return
         changed = dev.hardware_settings.get(key) != bool(value)
         if changed:
+            dev.hardware_settings_at = time.time()
             self._settings_refresh.add(dev.mac)
         dev.hardware_settings[key] = bool(value)
         if changed and key in ("snore_clips", "microphone_snoring"):
@@ -2194,14 +2273,25 @@ class OpenThingsHub:
         if store is None or time.monotonic() - self._clip_purge_at < 3600:
             return
         self._clip_purge_at = time.monotonic()
-        for mac in list(self._clip_index):
+        # Every folder on disk, not only configured mats: a removed mat's clips expire too.
+        try:
+            folders = await self._run_blocking(store.folders_sync)
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("Snoring clip retention pass failed", exc_info=True)
+            return
+        configured = {mac.replace(":", ""): mac for mac in self.devices}
+        for key in folders:
+            mac = configured.get(key) or ":".join(key[i : i + 2] for i in range(0, 12, 2))
             try:
                 async with self._clip_locks.setdefault(mac, asyncio.Lock()):
-                    self._clip_index[mac] = await self._run_blocking(
-                        store.purge_sync, mac, int(time.time())
-                    )
+                    left = await self._run_blocking(store.purge_sync, mac, int(time.time()))
+                if key in configured:
+                    self._clip_index[mac] = left
             except Exception:  # noqa: BLE001
                 _LOGGER.warning("Snoring clip retention pass failed mac=%s", mac, exc_info=True)
+        for mac in list(self._clip_index):
+            if mac.replace(":", "") not in configured:
+                self._clip_index.pop(mac, None)
 
     async def _handle_clip_upload(self, dev: OpenThingsDevice, body: bytes) -> None:
         """Store one uploaded clip, or drop it. Never raises and never logs the contents."""

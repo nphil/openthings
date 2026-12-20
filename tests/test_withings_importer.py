@@ -405,3 +405,205 @@ def test_import_from_ha_withings_cloud_and_recorder_typo_and_admin_guard(tmp_pat
 
     resp = asyncio.run(view.post(_Req(non_admin_req)))  # type: ignore[arg-type]
     assert resp.status == 403
+
+
+# ---------------------------------------------------------------------------
+# Stored-data integrity: one summary representation, native restore (review items 2, 3, 33)
+# ---------------------------------------------------------------------------
+
+
+def _stub_ha_and_recorder(monkeypatch: Any, ent_reg: Any, dev_reg: Any) -> None:
+    monkeypatch.setattr(imp_mod.er, "async_get", lambda _h: ent_reg)
+    monkeypatch.setattr(imp_mod.dr, "async_get", lambda _h: dev_reg)
+    monkeypatch.setattr(
+        imp_mod.er,
+        "async_entries_for_device",
+        lambda reg, _did, include_disabled_entities=True: list(reg.entities.values()),
+    )
+
+    class _FakeRec:
+        async def async_add_executor_job(self, fn: Any, *args: Any) -> Any:
+            return fn(*args)
+
+    import homeassistant.components.recorder as rec_mod
+    import homeassistant.components.recorder.statistics as rec_stats
+
+    monkeypatch.setattr(rec_mod, "get_instance", lambda _h: _FakeRec())
+    monkeypatch.setattr(rec_stats, "list_statistic_ids", lambda _h, _s=None, _t=None: [])
+    monkeypatch.setattr(rec_stats, "async_import_statistics", lambda _h, _meta, _rows: None)
+
+
+def _roundtrip(engine: Any) -> Any:
+    from custom_components.openthings.sleep_engine import SleepEngine
+
+    return SleepEngine.from_storage_dict(json.loads(json.dumps(engine.to_storage_dict())))
+
+
+def _imported_engine(*nights: Any) -> Any:
+    from custom_components.openthings.sleep_engine import SleepEngine
+
+    engine = SleepEngine()
+    assert engine.merge_imported_nights([n.to_night_session() for n in nights]) == len(nights)
+    return engine
+
+
+def test_imported_nights_survive_save_and_load_with_the_same_overview() -> None:
+    """A cloud night with a stage split and one with only a total both stay in history."""
+    start = int(datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc).timestamp())
+    split = imp_mod.ImportedSleepNight(
+        start_ts=start,
+        end_ts=start + 8 * 3600,
+        metrics={
+            "light_sleep": 240.0, "deep_sleep": 105.0, "rem_sleep": 90.0, "awake_duration": 15.0,
+            "total_sleep_time": 435.0, "sleep_score": 88.0, "hrv_rmssd": 41.5, "hrv_sdnn": 55.0,
+        },
+    )
+    total_only = imp_mod.ImportedSleepNight(
+        start_ts=start + 2 * 86400,
+        end_ts=start + 2 * 86400 + 7 * 3600,
+        metrics={"total_sleep_time": 400.0},
+    )
+    engine = _imported_engine(split, total_only)
+    before = engine.get_overview(nights=14)["nights"]
+    assert len(before) == 2, "a night with only a total must not be dropped as empty"
+    by_start = {n["start_ts"]: n for n in before}
+    assert by_start[start]["total_sleep_s"] == 435 * 60
+    assert by_start[start]["deep_s"] == 105 * 60 and by_start[start]["rem_s"] == 90 * 60
+    assert by_start[start]["withings_score"] == 88, "the cloud's own score is kept"
+    only = by_start[start + 2 * 86400]
+    assert only["total_sleep_s"] == 400 * 60 and only["deep_s"] == 0
+    assert only["withings_score"] is not None
+
+    restored = _roundtrip(engine)
+    after = restored.get_overview(nights=14)["nights"]
+    assert after == before
+
+
+def test_total_only_night_leaves_the_stage_pillars_out_instead_of_scoring_zero() -> None:
+    start = int(datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc).timestamp())
+    night = imp_mod.ImportedSleepNight(start_ts=start, end_ts=start + 8 * 3600, metrics={"total_sleep_time": 450.0})
+    (session,) = _imported_engine(night).nights.values()
+    assert session.withings_score["metrics"]["stages_unknown"] is True
+    assert "depth" not in session.withings_score["pillars"]
+    assert "architecture" not in session.recovery_score["pillars"]
+    # Seven and a half hours asleep is a good night: not dragged down by missing stages.
+    assert session.withings_score["score"] >= 70
+
+
+def test_a_night_stored_with_the_old_import_keys_is_migrated_on_load() -> None:
+    from custom_components.openthings.sleep_engine import NightSession
+
+    start = int(datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc).timestamp())
+    old = NightSession(
+        night_id="old", start_ts=start, end_ts=start + 8 * 3600, completed=True,
+        activity_summary={
+            "lightsleepduration": 14400, "deepsleepduration": 6300, "remsleepduration": 5400,
+            "wakeupduration": 900, "sleep_score": 81, "hrv_rmssd": 40.0, "total_sleep_time": 26100,
+            "snoring": 420,
+        },
+    )
+    summary = NightSession.from_dict(old.to_dict()).activity_summary
+    assert summary == {
+        "sleep_light": 14400, "sleep_deep": 6300, "sleep_rem": 5400, "awake": 900,
+        "imported_sleep_score": 81, "rmssd": 40.0, "imported_total_sleep": 26100, "snoring": 420,
+    }
+    # Migrating twice, or a mat's own summary, changes nothing.
+    assert NightSession.from_dict(NightSession.from_dict(old.to_dict()).to_dict()).activity_summary == summary
+
+
+def _native_export_zip(nights: int) -> tuple[bytes, dict[int, Any]]:
+    """A backup of ``nights`` made-up nights, one per day, and the source nights by start."""
+    from custom_components.openthings.sleep_engine import MinuteSample, NightSession, SleepEngine
+    from custom_components.openthings.storage import build_sleep_export
+
+    src = SleepEngine()
+    first = 1_700_000_000
+    by_start: dict[int, Any] = {}
+    for i in range(nights):
+        t0 = first + i * 86400
+        samples = {
+            t0 + m * 60: MinuteSample(t=t0 + m * 60, stage=1 + (m // 20) % 3, hr=55.0 + m % 5, snoring=0)
+            for m in range(150)
+        }
+        night = NightSession(
+            night_id=f"n{i:03d}", start_ts=t0, end_ts=t0 + 149 * 60, completed=True, activity_id=5000 + i,
+            samples=samples,
+            activity_summary={"sleep_light": 3000 + i, "sleep_deep": 2400, "sleep_rem": 2100, "awake": 300},
+            night_events={"lightsleepduration": 3000 + i, "wakeupcount": 2},
+        )
+        src.nights[night.night_id] = night
+        src._recompute_night(night)
+        by_start[t0] = night
+    raw = [src.nights[nid].to_dict() for nid in reversed(src._ordered_night_ids())]
+    data, _ctype, _name = build_sleep_export(
+        device_meta={"mac": "aa:bb:cc:dd:ee:66", "name": "Mat", "model": 63},
+        nights_overview=src.get_overview(nights=400)["nights"],
+        nights_raw=raw,
+        fmt="zip",
+    )
+    return data, by_start
+
+
+def test_native_backup_restores_every_night_with_its_data(tmp_path: Path, monkeypatch: Any) -> None:
+    hass, hub, mac, ent_reg, dev_reg = _build_hass_for_importer(tmp_path)
+    _stub_ha_and_recorder(monkeypatch, ent_reg, dev_reg)
+    data, source = _native_export_zip(200)
+
+    res = asyncio.run(imp_mod.async_import_from_export_bytes(hass, mac=mac, data=data, dry_run=False))
+
+    engine = hub.devices[mac].engine
+    assert res["nights_found"] == 200 and res["nights_merged"] == 200
+    assert res["nights_skipped_existing"] == 0 and res["nights_beyond_retention"] == 0
+    assert len(engine.nights) == 200, "the old limit of 60 would have dropped 140 nights"
+    for night in engine.nights.values():
+        orig = source[night.start_ts]
+        assert night.activity_id == orig.activity_id
+        assert night.night_events == orig.night_events
+        assert night.activity_summary == orig.activity_summary
+        assert len(night.samples) == 150
+    assert engine._next_activity_id > 5199, "new nights must not reuse a restored activity id"
+    # And it survives a save and load.
+    assert len(_roundtrip(engine).nights) == 200
+
+
+def test_native_backup_refuses_a_damaged_file_and_reports_what_it_skipped(tmp_path: Path, monkeypatch: Any) -> None:
+    import pytest
+
+    hass, hub, mac, ent_reg, dev_reg = _build_hass_for_importer(tmp_path)
+    _stub_ha_and_recorder(monkeypatch, ent_reg, dev_reg)
+    data, _source = _native_export_zip(5)
+
+    # Edit one value inside the backup without fixing its checksum.
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as zin, zipfile.ZipFile(out, "w") as zout:
+        for info in zin.infolist():
+            body = zin.read(info)
+            if info.filename == "openthings_backup.json":
+                doc = json.loads(body)
+                doc["nights"][0]["activity_summary"]["sleep_deep"] = 1
+                body = json.dumps(doc).encode()
+            zout.writestr(info, body)
+    with pytest.raises(ValueError, match="checksum"):
+        asyncio.run(imp_mod.async_import_from_export_bytes(hass, mac=mac, data=out.getvalue()))
+    assert hub.devices[mac].engine.nights == {}, "a damaged backup imports nothing"
+
+    # A second restore of the same backup adds nothing and says so.
+    first = asyncio.run(imp_mod.async_import_from_export_bytes(hass, mac=mac, data=data))
+    again = asyncio.run(imp_mod.async_import_from_export_bytes(hass, mac=mac, data=data))
+    assert first["nights_merged"] == 5
+    assert again["nights_merged"] == 0 and again["nights_skipped_existing"] == 5
+    assert any("overlap" in w for w in again["warnings"])
+    assert len(hub.devices[mac].engine.nights) == 5
+
+
+def test_native_backup_beyond_the_retention_limit_is_reported(tmp_path: Path, monkeypatch: Any) -> None:
+    from custom_components.openthings.const import MAX_STORED_NIGHTS
+
+    hass, hub, mac, ent_reg, dev_reg = _build_hass_for_importer(tmp_path)
+    _stub_ha_and_recorder(monkeypatch, ent_reg, dev_reg)
+    data, _source = _native_export_zip(MAX_STORED_NIGHTS + 3)
+    res = asyncio.run(imp_mod.async_import_from_export_bytes(hass, mac=mac, data=data))
+    assert res["nights_merged"] == MAX_STORED_NIGHTS
+    assert res["nights_beyond_retention"] == 3
+    assert any(f"newest {MAX_STORED_NIGHTS}" in w for w in res["warnings"])
+    assert len(hub.devices[mac].engine.nights) == MAX_STORED_NIGHTS
