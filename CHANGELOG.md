@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.10.19
+
+Beta for testing on the reference bed: everything below is in; firmware 117 and the remaining card fixes follow in the next release.
 
 ### Security
 - **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).

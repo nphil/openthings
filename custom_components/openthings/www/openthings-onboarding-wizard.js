@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.10.18";
-import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.18";
+import { OT_BRAND } from "./openthings-brand.js?v=0.10.19";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.19";
 
 // The server gives up on a first check after 90 s; wait a little longer than that for its answer.
 const PROBE_LIMIT_S = 100;
