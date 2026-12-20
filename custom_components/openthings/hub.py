@@ -2373,7 +2373,6 @@ class OpenThingsHub:
                         "ps": bool(hw.get("sensitive_presence", False)),
                         "apnea": bool(hw.get("apnea_detection", True)),
                         "highfreqsync": bool(hw.get("high_frequency_sync", True)),
-                        "livezcr": True,
                     },
                     "sp": {
                         "accountids": [dev.user_id],

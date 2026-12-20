@@ -150,7 +150,7 @@ def test_tls13_keepalive_pipeline_and_hardware_switches(tmp_path: Path) -> None:
                 assert r2["body"]["ind"]["ps"] is True
                 assert r2["body"]["ind"]["apnea"] is True
                 assert r2["body"]["ind"]["highfreqsync"] is True
-                assert r2["body"]["ind"]["livezcr"] is True
+                assert "livezcr" not in r2["body"]["ind"]
 
                 # Toggle flags back and verify subsequent /session picks them up
                 hub.set_hardware_setting(TEST_MAC, "microphone_snoring", True)
@@ -173,7 +173,6 @@ def test_tls13_keepalive_pipeline_and_hardware_switches(tmp_path: Path) -> None:
                 )
                 assert r_t["body"]["ind"]["mm"] is False
                 assert r_t["body"]["ind"]["ps"] is False
-                assert r_t["body"]["ind"]["livezcr"] is True
                 assert "sp" in r_t["body"]
                 assert r_t["body"]["sp"]["accountids"] == [42]
                 assert r_t["body"]["sp"]["users"][0]["id"] == 42

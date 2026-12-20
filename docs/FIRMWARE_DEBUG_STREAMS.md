@@ -30,7 +30,7 @@ Consequences:
 - **The mask persists across reboots** until changed (DB write, verified).
 - **Session handler (`0x31EEE`)**: calls `0x1F3B8(ind_struct[+0x84])` on **every** session response, unconditionally (verified). The struct is parsed from `ind`; a missing `stp` key leaves the field at its initial value, which is **inferred** to be 0. So the hub must send `stp` in every session response while a mask is wanted, and sending `0` (or nothing) is the revert path.
 - On the same response the handler also logs `[WS] Raw data enabled` (bit 4 set, calls `0x54E00` = raw-data module on) or `[WS] Raw data disabled` (bit 4 clear, `0x54E06`). The module flag only toggles a byte in the raw-data context (`0x1FFF38F4+0xCAC`) and mirrors the state into the backup RAM at `0x1FFF0000` (`0x240D0`); it erases nothing (verified).
-- Other `ind` fields applied by the same handler (struct offsets): `+0x0C` time constant (DB `4`), `+0x80` temp unit (DB `0x44`), `+0x84` debug mask, `+0x8C` mic mute (DB `0xF4`, log `[WS] Change mic_mute to %d`), `+0x8D` sensitive presence (DB `0x117`), `+0x8E` apnea (DB `0x134`), `+0x8F` high-frequency sync (DB `0x18E`), `+0x90` live zero-crossing rate (DB `0x18F`) (verified).
+- Other `ind` fields applied by the same handler (struct offsets): `+0x0C` time constant (DB `4`), `+0x80` temp unit (DB `0x44`), `+0x84` debug mask, `+0x8C` mic mute (DB `0xF4`, log `[WS] Change mic_mute to %d`), `+0x8D` sensitive presence (DB `0x117`), `+0x8E` apnea (DB `0x134`), `+0x8F` high-frequency sync (DB `0x18E`), `+0x90` live zero-crossing rate (DB `0x18F`, no reader; the hub does not send `livezcr`) (verified).
 
 ## 2. Mask bits (every bit the firmware tests)
 
@@ -153,7 +153,7 @@ Note the **`type=4` collision**: the normal sleep CSV is also `type=4` on `/main
 
 Current state (read from `custom_components/openthings/hub.py`, not run):
 
-- The session response builds `"ind": {"lg", "stp": 0, "tmp", "mm", "ps", "apnea", "highfreqsync", "livezcr"}` (line 1671) with a fixed `stp` of 0, so there is **no per-device mask yet**.
+- The session response builds `"ind": {"lg", "stp": 0, "tmp", "mm", "ps", "apnea", "highfreqsync"}` with a fixed `stp` of 0, so there is **no per-device mask yet**.
 - `_merged_params` (line 1518) merges the URL query with `parse_qs(body)`. `_resolve_device_by_session` (line 1550) looks for `sessionid`, then `auth`/`mac`, then `userid` in those params. The debug upload has none of them in the URL or body (`Session-Id` is a header), so with two registered mats it returns `None`, `_handle_maint` (line 1765) answers `{"status": 2555}`, the mat logs `Status error` and, as `last` is not advanced, **retries the same ~150 KB window at every sync**. A single registered mat resolves through the `len(devices) == 1 and not sid` fallback.
 - `_handle_maint` ingests `data` as the sleep CSV for `type == 4`. A future change that honours `Binary-Param: data` by copying the raw body into `data` would feed the debug CSV into `ingest_maint_csv` (same `type=4`). The body currently carries no `data=` key, so nothing is ingested wrongly today.
 

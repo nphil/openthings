@@ -103,7 +103,7 @@ So a clip recorder can trigger on that flag without any new detector. Because th
 ### 2.3 Privacy hooks that already exist (verified)
 
 - `mm` (mic mute) is a session key the hub sends today as `not microphone_snoring` (`hub.py` session reply, `"mm"`), stored in DB `0xF4` (`0x31F20 "[WS] Change mic_mute to %d"`). When set the stock firmware deletes stored `0xBF` items and zeroes the snoring byte; **it does not stop the I2S stream** (no stop call found, inferred). A clip recorder must read `0xF4` itself (via `db_get 0x5308F`) and never record when it is set.
-- DB item `0x18F` (session key `livezcr`) is only written (`0x32014`); no reader exists by immediate id in the app image (verified by exhaustive search for the constant). It is not a clip switch.
+- DB item `0x18F` (session key `livezcr`) is only written (`0x32014`); no reader exists by immediate id in the app image (verified by exhaustive search for the constant). It is not a clip switch. The hub no longer sends the key.
 
 ### 2.4 Where code space can come from
 
@@ -222,7 +222,7 @@ The presence step builds a 17-word feature vector at ctx2 `+0x2C0..0x303` (ctx2 
 
 Important for the card: these four features are **snapshots that change only every 10 s**, even though the frame is sent at 1-10 Hz. They are presence evidence, not heart rate.
 
-`livezcr` (DB `0x18F`) has no reader in the app image (section 2.3), so it does not change what the mat computes. The ZCR debug features (`pft_mvt_zcr`, `pft_resp_zcr`) are computed always.
+`livezcr` (DB `0x18F`) has no reader in the app image (section 2.3), so it does not change what the mat computes (the hub no longer sends it). The ZCR debug features (`pft_mvt_zcr`, `pft_resp_zcr`) are computed always.
 
 ### 3.3 Option (a): compute HR/RR in the hub from the existing stream (recommended)
 
