@@ -229,7 +229,7 @@ def test_only_real_firmware_images_are_picked_by_name_pattern_and_header(tmp_pat
 
     (folder / "wsm02_yow_105.bin").write_bytes(_image(105, "marker"))
     (folder / "wsm02_yow_116.bin").write_bytes(_image(116, "length"))  # a real image: its own length first
-    (folder / "wsm02_yow_117.bin").write_bytes(b"\x00" * 8192)  # not an image
+    (folder / "wsm02_yow_118.bin").write_bytes(b"\x00" * 8192)  # not an image
     (folder / "wsm02_yow_118.txt").write_bytes(_image(118, "marker"))  # wrong name
 
     artifact, raw = onb_mod._scan_firmware_sync([folder])

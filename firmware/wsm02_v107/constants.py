@@ -5,9 +5,9 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 118)}}
-V115 = ("115", "116", "117")
-V116 = ("116", "117")
+VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "118": 118}
+V115 = ("115", "116", "118")
+V116 = ("116", "118")
 BOOTLOADER = 6
 
 APP_FILE = 0x84
@@ -136,24 +136,24 @@ HOLE_COMMANDS_V115 = HOLE_COMMANDS + (
     ("console_a", 0x41FC, 0x16FE1),
     ("console_b", 0x4314, 0x253F9),
 )
-# 117 needs about 1 KB more again (Wi-Fi commit on the table in memory, stamps, fingerprint). Two more single-command
+# 118 needs about 1 KB more again (Wi-Fi commit on the table in memory, stamps, fingerprint). Two more single-command
 # regions of the same analysis (shell_closure.py --check 2a814:2aac4 1f078:1f31c lists only the table entry).
-HOLES_V117 = HOLES_V115 + (
+HOLES_V118 = HOLES_V115 + (
     ("console_c", 0x2A814, 0x2AAC4, "20edd0991ecc41c1179811f386f155ebdea8065a9f8dc4c8d9e8c9541285bdf7"),
     ("console_d", 0x1F078, 0x1F31C, "7ff7c00c6bf87afccbbb3b783f37454029a50a2364694d461cc062513591131e"),
 )
-HOLE_COMMANDS_V117 = HOLE_COMMANDS_V115 + (
+HOLE_COMMANDS_V118 = HOLE_COMMANDS_V115 + (
     ("console_c", 0x4374, 0x2A815),
     ("console_d", 0x422C, 0x1F079),
 )
 
 
 def holes_for(variant):
-    return HOLES_V117 if variant == "117" else HOLES_V115 if variant in V115 else HOLES
+    return HOLES_V118 if variant == "118" else HOLES_V115 if variant in V115 else HOLES
 
 
 def hole_commands_for(variant):
-    return HOLE_COMMANDS_V117 if variant == "117" else HOLE_COMMANDS_V115 if variant in V115 else HOLE_COMMANDS
+    return HOLE_COMMANDS_V118 if variant == "118" else HOLE_COMMANDS_V115 if variant in V115 else HOLE_COMMANDS
 
 
 STUB_BYTES = bytes.fromhex("00207047")  # movs r0,#0 ; bx lr  (handler stub: does nothing, returns 0)
@@ -172,7 +172,7 @@ V112_SYMBOLS = ("yow_v112_header", "yow_v112_wake", "yow_v112_apply", "v104_siph
 STATE_RESERVE_V112 = 0xD8  # the 112 state slot holds the staged re-key (see yow_state.h)
 V115_SYMBOLS = ("yow_v115_cleanup",)  # 115: the staged Wi-Fi change (admin_v112.h), called from yow_wifim_cleanup
 STATE_RESERVE_V115 = 0x14C  # the 115 slot also holds the staged Wi-Fi change
-STATE_RESERVE_V117 = 0x154  # 117 adds the carried-over header line (8 bytes)
+STATE_RESERVE_V118 = 0x154  # 118 adds the carried-over header line (8 bytes)
 
 PATCHES = {
     0x3630E: ("40f08180", "00bf00bf"),
@@ -204,7 +204,7 @@ def patches_for(variant):
     """PATCHES with the four state-slot words sized for this variant (112 has a larger slot)."""
     patches = dict(PATCHES)
     if variant in V112:
-        end = YOW_STATE_ADDR + (STATE_RESERVE_V117 if variant == "117" else STATE_RESERVE_V115 if variant in V115 else STATE_RESERVE_V112)
+        end = YOW_STATE_ADDR + (STATE_RESERVE_V118 if variant == "118" else STATE_RESERVE_V115 if variant in V115 else STATE_RESERVE_V112)
         word = lambda value: value.to_bytes(4, "little").hex()
         patches[YOW_EBSS_PTR_VA] = (PATCHES[YOW_EBSS_PTR_VA][0], word(end - 4))
         patches[YOW_HEAP_DESC_VA] = (PATCHES[YOW_HEAP_DESC_VA][0], word(end) + word(0x20000000 - end))

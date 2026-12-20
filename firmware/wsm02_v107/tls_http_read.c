@@ -70,8 +70,8 @@ static uint32_t yow_u32_parse(const uint8_t *s, uint32_t *pos, uint32_t len, uin
     return v;
 }
 
-#ifdef YOW_V117
-/* 117: scans the complete lines of buf and returns where the unfinished last line starts (len when none).
+#ifdef YOW_V118
+/* 118: scans the complete lines of buf and returns where the unfinished last line starts (len when none).
  * *done is set when the blank line that ends the header block was seen. */
 static inline uint32_t yow_scan_yow_headers(const uint8_t *buf, uint32_t len, uint32_t *done) {
 #else
@@ -81,7 +81,7 @@ static inline void yow_scan_yow_headers(const uint8_t *buf, uint32_t len) {
     uint32_t pos = 0;
     while (pos < len) {
         if (pos + 1u < len && buf[pos] == '\r' && buf[pos + 1u] == '\n') {
-#ifdef YOW_V117
+#ifdef YOW_V118
             *done = 1u;
             return len;
 #else
@@ -90,7 +90,7 @@ static inline void yow_scan_yow_headers(const uint8_t *buf, uint32_t len) {
         }
         uint32_t line_end = pos;
         while (line_end < len && buf[line_end] != '\n') line_end++;
-#ifdef YOW_V117
+#ifdef YOW_V118
         if (line_end >= len) return pos;
 #endif
         uint32_t end = line_end;
@@ -159,40 +159,53 @@ static inline void yow_scan_yow_headers(const uint8_t *buf, uint32_t len) {
 #endif
             }
         }
-#ifndef YOW_V117
+#ifndef YOW_V118
         if (line_end >= len) break;
 #endif
         pos = line_end + 1u;
     }
-#ifdef YOW_V117
+#ifdef YOW_V118
     return len;
 #endif
 }
 
-#ifdef YOW_V117
+#ifdef YOW_V118
 /* A response header block can arrive in several TLS reads, cut anywhere. The unfinished last line of a read is
- * kept in a small heap block and put in front of the next read, so every X-Yow-* line is parsed whole. hc_st 0:
- * between responses (a read starting with "HTTP/", or a shorter read that is the start of it, opens one); 1: inside
- * the header block; 2: inside it, skipping the rest of a line too long to keep. The stock parser still gets every
- * read as it came. */
+ * kept in a small heap block (tagged with the connection it came from) and put in front of the next read, so every
+ * X-Yow-* line is parsed whole. hc_st 0: between responses, in the body (a read starting with "HTTP/", or a
+ * shorter read that is the start of it, opens one); 1: inside the header block; 2: inside it, skipping the rest of
+ * a line too long to keep. The stock parser still gets every read as it came. The state never outlives its
+ * response: a failed, empty or refused read, a new connection and a new status line all drop it. */
 enum { CARRY_CAP = 255 };
 
-static inline void yow_v117_scan(volatile yow_state_t *st, uint8_t *scratch, uint32_t count) {
+static __attribute__((noinline)) void yow_v118_drop(volatile yow_state_t *st) {
+    if (st->magic != Y101_MAGIC) return;
+    if (st->hc_buf != 0u) FW_FREE((void *)(uintptr_t)st->hc_buf);
+    st->hc_buf = 0u;
+    st->hc_len = 0u;
+    st->hc_st = 0u;
+}
+
+static inline void yow_v118_scan(volatile yow_state_t *st, uint32_t conn, uint8_t *scratch, uint32_t count) {
     static const uint8_t tag[5] = {'H', 'T', 'T', 'P', '/'};
     uint8_t *buf = scratch;
     uint32_t len = count;
+    uint32_t pre = 0;
+    while (pre < 5u && pre < len && buf[pre] == tag[pre]) pre++;
+    uint8_t *held = (uint8_t *)st->hc_buf;
+    if (st->hc_st != 0u && ((held != 0 && *(uint32_t *)held != conn) || (held == 0 && pre == 5u))) {
+        yow_v118_drop(st); /* another connection, or a new status line where a header line should be */
+        held = 0;
+    }
     if (st->hc_st == 0u) {
-        for (uint32_t i = 0; i < 5u && i < len; i++) {
-            if (buf[i] != tag[i]) return;
-        }
+        if (pre < 5u && pre < len) return;
         st->hc_st = 1u;
     }
-    uint8_t *held = (uint8_t *)st->hc_buf;
     if (held != 0) {
         uint32_t hl = st->hc_len;
         buf = scratch - hl;
         len += hl;
-        for (uint32_t i = 0; i < hl; i++) buf[i] = held[i];
+        for (uint32_t i = 0; i < hl; i++) buf[i] = held[4u + i];
         FW_FREE(held);
         st->hc_buf = 0u;
         st->hc_len = 0u;
@@ -213,12 +226,13 @@ static inline void yow_v117_scan(volatile yow_state_t *st, uint8_t *scratch, uin
     }
     uint32_t rest = len - used;
     if (rest == 0u) return;
-    uint8_t *keep = rest <= (uint32_t)CARRY_CAP ? (uint8_t *)FW_MALLOC(rest) : 0;
+    uint8_t *keep = rest <= (uint32_t)CARRY_CAP ? (uint8_t *)FW_MALLOC(rest + 4u) : 0;
     if (keep == 0) {
         st->hc_st = 2u;
         return;
     }
-    for (uint32_t i = 0; i < rest; i++) keep[i] = buf[used + i];
+    *(uint32_t *)keep = conn;
+    for (uint32_t i = 0; i < rest; i++) keep[4u + i] = buf[used + i];
     st->hc_buf = (uint32_t)(uintptr_t)keep;
     st->hc_len = (uint8_t)rest;
 }
@@ -226,10 +240,13 @@ static inline void yow_v117_scan(volatile yow_state_t *st, uint8_t *scratch, uin
 
 HTTP_FN
 int v100_http_read_parse(void *const *connection_slot) {
-#ifdef YOW_V117
+#ifdef YOW_V118
     /* room in front of the read for the line carried over from the previous one */
     uint8_t *raw = (uint8_t *)FW_MALLOC(STAGING_CAP + CARRY_CAP);
-    if (!raw) return -8;
+    if (!raw) {
+        yow_v118_drop(YOW_STATE);
+        return -8;
+    }
     uint8_t *scratch = raw + CARRY_CAP;
 #else
     uint8_t *scratch = (uint8_t *)FW_MALLOC(STAGING_CAP);
@@ -241,9 +258,9 @@ int v100_http_read_parse(void *const *connection_slot) {
         if ((uint32_t)count > STAGING_CAP || !*connection_slot) {
             count = -8;
         } else {
-#ifdef YOW_V117
+#ifdef YOW_V118
             if (YOW_STATE->magic == Y101_MAGIC && count > 0) {
-                yow_v117_scan(YOW_STATE, scratch, (uint32_t)count);
+                yow_v118_scan(YOW_STATE, (uint32_t)(uintptr_t)*connection_slot, scratch, (uint32_t)count);
             }
 #else
             if (
@@ -263,7 +280,8 @@ int v100_http_read_parse(void *const *connection_slot) {
                           scratch, (uint32_t)count);
         }
     }
-#ifdef YOW_V117
+#ifdef YOW_V118
+    if (count <= 0) yow_v118_drop(YOW_STATE); /* error, end of the stream, no connection, too long: the response is over */
     FW_FREE(raw);
 #else
     FW_FREE(scratch);

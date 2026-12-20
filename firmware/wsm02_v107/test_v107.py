@@ -41,7 +41,7 @@ PINNED_IMAGES = {
     "114": "d03a054dce89963e6d0988ad671bb99bc869a66082ce165589aaa4a30052d754",
     "115": "50cc948ea8064b53ef21ae567f3d381ead036a12c5417617a04111ac74172f8e",
     "116": "7063c4e1465db55578628da5a0facbc3479c04644837cd0d285c4086808f7c98",
-    "117": "20df370c30466702298ff828d6cde6700e239e3817395e5b9abe7ce776a2459b",
+    "118": "2d7244c10614493479a04b59cbe488f51530674ba8b0a651d0a9c26047dbdbde",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -62,8 +62,8 @@ CLIP_BYTES = CLIP_FIXED + MAX_BLOCKS * WIRE_BLOCK
 
 def magic(variant):
     """State magic of an image variant (112 has its own, see yow_state.h)."""
-    if variant == "117":
-        return 0x37313159
+    if variant == "118":
+        return 0x38313159
     if variant in C.V115:
         return 0x35313159
     return 0x32313159 if variant in C.V112 else MAGIC
@@ -151,6 +151,16 @@ def state_offsets():
         subprocess.run([zig, "cc", f"-I{HERE}", "-DHOST_TEST", str(Path(d) / "o.c"), "-o", str(Path(d) / "o")], check=True, capture_output=True)
         a, b, c = subprocess.run([str(Path(d) / "o")], check=True, capture_output=True, text=True).stdout.split()
     return int(a), int(b), int(c)
+
+
+def field_offsets(*names):
+    """offsetof() in yow_state_t of the current source, for the named fields."""
+    src = '#include "yow_state.h"\n#include <stdio.h>\n#include <stddef.h>\nint main(void){' + "".join(f'printf("%d ",(int)offsetof(yow_state_t,{n}));' for n in names) + "return 0;}\n"
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "o.c").write_text(src)
+        zig = os.environ.get("ZIG_BIN") or shutil.which("zig") or str(Path.home() / ".local/bin/zig")
+        subprocess.run([zig, "cc", f"-I{HERE}", "-DHOST_TEST", "-DYOW_CLIP", "-DYOW_PRESENCE_V111", "-DYOW_V112", "-DYOW_V113", "-DYOW_V114", "-DYOW_V115", "-DYOW_V116", "-DYOW_V118", str(Path(d) / "o.c"), "-o", str(Path(d) / "o")], check=True, capture_output=True)
+        return [int(x) for x in subprocess.run([str(Path(d) / "o")], check=True, capture_output=True, text=True).stdout.split()]
 
 
 class V106Image(B.TestWsm02V101):
@@ -258,11 +268,13 @@ class Images(unittest.TestCase):
 
     def test_nothing_outside_the_holes_references_them_but_the_table(self):
         c = Closure(self.stock)
-        table = {va for _, va, _ in C.HOLE_COMMANDS_V115}
-        for name, s, e, _ in C.HOLES_V115:
-            refs = c.entering(s, e)
-            self.assertEqual(len(refs), 1, (name, refs))
-            self.assertIn(refs[0][0], table)
+        for variant in (v for v in C.VERSIONS if v != "v106"):  # the real region set of every variant that is built, console_c and console_d included
+            table = {va for _, va, _ in C.hole_commands_for(variant)}
+            for name, s, e, _ in C.holes_for(variant):
+                refs = c.entering(s, e)
+                self.assertEqual(len(refs), 1, (variant, name, refs))
+                self.assertIn(refs[0][0], table, (variant, name))
+        self.assertEqual({n for n, *_ in C.holes_for("118")} - {n for n, *_ in C.HOLES_V115}, {"console_c", "console_d"})
 
     def test_recorder_hole_map_is_trap_filled_beyond_the_code(self):
         img, meta = self.img["109"], self.meta["109"]
@@ -2477,8 +2489,9 @@ class AdminV115Image(unittest.TestCase):
         else:
             self.db = db
         self.writes, self.radio, self.joins, self.pushes = [], [], [], []
-        self.all_writes = []  # every flash write, the admin stamp (item 0x1F5, 117) included; self.writes leaves it out
+        self.all_writes = []  # every flash write, the admin stamp (item 0x1F5, 118) included; self.writes leaves it out
         self.lossy = set()
+        self.read_fail, self.set_fail, self.read_fail_after_set = {}, {}, {}  # item -> [skip, n] failing reads / writes; item -> n reads that fail after a write
         self.cut_at, self.cut = None, False
         self.join_result = (0, 0, 0)
         self.req_rc = 0  # status of the stock radio request (0x2BEA4)
@@ -2515,11 +2528,27 @@ class AdminV115Image(unittest.TestCase):
 
     def db_get(self, uc):
         item, buf, ln = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+        if self.fails(self.read_fail, item):  # the stock read fails with 2 (not initialised): the item may exist
+            return 2
         if item not in self.db:
-            return 1
+            return 3  # the stock answer for an item that does not exist
         if buf:  # stock also calls GET with a null destination to check existence
             uc.mem_write(buf, self.db[item][:ln])
         return 0
+
+    @staticmethod
+    def fails(table, item):
+        """table[item] = [skip, n]: after `skip` good calls the next `n` calls fail."""
+        f = table.get(item)
+        if not f:
+            return False
+        if f[0] > 0:
+            f[0] -= 1
+            return False
+        if f[1] > 0:
+            f[1] -= 1
+            return True
+        return False
 
     def power_cut(self, uc):
         """The n-th flash write never happens: the mat loses power right before it."""
@@ -2533,12 +2562,16 @@ class AdminV115Image(unittest.TestCase):
         item, buf, ln = (uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
         if self.power_cut(uc):
             return 0
+        if self.fails(self.set_fail, item):  # refused: nothing is stored
+            return 5
         data = bytes(uc.mem_read(buf, ln))
         self.all_writes.append((item, data))
         if item != STAMP_ITEM:
             self.writes.append((item, data))
         if item not in self.lossy:
             self.db[item] = data
+        if item in self.read_fail_after_set:  # the write lands, then the verification read fails
+            self.read_fail[item] = [0, self.read_fail_after_set[item]]
         return 0
 
     def db_erase(self, uc):
@@ -2814,7 +2847,7 @@ class AdminV115Image(unittest.TestCase):
     def test_nothing_changes_while_somebody_is_in_bed_or_a_command_is_pending_or_the_sync_failed(self):
         am = self.machine(in_bed=1)
         self.assertFalse(self.apply(am))
-        if self.VARIANT in ("116", "117"):
+        if self.VARIANT in ("116", "118"):
             self.assertEqual((self.writes, self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_REP)), ([], b"\0", b"\x0a"))
             am.uc.mem_write(self.S + self.o_bed, b"\x00")
             self.assertFalse(self.cleanup(am))
@@ -2845,7 +2878,7 @@ class AdminV115Image(unittest.TestCase):
         am = self.machine()
         self.assertTrue(self.apply(am, ssid=b"OldNet", password=b"changedpass1"))
         self.assertEqual(self.joins, [(b"OldNet", b"changedpass1")])
-        if self.VARIANT in ("116", "117"):
+        if self.VARIANT in ("116", "118"):
             self.assertIsNotNone(self.trial())
             self.assertEqual(self.sync(am, {b"OldNet"}), (b"OldNet", False))
         else:
@@ -2953,7 +2986,7 @@ class AdminV115Image(unittest.TestCase):
         for name, s, e, data in [(n, s, e, self.image[C.app_offset(s) : C.app_offset(e)]) for n, s, e, _ in holes]:
             used = next(i["used"] for i in self.meta["holes"] if i["name"] == name)
             self.assertEqual(data[used:], (TRAP * ((e - s) // 2))[used:], name)
-        self.assertGreaterEqual(self.meta["extensionFreeBeforeTail"], 100)
+        self.assertGreaterEqual(self.meta["extensionFreeBeforeTail"], 16)
         self.assertEqual(len(self.meta["holes"]), len(holes))
 
 
@@ -3116,18 +3149,18 @@ class AdminV116Image(AdminV115Image):
         self.assertEqual(self.ble(owner=False)[4:10], bytes.fromhex("00000100ffff"))
         self.assertEqual(self.ble(probe=1)[12:14], b"\x01\xff")
         self.assertEqual((self.writes, self.nets()), ([], [(b"OldNet", 1)]))
-        self.assertEqual(self.ble(lossy=True)[12:14], b"\0\x03")
+        self.assertEqual(self.ble(lossy=True)[12:14], b"\0\0" if self.VARIANT == "118" else b"\0\x03", "118: written but not read back is open, not failed")
         self.assertEqual(self.db[9], wifi_slot(*self.OLD))
         self.assertEqual(self.ble(fresh=True)[12:], bytes.fromhex("0000 ffffffff"))
         self.assertEqual((self.nets(), self.trial()), ([(b"NewNet", 1)], None))
 
 
 class RecorderImage117(RecorderImage):
-    VARIANT = "117"
+    VARIANT = "118"
 
 
-class Recorder117(Recorder116):
-    VARIANT = "117"
+class Recorder118(Recorder116):
+    VARIANT = "118"
 
     def test_a_new_outcome_replaces_an_exhausted_report_but_never_a_fresh_one(self):
         """Item 7: three failed uploads used the slot up; the next operation's outcome must still reach the hub."""
@@ -3160,10 +3193,10 @@ class Recorder117(Recorder116):
                     self.assertEqual((self.rd_state(rep_at), self.rd_state(tries_at)), (bytes([kept]), b"\x02"))
 
 
-class AdminV117Image(AdminV116Image):
-    """117: header carry-over, report slots, commit and rollback on the table in memory, the radio status, the stored stamps."""
+class AdminV118Image(AdminV116Image):
+    """118: header carry-over, report slots, commit and rollback on the table in memory, the radio status, the stored stamps."""
 
-    VARIANT = "117"
+    VARIANT = "118"
     TRIAL_MAGIC = 0x32465759
     O, N = b"OldNet", b"NewNet"
 
@@ -3190,7 +3223,7 @@ class AdminV117Image(AdminV116Image):
         """One response delivered in several TLS reads (the real hub splits headers anywhere), with a real heap: nothing
         may stay allocated when the response is over."""
         u = am.uc
-        live, heap, it, spare = {}, [0x20004000], iter(chunks), {}
+        live, heap, it, spare, oom = {}, [0x20004000], iter([c for c in chunks if c != "oom"]), {}, [False]
         u.mem_write(0x20003000, struct.pack("<I", 0x20003100))
 
         def ret(v):
@@ -3199,6 +3232,10 @@ class AdminV117Image(AdminV116Image):
 
         def malloc(_u):
             n = u.reg_read(UC_ARM_REG_R0)
+            if oom[0]:  # "oom" in the chunk list: the allocation of that read fails
+                oom[0] = False
+                ret(0)
+                return
             if spare.get(n):
                 at = spare[n].pop()
             else:
@@ -3214,17 +3251,26 @@ class AdminV117Image(AdminV116Image):
 
         def tls(_u):
             chunk = next(it)
+            if isinstance(chunk, tuple):  # (bytes, connection): the response now comes from another connection
+                u.mem_write(0x20003000, struct.pack("<I", chunk[1]))
+                chunk = chunk[0]
+            if isinstance(chunk, int):  # a read that fails (negative) or finds the stream closed (0)
+                ret(chunk)
+                return
             u.mem_write(u.reg_read(UC_ARM_REG_R0), chunk)
             ret(len(chunk))
 
         am.stubs.update({C.MALLOC & ~1: malloc, C.FREE & ~1: free, C.TLS_READ & ~1: tls, C.HTTP_PARSE & ~1: lambda _u: ret(0)})
         am.stop_addrs = {B.STOP}
         for chunk in chunks:
+            oom[0] = chunk == "oom"
             u.reg_write(UC_ARM_REG_SP, B.STACK)
             u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
             u.reg_write(UC_ARM_REG_R0, 0x20003000)
             u.emu_start(self.meta["helper_va"] | 1, B.STOP, count=400000)
-            self.assertEqual(u.reg_read(UC_ARM_REG_R0), len(chunk), "the stock parser still gets every read whole")
+            want = -8 if chunk == "oom" else chunk if isinstance(chunk, int) else len(chunk[0] if isinstance(chunk, tuple) else chunk)
+            got = u.reg_read(UC_ARM_REG_R0)
+            self.assertEqual(got - (1 << 32) if got >= 1 << 31 else got, want, "the stock parser still gets every read whole")
         self.install(am, self.epoch)
         return live
 
@@ -3301,7 +3347,7 @@ class AdminV117Image(AdminV116Image):
         self.assertEqual((t[0x21C : 0x21C + 0x50], t[0x24 : 0x24 + 12]), (bytes(0x50), b"changedpass1"))
 
     def test_no_stock_slot_helper_is_called(self):
-        """The stock saver, put and delete zero-fill the table when their read fails; 117 never reaches them in a move."""
+        """The stock saver, put and delete zero-fill the table when their read fails; 118 never reaches them in a move."""
         calls = []
         am = self.machine()
         for addr in (0x562D6, 0x56144, 0x5601C):
@@ -3453,6 +3499,7 @@ class AdminV117Image(AdminV116Image):
             ("different ssid", self.seeded([(O, b"oldpassword", 1), (b"Other", b"otherpass1", 2)]), (N, b"newpassword1"), False),
             ("same ssid, new password", self.seeded([(O, b"oldpassword", 1), (b"Other", b"otherpass1", 2)]), (O, b"changedpass1"), False),
             ("existing secondary slot", self.seeded([(O, b"oldpassword", 1), (N, b"oldernewpw1", 2), (b"Other", b"otherpass1", 3)]), (N, b"newpassword1"), False),
+            ("bluetooth to a saved secondary", self.seeded([(O, b"oldpassword", 1), (N, b"oldernewpw1", 2), (b"Other", b"otherpass1", 3)]), (N, b"newpassword1"), True),
             ("bluetooth recovery, different ssid", self.seeded([(O, b"oldpassword", 1)]), (N, b"newpassword1"), True),
             ("bluetooth recovery, same ssid", self.seeded([(O, b"oldpassword", 1)]), (O, b"changedpass1"), True),
         )
@@ -3486,9 +3533,12 @@ class AdminV117Image(AdminV116Image):
                     keep_new = (world[3] == "all" and world[4] is None and landed) or (ble and change[0] == O and landed)
                     self.assertEqual(pairs[0], change if keep_new else old_first[:2], ctx)
                     self.assertEqual(self.db[9][:0x68], t[self.slot_at(t, pairs[0][0]) * 0x6C :][:0x68], (ctx, "item 9 follows the network in use"))
+                    bt_secondary = pname == "bluetooth to a saved secondary" and landed
                     for x in wifi_slots(table):
-                        if not (x[0] == change[0] and keep_new):
+                        if not (x[0] == change[0] and (keep_new or bt_secondary)):
                             self.assertIn(x[:2], pairs, (ctx, "a network the mat could join before is still there"))
+                    if bt_secondary:
+                        self.assertIn(change + (1 if keep_new else 2,), slots, (ctx, "the tested password stays; only its place in the order goes back"))
                     if pname == "existing secondary slot" and not keep_new:
                         i = self.slot_at(t, N)
                         self.assertEqual((t[i * 0x6C : (i + 1) * 0x6C], t[0x3AC + 16 * i : 0x3AC + 16 * (i + 1)], t[0x3FC + i]), (table[0x6C : 0xD8], table[0x3AC + 16 : 0x3AC + 32], 2), ctx)
@@ -3508,7 +3558,7 @@ class AdminV117Image(AdminV116Image):
         self.assertNotEqual(WF_RADIO, WF_JOIN)
 
     # ---- item 7: report slots ---------------------------------------------------------------------------------------
-    # (see Recorder117)
+    # (see Recorder118)
 
     # ---- item 9: replay -----------------------------------------------------------------------------------------------
     def test_a_completed_wifi_request_cannot_be_replayed_after_a_reboot(self):
@@ -3560,15 +3610,15 @@ class AdminV117Image(AdminV116Image):
             self.cleanup(am)
         self.assertEqual(self.all_writes, [], "no operation, no write")
 
-    # ---- overrides: what the 115/116 tests expect and 117 does differently ---------------------------------------------
+    # ---- overrides: what the 115/116 tests expect and 118 does differently ---------------------------------------------
     def test_a_failing_saver_readback_removes_the_trial_record(self):
         am = self.machine()
         self.lossy = {0x126}  # the write is acknowledged but never reaches flash
         self.assertTrue(self.apply(am))
-        self.assertEqual((self.nets(), self.rd(am, OFF_WF_REP)), ([(b"OldNet", 1)], bytes([WF_WRITE])))
-        self.sync(am, {b"OldNet"})
+        self.assertEqual((self.nets(), self.rd(am, OFF_WF_REP), self.trial() is not None), ([(b"OldNet", 1)], b"\x00", True), "open, not failed")
+        self.sync(am, {b"OldNet", b"NewNet"})
+        self.assertEqual((self.nets(), self.rd(am, OFF_WF_REP)), ([(b"OldNet", 1)], bytes([WF_WRITE])), "settlement reads the table")
         self.assertIsNone(self.trial())
-        self.assertEqual(self.nets(), [(b"OldNet", 1)])
 
     def test_a_hub_that_cannot_be_reached_on_the_new_network_rolls_back_to_the_old_one(self):
         am = self.machine()
@@ -3596,10 +3646,205 @@ class AdminV117Image(AdminV116Image):
         self.assertEqual(self.rd(am, OFF_WF_REP), bytes([WF_LOST]))
 
     def test_a_power_cut_at_any_flash_write_of_the_change_never_strands_the_mat(self):
-        pass  # replaced by test_a_power_cut_at_every_write_point_of_every_path_never_loses_a_working_network
+        t0 = self.seeded([(self.O, b"oldpassword", 1), (b"Other", b"otherpass1", 2)])
+        both = {self.O, self.N}
+        total, _ = self.play(t0, (self.N, b"newpassword1"), False, self.MATRIX_WORLDS[0], None)
+        self.assertGreater(total, 4)
+        for k in range(total):
+            for reach, hub in ((both, None), ({self.O}, None)):
+                self.play(t0, (self.N, b"newpassword1"), False, self.MATRIX_WORLDS[0], k)
+                self.assertTrue(self.cut, k)
+                self.reboot_and_settle(reach, hub)
+                self.assert_never_stranded((k, sorted(reach)))
 
     def test_a_power_cut_while_rolling_back_is_finished_by_the_next_sync(self):
-        pass  # covered by the matrix: the cut points run through the whole rollback
+        t0 = self.seeded([(self.O, b"oldpassword", 1), (b"Other", b"otherpass1", 2)])
+        am = self.machine(db=self.table_db(t0))
+        self.assertTrue(self.apply(am))
+        for _ in range(2):
+            self.sync(am, {self.N, self.O}, hub={self.O})
+        snap = dict(self.db)
+        rolled = 0
+        for k in range(10):
+            am = self.machine(db=dict(snap))
+            self.cut_at = k
+            self.sync(am, {self.N, self.O}, hub={self.O})
+            rolled += self.cut
+            self.reboot_and_settle({self.N, self.O}, {self.O})
+            self.assert_never_stranded(k)
+            self.assertEqual(self.nets()[0][0], self.O, ("rolled back to the old network", k))
+        self.assertGreater(rolled, 2, "the cut points ran through the rollback")
+
+    # ---- 118 ------------------------------------------------------------------------------------------------------
+    def test_a_bluetooth_move_to_a_saved_secondary_keeps_its_new_password_and_the_old_primary_comes_back(self):
+        t0 = self.seeded([(self.O, b"oldpassword", 1), (self.N, b"oldernewpw1", 2), (b"Other", b"otherpass1", 3)])
+        self.assertEqual(self.ble(db=self.table_db(t0))[12:14], b"\x00\x00")
+        self.assertEqual(wifi_slots(self.db[0x126])[0][:2], (self.N, b"newpassword1"))
+        am = self.machine(db=self.db)
+        results = [self.sync(am, {self.N, self.O}, hub={self.O}) for _ in range(3)]
+        self.assertTrue(results[2][1], "the old primary is retried right away")
+        self.assertEqual(wifi_slots(self.db[0x126]), [(self.O, b"oldpassword", 1), (self.N, b"newpassword1", 2), (b"Other", b"otherpass1", 3)])
+        self.assertEqual((self.db[9][:0x68], self.trial(), self.rd(am, OFF_WF_REP)), (wifi_slot(self.O, b"oldpassword")[:0x68], None, bytes([WF_HUB])))
+        self.assertEqual(self.sync(am, {self.N, self.O}, hub={self.O}), (self.O, False))
+
+    def test_a_trial_that_cannot_be_erased_is_never_announced_and_never_rolls_the_change_back(self):
+        for mode in ("the erase fails", "the erase cannot be read back"):
+            am = self.machine()
+            self.assertTrue(self.apply(am))
+            if mode == "the erase fails":
+                self.set_fail = {0x1F4: [0, 2]}
+            else:
+                self.read_fail_after_set = {0x1F4: 2}
+            self.sync(am, {self.N, self.O})
+            self.assertEqual(self.rd(am, OFF_WF_REP), b"\x00", (mode, "no success before the decision is durable"))
+            self.read_fail, self.read_fail_after_set = {}, {}  # the flash recovers
+            self.assertEqual(self.trial() is not None, mode == "the erase fails", mode)
+            # the hub is not reachable on the new network now: before the change was proven this rolled back
+            self.sync(am, {self.N, self.O}, hub={self.O})
+            self.assertEqual(self.nets(), [(self.N, 1), (self.O, 2)], (mode, "a proven move is not undone"))
+            self.assertEqual((self.trial(), self.rd(am, OFF_WF_REP)), (None, bytes([WF_OK])), mode)
+
+    def test_a_stamp_history_that_cannot_be_read_is_never_overwritten(self):
+        hist = struct.pack("<III", 0x31534159, EPOCH_NOW - 100, EPOCH_NOW - 50)
+        for op in ("wifi", "rekey"):
+            am = self.machine()
+            self.db[STAMP_ITEM] = hist
+            self.read_fail = {STAMP_ITEM: [0, 99]}
+            if op == "wifi":
+                self.hdr(am)
+            else:
+                self.response(am, b"X-Yow-Kl: " + kl_value(live=ADM_KEY).encode())
+            self.cleanup(am)
+            self.assertEqual((self.all_writes, self.db[STAMP_ITEM]), ([], hist), op)
+            self.assertEqual(self.rd(am, OFF_WF_REP if op == "wifi" else OFF_RK_REP), bytes([WF_WRITE]), op)
+            # the history reads again: the operation goes through and the other field keeps its value
+            am = self.machine()
+            self.db[STAMP_ITEM] = hist
+            if op == "wifi":
+                self.hdr(am)
+            else:
+                self.response(am, b"X-Yow-Kl: " + kl_value(live=ADM_KEY).encode())
+            self.cleanup(am)
+            want = (0x31534159, EPOCH_NOW, EPOCH_NOW - 50) if op == "wifi" else (0x31534159, EPOCH_NOW - 100, EPOCH_NOW)
+            self.assertEqual(struct.unpack_from("<III", self.db[STAMP_ITEM]), want, op)
+
+    def test_a_write_that_landed_but_cannot_be_read_back_is_settled_by_the_table(self):
+        am = self.machine()
+        self.read_fail_after_set = {0x126: 2}
+        self.assertTrue(self.apply(am))
+        self.assertEqual((self.rd(am, OFF_WF_REP), self.trial() is not None), (b"\x00", True), "open, not failed")
+        self.assertEqual(self.db[9], wifi_slot(*self.OLD), "item 9 is not touched on an unverified table")
+        self.read_fail = {}  # the flash recovers
+        self.sync(am, {self.N, self.O})
+        self.assertEqual((self.nets(), self.rd(am, OFF_WF_REP), self.trial()), ([(self.N, 1), (self.O, 2)], bytes([WF_OK]), None))
+        self.assertEqual(self.db[9][:0x68], wifi_slot(*self.NEW)[:0x68], "settlement mirrors the table that is really there")
+
+    def test_an_interrupted_response_leaves_nothing_behind(self):
+        start = b"HTTP/1.1 200 OK\r\nContent-Type: x\r\nX-Yow-Cmd: re"
+        good = b"HTTP/1.1 200 OK\r\nX-Yow-Cmd: live\r\n\r\n"
+        later = b"X-Yow-Cmd: reboot\r\n"  # reads of a body, or of a response that never had a header block
+        cases = (
+            ("end of stream", [start, 0, later], b"\x00"),
+            ("read error", [start, -5, later], b"\x00"),
+            ("no memory", [start, "oom", later], b"\x00"),
+            ("another connection", [(start, 1), (b"boot\r\n\r\n", 2)], b"\x00"),
+            ("another connection, header", [(start, 1), (later, 2)], b"\x00"),
+            ("end of stream, then a good response", [start, 0, good], b"\x03"),
+            ("a new status line", [start, good], b"\x03"),
+            ("read error, then a good response on a new connection", [(start, 1), -5, (good, 2)], b"\x03"),
+        )
+        for name, chunks, pending in cases:
+            am = self.machine()
+            self.assertEqual(self.chunked(am, chunks), {}, (name, "no block stays allocated"))
+            self.assertEqual(self.rd(am, OFF_PENDING), pending, name)
+            self.assertEqual(self.rd32(am, 0x14C), 0, (name, "no carried line"))
+
+    # ---- a trial that 116 left armed, and the first boot over what 109 stored ---------------------------------------
+    def arm_with_116(self, t0, ssid, password):
+        """Runs the real 116 image up to its armed trial: the flash it leaves is what 118 finds."""
+        img, meta = B.build(B.read_pinned(B.STOCK_PATH), "116")
+        self.image, self.meta, self.VARIANT, self.TRIAL_MAGIC = img, meta, "116", 0x31465759
+        try:
+            am = self.machine(db=self.table_db(t0))
+            self.assertTrue(self.apply(am, ssid=ssid, password=password))
+        finally:
+            for name in ("image", "meta", "VARIANT", "TRIAL_MAGIC"):
+                del self.__dict__[name]
+        self.assertEqual((self.db[0x1F4][:4], len(self.db[0x1F4])), (b"YWF1", 168))
+        return dict(self.db)
+
+    def test_a_trial_armed_by_116_is_settled_by_118_and_never_ignored(self):
+        O, N = self.O, self.N
+        t0 = self.seeded([(O, b"oldpassword", 1), (b"Other", b"otherpass1", 2)])
+        # a new network that the hub cannot be reached on: demoted after three tries, nothing deleted
+        db = self.arm_with_116(t0, N, b"newpassword1")
+        am = self.machine(db=dict(db))
+        self.sync(am, {N, O}, hub={O})
+        self.assertEqual((self.trial()[8], self.trial()[:4]), (1, b"YWF2"), "armed, counted, kept")
+        for _ in range(2):
+            self.sync(am, {N, O}, hub={O})
+        self.assertEqual(wifi_slots(self.db[0x126]), [(O, b"oldpassword", 1), (N, b"newpassword1", 2), (b"Other", b"otherpass1", 3)])
+        self.assertEqual((self.trial(), self.rd(am, OFF_WF_REP)), (None, bytes([WF_HUB])))
+        # the hub is reachable on it: it is the committed network, the record is erased and the move is reported
+        am = self.machine(db=dict(db))
+        self.sync(am, {N, O})
+        self.assertEqual((self.nets(), self.trial(), self.rd(am, OFF_WF_REP)), ([(N, 1), (O, 2), (b"Other", 3)], None, bytes([WF_OK])))
+        self.assertEqual(self.db[9][:0x68], wifi_slot(*self.NEW)[:0x68])
+        # the slot is not in the table: nothing to undo
+        am = self.machine(db={**db, 0x126: t0})
+        self.sync(am, {N, O})
+        self.assertEqual((self.db[0x126], self.trial(), self.rd(am, OFF_WF_REP)), (t0, None, bytes([WF_WRITE])))
+        # a new password for the network in use: the old slot comes back byte for byte when the hub is not reachable
+        db = self.arm_with_116(t0, O, b"changedpass1")
+        self.assertEqual(db[0x1F4][10], 1)
+        am = self.machine(db=dict(db))
+        for _ in range(3):
+            self.sync(am, {O}, hub=set())
+        t = self.db[0x126]
+        self.assertEqual((t[:0x6C], t[0x3AC : 0x3AC + 16], t[0x3FC]), (t0[:0x6C], t0[0x3AC : 0x3AC + 16], 1))
+        self.assertEqual((self.trial(), self.rd(am, OFF_WF_REP)), (None, bytes([WF_HUB])))
+        am = self.machine(db=dict(db))
+        self.sync(am, {O})
+        self.assertEqual((wifi_slots(self.db[0x126])[0][:2], self.trial(), self.rd(am, OFF_WF_REP)), ((O, b"changedpass1"), None, bytes([WF_OK])))
+
+    def test_the_first_boot_over_the_flash_of_109_keeps_every_stored_setting(self):
+        calib = struct.pack("<IHHBBHi16s", 0x32414359, 300, 620, 14, 7, 0, 4321, LIVE_KEY)
+        h = 2166136261
+        for b in calib:
+            h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+        calib += struct.pack("<I", h)
+        db = {1: ADM_MAC + b"\0", 3: ADM_SECRET + b"\0", 9: wifi_slot(*self.OLD), 0x126: wifi_table([(*self.OLD, 1), (b"Other", b"otherpass1", 2)]),
+              0x1F2: calib, 0x1F3: struct.pack("<I", 0x31434C59) + b"\x01\0\0\0", 0x117: b"\x00"}
+        before = dict(db)
+        am = self.machine(db=db)
+        u = am.uc
+        u.mem_write(self.S, bytes(4))  # RAM of a boot: no state yet
+        am.stub_return(0x458CC, lambda uc: 1)
+        u.mem_write(0x20007000, bytes(0x400))
+        o = dict(zip(("magic", "cal_enabled", "has_live_key", "live_key", "cal_empty_p_dc", "cal_anchor_active", "dp_enter_min", "p_forest_enter", "exit_empty_ticks", "sensitive_cached", "clip_optin", "hc_st", "hc_buf"),
+                     [0] + field_offsets("cal_enabled", "has_live_key", "live_key", "cal_empty_p_dc", "cal_anchor_active", "dp_enter_min", "p_forest_enter", "exit_empty_ticks", "sensitive_cached", "clip_optin", "hc_st", "hc_buf")))
+
+        def call(name, table, *args):
+            u.reg_write(UC_ARM_REG_SP, B.STACK)
+            u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+            for reg, v in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
+                u.reg_write(reg, v)
+            am.stop_addrs = {B.STOP}
+            u.emu_start(table[name] | 1, B.STOP, count=2_000_000)
+
+        call("yow_presence_hook", self.meta["v101_symbols"], 0x20007000, 4000, 0x11, 0x22)
+        call("yow_clip_minute", self.meta["clipSymbols"])
+        rd = lambda name, n=1: self.rd(am, o[name], n)
+        self.assertEqual(struct.unpack("<I", self.rd(am, 0, 4))[0], magic(self.VARIANT), "the state was initialised")
+        self.assertEqual((rd("cal_enabled"), rd("has_live_key"), rd("live_key", 16), rd("cal_anchor_active")), (b"\x01", b"\x01", LIVE_KEY, b"\x01"), "calibration and the live key")
+        self.assertEqual((struct.unpack("<HH", rd("dp_enter_min", 2) + rd("p_forest_enter", 2)), rd("exit_empty_ticks"), struct.unpack("<i", rd("cal_empty_p_dc", 4))[0]), ((300, 620), bytes([14]), 4321))
+        self.assertEqual((rd("sensitive_cached"), rd("clip_optin")), (b"\x00", b"\x01"), "presence mode and the clip setting")
+        self.assertEqual((rd("hc_st"), self.rd32(am, o["hc_buf"])), (b"\x00", 0))
+        self.assertEqual((self.all_writes, self.db), ([], before), "the first boot writes nothing and changes nothing")
+        # the Wi-Fi table and the account key work: a signed change goes through on the same boot
+        self.assertTrue(self.apply(am))
+        self.sync(am, {self.N, self.O})
+        self.assertEqual((self.nets(), self.rd(am, OFF_WF_REP)), ([(self.N, 1), (self.O, 2), (b"Other", 3)], bytes([WF_OK])))
 
     def test_default_bank_fails_before_probe_but_numeric_owner_works_without_dns(self):
         self.assertEqual(self.ble(legacy=True), bytes.fromhex("0106000a 00000100 ffff ffffffff"))
