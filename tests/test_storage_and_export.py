@@ -166,11 +166,32 @@ def test_recovery_takes_the_newest_valid_copy_not_the_backup(tmp_path: Path) -> 
     loaded, src = fresh.load_sync()
     assert loaded == payloads[2] and src.startswith("snapshot:")
     assert fresh.last_load_ambiguous is True and fresh.last_revision == 3
-    # The primary was repaired, and the next load is a plain primary load.
+    # Loading does not publish the recovered copy as the primary: the caller saves the
+    # state it settled on, and that save is the repair. Until then the next start is
+    # still a recovery (a crash in between never turns an old copy into a normal primary).
+    assert store.primary_path.read_bytes() == b"\x00broken"
     again = RedundantSleepStore(tmp_path)
-    assert again.load_sync() == (payloads[2], "primary") and again.last_load_ambiguous is False
-    # Saving after a recovery continues the numbering instead of restarting it.
+    loaded_again, src_again = again.load_sync()
+    assert loaded_again == payloads[2] and src_again.startswith("snapshot:") and again.last_load_ambiguous is True
+    # Saving after a recovery continues the numbering and becomes the primary.
     assert fresh.save_sync({"devices": {}})["revision"] == 4
+    healed = RedundantSleepStore(tmp_path)
+    assert healed.load_sync() == ({"devices": {}}, "primary") and healed.last_load_ambiguous is False
+    assert (tmp_path / "hub_state.corrupt.json.gz").read_bytes() == b"\x00broken"
+
+
+def test_a_new_install_is_not_an_unreadable_archive(tmp_path: Path) -> None:
+    store = RedundantSleepStore(tmp_path)
+    assert store.load_sync() == (None, "")
+    assert store.last_load_unreadable is False and store.last_load_ambiguous is False
+    store.save_sync({"a": 1})
+    store.primary_path.write_bytes(b"broken")
+    for snap in store.snapshots_dir.glob("*.json.gz"):
+        snap.write_bytes(b"broken")
+    store.backup_path.write_bytes(b"broken")
+    fresh = RedundantSleepStore(tmp_path)
+    assert fresh.load_sync() == (None, "")
+    assert fresh.last_load_unreadable is True
 
 
 def test_a_newer_snapshot_beats_an_older_valid_primary(tmp_path: Path) -> None:
@@ -218,7 +239,7 @@ def test_overlapping_saves_are_serialized_and_numbered_in_order(tmp_path: Path) 
     assert not list(tmp_path.rglob("*.tmp"))
 
 
-def test_standard_export_and_lossless_reimport():
+def test_standard_export_and_reimport():
     eng = _sample_engine()
     ov = eng.get_overview(nights=30)["nights"]
     raw_nights = [eng.nights[nid].to_dict() for nid in reversed(eng._ordered_night_ids())]

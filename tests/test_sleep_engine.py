@@ -1228,3 +1228,49 @@ def test_a_night_with_firmware_totals_only_in_night_events_is_not_merged_away() 
     eng.ingest_maint_csv(HEADER + "\n" + "\n".join(_csv_run(t0 + 4 * 3600, [1] * 60)))
     assert len(eng.nights) == 2
     assert eng.nights[first].night_events["lightsleepduration"] == 6 * 3600
+
+
+def _old_night_then_new_night_batch(eng: SleepEngine) -> tuple[int, int, int]:
+    """A full history, and the timestamps (oldest night, a new night, the oldest night's row)."""
+    from custom_components.openthings.const import MAX_STORED_NIGHTS
+
+    day = 86400
+    first = 1790000000
+    for i in range(MAX_STORED_NIGHTS):
+        start = first + i * day
+        eng.ingest_event(74, start)
+        eng.ingest_maint_csv(HEADER + "\n" + _sample_row(start + 60, 2, 57.0, 14.5))
+        eng.ingest_event(75, start + 25000)
+    assert len(eng.nights) == MAX_STORED_NIGHTS
+    return first, first + MAX_STORED_NIGHTS * day, first + 120
+
+
+def test_one_csv_upload_touching_the_oldest_night_and_creating_a_new_one(tmp_path) -> None:
+    """Retention runs once per batch: the new night must not evict one this batch touched."""
+    from custom_components.openthings.const import MAX_STORED_NIGHTS
+
+    eng = SleepEngine()
+    first, new_start, old_row = _old_night_then_new_night_batch(eng)
+    rows = [_sample_row(old_row, 2, 57.0, 14.5), _sample_row(new_start, 2, 58.0, 14.0)]
+    assert eng.ingest_maint_csv(HEADER + "\n" + "\n".join(rows)) == 2
+    assert len(eng.nights) == MAX_STORED_NIGHTS
+    starts = sorted(n.start_ts for n in eng.nights.values())
+    assert starts[0] > first and starts[-1] == new_start, "the oldest night is evicted, the new one kept"
+
+
+def test_one_high_frequency_upload_touching_the_oldest_night_and_creating_a_new_one() -> None:
+    from custom_components.openthings.const import MAX_STORED_NIGHTS
+
+    eng = SleepEngine()
+    first, new_start, old_row = _old_night_then_new_night_batch(eng)
+    group = {
+        "model": 63,
+        "format": "byvasistas",
+        "types": [44, 11, 57],
+        "dates": [old_row, new_start],
+        "vasistas": [[2, 57, 14], [2, 58, 14]],
+    }
+    assert eng.ingest_storewamhf([group]) == 2
+    assert len(eng.nights) == MAX_STORED_NIGHTS
+    starts = sorted(n.start_ts for n in eng.nights.values())
+    assert starts[0] > first and starts[-1] == new_start
