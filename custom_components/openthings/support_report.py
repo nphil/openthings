@@ -78,8 +78,10 @@ _PASSWORD = re.compile(
 # Routine log lines that say when someone got into or out of bed, fell asleep or woke up.
 # They are left out of the report; a warning or an error is always kept.
 _LIFE_LINES = ("Event ingested", "Activity ingested", "Partner signal")
-# Lines about snoring clips show when someone slept; below warnings they are left out, only counted.
-_CLIP_LINES = re.compile(r"snor(?:e|ing)[ _-]*clip", re.IGNORECASE)
+# Lines about snoring clips (stored, rejected, deleted) and about an update held back or refused while
+# the bed is occupied show when someone slept or was in bed. They never appear with a time: routine ones
+# are only counted, warnings and errors are grouped into untimed lines.
+_CLIP_LINES = re.compile(r"snor(?:e|ing)[ _-]*clip|bed is occupied|bed occupied", re.IGNORECASE)
 _HOME_DIR = re.compile(r"(/home/|/Users/)[^/\s]+")
 # Too common to be private, and replacing them would garble ordinary log text.
 _PLAIN_WORDS = frozenset(
@@ -321,20 +323,35 @@ def build_support_report(
     ]
 
     entries = list(entries)
-    clip_lines = sum(1 for _c, level, _m, text in entries if level in ("INFO", "DEBUG") and _CLIP_LINES.search(text))
-    shown = [
-        f"{time.strftime('%m-%d %H:%M:%S', time.gmtime(created))} {level} {module}: {redact(text)[:ENTRY_MAX]}"
-        for created, level, module, text in entries
-        if level not in ("INFO", "DEBUG") or not (text.startswith(_LIFE_LINES) or _CLIP_LINES.search(text))
-    ][-LOG_SHOWN:]
+    private: list[LogEntry] = []  # recording and bed-occupancy lines: shown without a time
+    shown = []
+    for created, level, module, text in entries:
+        if _CLIP_LINES.search(text) or (level in ("INFO", "DEBUG") and text.startswith(_LIFE_LINES)):
+            private.append((created, level, module, text))
+        else:
+            shown.append(f"{time.strftime('%m-%d %H:%M:%S', time.gmtime(created))} {level} {module}: {redact(text)[:ENTRY_MAX]}")
+    shown = shown[-LOG_SHOWN:]
+    routine = sum(1 for _c, level, _m, _t in private if level in ("INFO", "DEBUG"))
+    grouped: dict[tuple[str, str, str], list[Any]] = {}  # (level, module, line with numbers blanked) -> [count, line]
+    for _c, level, module, text in private:
+        if level not in ("INFO", "DEBUG"):
+            line = redact(text.strip().splitlines()[0] if text.strip() else "")[:200]
+            entry = grouped.setdefault((level, module, re.sub(r"\d+", "#", line)), [0, line])
+            entry[0] += 1
+    untimed = [f"  {count} x {level} {module}: {line}" for (level, module, _key), (count, line) in sorted(grouped.items())]
     fixed = redact("\n".join(head + body))
     room = REPORT_MAX - len(fixed) - len(foot[1]) - 200
     while shown and sum(len(line) + 1 for line in shown) > room:
         del shown[0]  # the oldest entries go first
     if shown:
         log = ["", f"<details><summary>Log: newest {len(shown)} entries (times in UTC)</summary>", "", "```text", *shown, "```", "", "</details>"]
-        if clip_lines:
-            log.append(f"{clip_lines} snoring clip log lines left out (their times would show when someone slept).")
     else:
         log = ["", "Log: no OpenThings entries since Home Assistant started."]
+    if routine or untimed:
+        log += [
+            "",
+            f"Recording and bed-occupancy log lines are left out of the timed log, because a time would show when "
+            f"someone slept or was in bed: {routine} routine lines, {len(untimed)} warning or error kinds.",
+            *untimed,
+        ]
     return "\n".join([fixed, *log, *foot]) + "\n"

@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from fwimage import make_container  # noqa: E402
 from test_ble_channel import ADDRESS, LAYOUT_2, _connect, _FakeMat  # noqa: E402
 
 from custom_components.openthings import ble_ota as ble_mod  # noqa: E402
@@ -30,7 +31,6 @@ from custom_components.openthings.ble_ota import (  # noqa: E402
 from custom_components.openthings.onboarding import (  # noqa: E402
     OpenThingsOnboardingManager,
     classify_onboarding_error,
-    is_wsm02_image,
 )
 
 
@@ -130,20 +130,25 @@ def test_cancelling_a_setup_drops_the_link(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_the_whole_first_check_has_one_deadline_and_says_where_it_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _stuck(*_a: Any, **_k: Any) -> Any:
-        trail_note(ADDRESS, "turning notifications on")
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(ble_mod, "_connect_and_auth", _stuck)
+    # A real connection step stalls inside the mat (its notifications never turn on), and the
+    # per-step limit is out of the way: only the one overall deadline can end this.
+    mat = _HangingNotifyMat(*LAYOUT_2)
+    _connect(monkeypatch, mat)
+    monkeypatch.setattr(ble_mod, "START_NOTIFY_TIMEOUT_S", 600.0)
+    monkeypatch.setattr(ble_mod, "TEARDOWN_RESERVE_S", 0.1)
 
     started = time.monotonic()
     with pytest.raises(BleSetupTimeoutError) as caught:
-        asyncio.run(ble_mod.async_probe_for_onboarding(None, ADDRESS, wait_seconds=0, deadline_s=0.1))
+        asyncio.run(
+            ble_mod.async_probe_for_onboarding(None, ADDRESS, wait_seconds=0, deadline_at=time.monotonic() + 0.4)
+        )
     assert time.monotonic() - started < 5
     assert "turning notifications on" in caught.value.last_step
+    assert "releasing" not in caught.value.last_step, "the stalled step is named, not the cleanup that followed"
     trail = setup_trail(ADDRESS)
     assert trail is not None and trail["running"] is False
     assert classify_onboarding_error(caught.value, "preflight")[0] == "ble_stalled"
+    assert mat.is_connected is False
 
 
 def test_a_second_task_for_the_same_mat_is_refused_instead_of_piling_up(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,25 +222,27 @@ def test_a_setup_frame_is_split_by_the_packet_size_and_a_split_reply_is_reassemb
     assert stream._frames and stream._frames[0]["command"] == 0x0101
 
 
-def test_only_real_firmware_images_are_picked_by_name_pattern_and_header(tmp_path: Path) -> None:
-    folder = tmp_path / "fw"
+def test_a_custom_image_must_be_a_real_container_with_an_openthings_version() -> None:
+    assert onb_mod.validate_custom_image(make_container(116)) == 116
+    mostly_zero = bytearray(8192)
+    mostly_zero[0:4] = len(mostly_zero).to_bytes(4, "little")
+    mostly_zero[8:12] = (116).to_bytes(4, "little")
+    for bad in (bytes(mostly_zero), b"\x00" * 8192, make_container(116)[:-8], make_container(6201), make_container(99)):
+        with pytest.raises(ValueError):
+            onb_mod.validate_custom_image(bad)
+
+
+def test_only_an_uploaded_image_in_the_custom_folder_is_found_and_only_when_valid(tmp_path: Path) -> None:
+    folder = tmp_path / "custom"
     folder.mkdir()
-
-    def _image(version: int, header: str) -> bytes:
-        raw = bytearray(8192)
-        raw[8:12] = version.to_bytes(4, "little")
-        raw[0:4] = b"WSM2" if header == "marker" else len(raw).to_bytes(4, "little")
-        return bytes(raw)
-
-    (folder / "wsm02_yow_105.bin").write_bytes(_image(105, "marker"))
-    (folder / "wsm02_yow_116.bin").write_bytes(_image(116, "length"))  # a real image: its own length first
+    (folder / "wsm02_yow_105.bin").write_bytes(make_container(105))
+    (folder / "wsm02_yow_116.bin").write_bytes(make_container(116))
     (folder / "wsm02_yow_117.bin").write_bytes(b"\x00" * 8192)  # not an image
-    (folder / "wsm02_yow_118.txt").write_bytes(_image(118, "marker"))  # wrong name
-
-    artifact, raw = onb_mod._scan_firmware_sync([folder])
+    (folder / "wsm02_yow_118.txt").write_bytes(make_container(118))  # wrong name
+    artifact, raw = onb_mod._scan_custom_firmware_sync(folder)
     assert artifact is not None and artifact.version == 116 and artifact.filename == "wsm02_yow_116.bin"
-    assert raw is not None and is_wsm02_image(raw)
-    assert onb_mod._scan_firmware_sync([tmp_path / "none"]) == (None, None)
+    assert raw == make_container(116)
+    assert onb_mod._scan_custom_firmware_sync(tmp_path / "none") == (None, None)
 
 
 def test_plain_http_is_refused_when_it_is_switched_off() -> None:
@@ -291,15 +298,41 @@ def test_cancelling_the_first_check_stops_it_and_answers_cancelled(monkeypatch: 
 def test_first_check_keeps_the_mat_when_the_wifi_scan_never_ends(monkeypatch: pytest.MonkeyPatch) -> None:
     mat = _FakeMat(*LAYOUT_2)
     _connect(monkeypatch, mat)
+    monkeypatch.setattr(ble_mod, "SCAN_SLICE_S", 0.2)
+    monkeypatch.setattr(ble_mod, "MIN_SCAN_S", 0.05)
+    monkeypatch.setattr(ble_mod, "TEARDOWN_RESERVE_S", 0.1)
 
     async def _scan_hangs(_stream: Any, **_k: Any) -> Any:
-        raise TimeoutError("Timed out waiting for end of Wi-Fi scan")
+        await asyncio.Event().wait()  # never ends on its own
 
     monkeypatch.setattr(ble_mod, "scan_wifi_on_stream", _scan_hangs)
-    res = asyncio.run(ble_mod.async_probe_for_onboarding(None, ADDRESS, wait_seconds=0))
+    started = time.monotonic()
+    res = asyncio.run(
+        ble_mod.async_probe_for_onboarding(None, ADDRESS, wait_seconds=0, deadline_at=time.monotonic() + 30)
+    )
+    assert time.monotonic() - started < 5, "the scan's own slice ended it, not the whole deadline"
     assert res["ok"] is True and res["firmware_version"] == 6201
     assert res["aps"] == [] and "Type the network name" in res["scan_warning"]
     assert mat.is_connected is False
+
+
+def test_a_mat_identified_close_to_the_deadline_still_reaches_manual_wifi_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    mat = _FakeMat(*LAYOUT_2)
+    _connect(monkeypatch, mat)
+    monkeypatch.setattr(ble_mod, "TEARDOWN_RESERVE_S", 0.2)
+    scans: list[int] = []
+
+    async def _scan(_stream: Any, **_k: Any) -> Any:
+        scans.append(1)
+        return {"ok": True, "current_ssid": "", "networks": []}
+
+    monkeypatch.setattr(ble_mod, "scan_wifi_on_stream", _scan)
+    # Identification fits, but less than MIN_SCAN_S is left for a scan: it is skipped, not cut off.
+    res = asyncio.run(
+        ble_mod.async_probe_for_onboarding(None, ADDRESS, wait_seconds=0, deadline_at=time.monotonic() + 1.0)
+    )
+    assert res["ok"] is True and res["firmware_version"] == 6201
+    assert scans == [] and "Type the network name" in res["scan_warning"]
 
 
 def test_a_wifi_scan_without_an_end_marker_still_returns_the_networks_it_got() -> None:
@@ -334,37 +367,65 @@ def test_a_wifi_scan_without_an_end_marker_still_returns_the_networks_it_got() -
 
 
 def test_a_characteristic_without_write_without_response_is_never_written_that_way() -> None:
-    writes: list[bool] = []
+    writes: list[tuple[int, bool]] = []
+    stream_box: list[WppStream] = []
+    image = make_container(116, size=0x200)
+    onb_mod.validate_custom_image(image)
+    batch = 4
 
     class _Client:
         mtu_size = 23
         is_connected = True
 
-        async def write_gatt_char(self, _uuid: str, _data: bytes, response: bool = False) -> None:
-            writes.append(response)
+        async def write_gatt_char(self, _uuid: str, data: bytes, response: bool = False) -> None:
+            if data[1:3] == b"\x04\x01":
+                return  # the start request, not a chunk
+            writes.append((len(data), response))
+            sent = sum(n for n, _r in writes)
+            if sent >= len(image):
+                self.is_connected = False  # the mat restarts into its new firmware
+                stream_box[0].on_notify(None, bytearray(wpp_encode(0x0403, b"")))
+            elif len(writes) % batch == 0:
+                stream_box[0].on_notify(None, bytearray(wpp_encode(0x0402, b"")))
 
-    stream = WppStream(_Client(), "char", use_response=True)
+    client = _Client()
+    stream = WppStream(client, "char", use_response=True)
+    stream_box.append(stream)
     stream.can_write_no_response = False
-    start = wpp_encode(0x0401, bytes([0, 0, 20, 4]))
-    stream.on_notify(None, bytearray(start))
-    image = bytes(100)
+    stream.on_notify(None, bytearray(wpp_encode(0x0401, bytes([0, 0, 20, batch]))))  # start accepted: 20-byte chunks
 
-    async def _run() -> None:
-        # the start reply is already buffered; the later acks and the end frame are fed as the upload goes
-        async def _feeder() -> None:
-            for _ in range(200):
-                await asyncio.sleep(0)
-                stream.on_notify(None, bytearray(wpp_encode(0x0402, b"")))
-                stream.on_notify(None, bytearray(wpp_encode(0x0403, b"")))
+    res = asyncio.run(ble_mod.stream_ota_image(client, stream, image, packet_delay_ms=0))
+    assert res["ok"] is True and res["stage"] == "completed_0403" and res["sent"] == len(image)
+    assert res["chunk_size"] == 20 and res["packets"] == len(writes) == -(-len(image) // 20)
+    assert [n for n, _r in writes[:-1]] == [20] * (len(writes) - 1) and writes[-1][0] == 12
+    assert all(response for _n, response in writes), "every chunk went out as a write with response"
 
-        feeder = asyncio.create_task(_feeder())
-        try:
-            await ble_mod.stream_ota_image(_Client(), stream, image, packet_delay_ms=0)
-        finally:
-            feeder.cancel()
 
-    try:
-        asyncio.run(_run())
-    except Exception:  # noqa: BLE001 - only the write modes matter here
-        pass
-    assert writes and all(writes), "every chunk went out as a write with response"
+def test_a_pipelined_transfer_uses_unacknowledged_writes_between_batch_ends() -> None:
+    writes: list[bool] = []
+    stream_box: list[WppStream] = []
+    image = make_container(116, size=0x200)
+    batch = 4
+
+    class _Client:
+        mtu_size = 23
+        is_connected = True
+
+        async def write_gatt_char(self, _uuid: str, data: bytes, response: bool = False) -> None:
+            if data[1:3] == b"\x04\x01":
+                return
+            writes.append(response)
+            if len(writes) == -(-len(image) // 20):
+                self.is_connected = False
+                stream_box[0].on_notify(None, bytearray(wpp_encode(0x0403, b"")))
+            elif len(writes) % batch == 0:
+                stream_box[0].on_notify(None, bytearray(wpp_encode(0x0402, b"")))
+
+    client = _Client()
+    stream = WppStream(client, "char", use_response=True)
+    stream_box.append(stream)
+    stream.on_notify(None, bytearray(wpp_encode(0x0401, bytes([0, 0, 20, batch]))))
+    res = asyncio.run(ble_mod.stream_ota_image(client, stream, image, packet_delay_ms=0))
+    assert res["ok"] is True
+    expected = [((i + 1) % batch == 0) or i == len(writes) - 1 for i in range(len(writes))]
+    assert writes == expected

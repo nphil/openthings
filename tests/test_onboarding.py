@@ -12,6 +12,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from fwimage import make_container
+
 from custom_components.openthings import async_unload_entry
 from custom_components.openthings import ble_ota as ble_mod
 from custom_components.openthings import onboarding as onb_mod
@@ -98,13 +100,11 @@ class _FakeDevReg:
 
 
 def _write_fake_firmware(cfg_dir: Path, version: int = 103) -> Path:
-    fw_dir = cfg_dir / "openthings_firmware"
+    """An image the administrator uploaded (a real container), chosen with `use_custom_firmware`."""
+    fw_dir = cfg_dir / "openthings_firmware" / "custom"
     fw_dir.mkdir(parents=True, exist_ok=True)
-    buf = bytearray(4096)
-    buf[0:4] = b"WSM2"
-    struct.pack_into("<I", buf, 8, version)
-    p = fw_dir / "wsm02_yow_103.bin"
-    p.write_bytes(bytes(buf))
+    p = fw_dir / f"wsm02_yow_{version}.bin"
+    p.write_bytes(make_container(version))
     return p
 
 
@@ -154,7 +154,8 @@ def test_discover_candidates_unpacks_dict_and_error_classification(tmp_path: Pat
     finally:
         onb_mod.discover_ble_mats = orig_discover
 
-    assert res["firmware_ready"] is True
+    assert res["firmware_ready"] is False, "nothing is downloaded or built during discovery"
+    assert res["custom_firmware"]["version"] == 103 and res["firmware"] is None
     assert len(res["candidates"]) == 1
     assert res["candidates"][0]["ble_address"] == "00:24:E4:AA:BB:21"
     assert res["candidates"][0]["derived_wifi_mac"] == "00:24:e4:aa:bb:20"
@@ -288,6 +289,7 @@ def test_noauth_zero_replug_and_shared_bed_partner_update(tmp_path: Path) -> Non
         await mgr.async_start_job(
             {
                 "ble_address": "00:24:E4:AA:BB:21",
+                "use_custom_firmware": True,
                 "name": "Partner B Mat",
                 "bed_mode": "shared",
                 "bed_id": "master_bed",
@@ -381,6 +383,7 @@ def test_kl_secret_replug_checkpoint_and_wifi_retry_no_reflash(tmp_path: Path) -
         await mgr.async_start_job(
             {
                 "ble_address": "00:24:E4:AA:BB:31",
+                "use_custom_firmware": True,
                 "name": "Guest Sleep Mat",
                 "kl_secret": "11" * 16,
                 "secret": "existing_secret",
@@ -588,6 +591,7 @@ def test_onboarding_links_person_entity_and_defaults_user_name(tmp_path: Path) -
             await mgr.async_start_job(
                 {
                     "ble_address": "00:24:E4:AA:BB:51",
+                    "use_custom_firmware": True,
                     "name": "Alex's Sleep Mat",
                     "user_name": "User",
                     "person_entity_id": "person.alex_rivera",

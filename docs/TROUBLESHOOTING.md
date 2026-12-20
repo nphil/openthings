@@ -18,12 +18,12 @@ Private details are replaced before the text is shown: device and network addres
 
 ## Setup Stops at "Checking the Mat" or Says the Bluetooth Adapter Stalled (`ble_stalled`, `ble_adapter_refused`, `ble_adapter_error`)
 
-The mat was seen, but the Bluetooth adapter of the computer did not finish a step: turning on notifications, pairing, or reading the packet size. The wizard gives up after at most about 90 seconds, names the step, and drops the link; **Cancel** does the same sooner.
+The mat was seen, but the Bluetooth adapter of the computer did not finish a step: turning on notifications, pairing, or reading the packet size. The wizard gives up after about 85 seconds from the click (the wait for the mat, connecting, the Wi-Fi scan and the cleanup all come out of that), names the step that stalled, and drops the link; **Cancel** does the same sooner.
 
 - This is not a problem with the mat or its key. Resetting the mat does not help.
 - A plain USB adapter used by Home Assistant Container (local BlueZ) may not support the pairing this mat asks for. The tested way is an **ESPHome Bluetooth proxy** (`bluetooth_proxy: { active: true }`) within a few metres of the mat.
 - To keep the adapter: use a USB 2 port with an extension cable away from USB 3 devices and Wi-Fi dongles, restart Bluetooth on the host, then **Retry**.
-- Click **Copy report for GitHub**. The report lists every Bluetooth step with its time (also for a check that is still running), the adapter type, the bleak, bleak-retry-connector and habluetooth versions and the BlueZ version.
+- Click **Copy report for GitHub**. The report lists every Bluetooth step with its time (also for a check that is still running), the adapter type, the bleak, bleak-retry-connector and habluetooth versions and the BlueZ version when it can be read.
 - `ble_busy` means an earlier task for the same mat is still running; wait a minute.
 - If the Wi-Fi scan does not finish, the mat is still identified: type the network name, or **Check again**.
 
