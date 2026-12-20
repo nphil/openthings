@@ -106,7 +106,7 @@ from .sleep_engine import (
 )
 from .rekey import REPORT_MAGIC as REKEY_REPORT_MAGIC, RekeyManager
 from .wifi_remote import REPORT_MAGIC as WIFI_REPORT_MAGIC, WifiRemoteManager
-from .storage import DebugStreamStore, MatReportStore, RedundantSleepStore, build_sleep_export
+from .storage import DebugStreamStore, MatReportStore, RedundantSleepStore
 from .snore_clips import (
     KEEP_SECONDS as CLIP_KEEP_SECONDS,
     MAGIC as CLIP_MAGIC,
@@ -2170,22 +2170,6 @@ class OpenThingsHub:
             "max_nights_per_mat": MAX_STORED_NIGHTS,
             "format": "columnar_gzip_sha256",
         }
-
-    def export_sleep_data(self, mac: str, fmt: str = "zip") -> tuple[bytes, str, str]:
-        norm_mac = normalize_mac(mac)
-        dev = self.devices.get(norm_mac)
-        if dev is None or dev.model != MODEL_WSM02:
-            raise ValueError(f"Unknown sleep mat: {norm_mac}")
-        overview = self.get_sleep_overview(norm_mac, nights=MAX_STORED_NIGHTS)
-        nights_overview = list(overview.get("nights") or [])
-        ordered_ids = list(reversed(dev.engine._ordered_night_ids()))
-        nights_raw = [dev.engine.nights[nid].to_dict() for nid in ordered_ids]
-        return build_sleep_export(
-            device_meta={"mac": dev.mac, "name": dev.name, "model": dev.model},
-            nights_overview=nights_overview,
-            nights_raw=nights_raw,
-            fmt=fmt,
-        )
 
     async def async_load_storage(self) -> None:
         await self._load_storage()
