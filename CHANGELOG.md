@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Change Wi-Fi no longer ends blind (B32).** On 2026-12-20 the first encrypted Wi-Fi change on the right mat ended 15 minutes later as "No result arrived" with nothing in the log to say which step had failed. The hub now logs every step at INFO (offer put on a response, with its request path; why an offer is withheld; every report that arrives, with its codes; a report ignored and why) and `change_wifi_status` says how far the change got (`step`, `offers`, `offered_at`, `report_at`). Neither the network name nor the password is ever logged. A report uploaded over plain HTTP or in an unknown session is no longer dropped silently.
+- **A Wi-Fi change survives an integration reload and a Home Assistant restart.** The job used to hold the stopped hub after a reload, and the pending change lived in memory only. The job now asks for the serving hub every second and the change moves to the new hub with its password (memory only). After a restart, a change that was already offered is waited for (report only, no password kept), and one that was not is dropped with a plain message. The password is still never written to a file.
+
 ## 0.10.18
 
 ### Added
