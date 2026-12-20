@@ -6,7 +6,7 @@ OpenThings follows Home Assistant Quality Scale **Platinum** design practices: z
 
 ```text
 WSM02 / WBS05 / SCT01 (Wi-Fi)
-        │  TLS 8445 / HTTP 8085 (/once, /v2/session, /v2/event, /v2/maint, /v2/activity, /v2/measure)
+        │  TLS 8445 / HTTP 8085 (/once, /session, /v2/event, /maint, /v2/activity, /v2/measure)
         │  UDP 8446 (WSM02 v104 SipHash-2-4 OTL1 control <-> OTT1 live calibration telemetry)
         ▼
   OpenThingsHub (hub.py)
@@ -30,9 +30,11 @@ What the hub does with it (`hub.py`):
 
 - **`/once` only hands out a nonce.** Nothing is attached to it: no command, no offer, no key. Nobody has proven who they are at that point, so a one-shot (a queued reboot, a Wi-Fi offer) must not be spent on whoever asked. Commands and offers go out on the `/session new` response and on later authenticated responses. Nonces are kept per source address (8 per address, 64 addresses, 10 minutes), so one address cannot flush another's, and a nonce is spent by the first correct answer; repeating a captured login fails.
 - **Every data and command endpoint needs a session the hub issued** (`_resolve_device_by_session`). A request with no `sessionid`, or one the hub does not know, is answered `2555` (the protocol's "open a new session"), changes nothing, consumes no pending command and attaches no `X-Yow-*` header. The `MAC`, `auth` or `userid` fields alone never identify a mat.
-- **One exception, for a hub crash.** Sessions are saved at least every 30 s and reloaded after a restart. A session lost in a crash is accepted again only from the address of that mat's last authenticated request, and only when the request names that same mat (`mac`/`auth`, or its unique `userid`); it is then remembered again.
+- **The hub can prove a session id is its own.** A new id is 30 hex characters: 8 for the issue time, 8 random, and 14 of an HMAC tag over the mat and those 16, made with a secret key the hub keeps in its storage next to the sessions. An id missing from the table (the 30 s save had not run before a crash, or a header-only binary `/maint` upload is the first request after a restart) is accepted when its tag is valid for one registered mat, it is not older than 3 days and not dated in the future, and it was not ended. The mat's address, `mac`, `auth` or `userid` prove nothing and are never part of this check.
+- **Ending a session is permanent.** A mat's `/session action=delete`, and a session dropped for newer ones (8 per mat), are recorded in a bounded list (1024) saved with the key, so no recovery path brings them back. An id the hub never issued is not recorded, so guesses cannot fill the list. Residual: a delete or eviction not yet saved (30 s) when the hub crashes can be undone for up to 3 days by someone who holds that exact id.
+- **Older stored sessions are migrated by logging in again.** A store written by 0.10.18 and before keeps a bare `sessionid` to mat map with no key and no provenance. It is not imported: the hub logs how many ids it did not carry over, and each mat gets `2555` once and logs in through `/once` and `/session` by itself. The same happens if the stored key is lost.
 - **Bounded tables.** At most 8 sessions per mat and 128 in all; the oldest is dropped first.
-- **The live key is TLS only.** `X-Yow-Live-Key`, `X-Yow-Live-Target` and the `live` command (also the one a live subscription starts) are sent only on the encrypted port. On plain HTTP a queued `live` command stays queued, a one-time warning names the mat, and `get_live_link` reports `needs_tls`. Everything else a mat does over plain HTTP still works; the hub cannot see a mat's transport in its logs, so check the warning to know which mat is on plain HTTP.
+- **The live key is TLS only.** `X-Yow-Live-Key`, `X-Yow-Live-Target` and the `live` command (also the one a live subscription starts) are sent only on the encrypted port. On plain HTTP a queued `live` command stays queued, a one-time warning names the mat, and `get_live_link` reports `needs_tls`. Everything else a mat does over plain HTTP still works; each mat's transport is visible: `last_secure` in `openthings/list_devices` and the diagnostics, `connection TLS|plain HTTP|unknown` in the support report, and `tls=yes|no` on the "Session opened" log line.
 
 ## Non-Blocking Startup & CPU Efficiency
 

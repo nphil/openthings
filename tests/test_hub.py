@@ -341,7 +341,7 @@ def test_tls13_keepalive_pipeline_and_hardware_switches(tmp_path: Path) -> None:
                 # Session storage round-trip & stale sessionid resolution by unique userid
                 hub._sessions["persisted_sid"] = TEST_MAC
                 payload = hub._build_storage_payload()
-                assert payload["sessions"].get("persisted_sid") == TEST_MAC
+                assert payload["session_state"]["live"].get("persisted_sid") == TEST_MAC
 
                 class _FakeStore:
                     async def async_load(self):
@@ -369,6 +369,9 @@ def test_tls13_keepalive_pipeline_and_hardware_switches(tmp_path: Path) -> None:
                 await hub2.async_load_storage()
                 assert hub2._sessions.get("persisted_sid") == TEST_MAC
 
+                # A session the hub issued but had not saved when it was lost still works
+                # (its tag proves the hub issued it); see tests/test_hub_auth.py for the rest.
+                stale_sid = hub._new_session_id(TEST_MAC)
                 hub._sessions.clear()
                 _, r_stale = await _raw_http_exchange(
                     r_http,
@@ -376,7 +379,7 @@ def test_tls13_keepalive_pipeline_and_hardware_switches(tmp_path: Path) -> None:
                     "/cgi-bin/v2/event",
                     {
                         "action": "fire",
-                        "sessionid": "stale_sid",
+                        "sessionid": stale_sid,
                         "userid": 42,
                         "type": 74,
                         "epoch": 1796630800,
@@ -384,7 +387,7 @@ def test_tls13_keepalive_pipeline_and_hardware_switches(tmp_path: Path) -> None:
                 )
                 assert r_stale["status"] == 0
                 assert hub.devices[TEST_MAC].engine.in_bed is True
-                assert hub._sessions.get("stale_sid") == TEST_MAC
+                assert hub._sessions.get(stale_sid) == TEST_MAC
             finally:
                 w_http.close()
                 await w_http.wait_closed()

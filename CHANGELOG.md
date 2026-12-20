@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Security
+
+- **Ended sessions stay ended; sessions have provenance.** Session ids carry an HMAC tag made with a key saved in the hub's storage. A mat's `delete` and a session dropped for newer ones are saved as ended, and no crash recovery brings them back (before, a recovery path could, and it also depended on the mat's address). A header-only binary `/maint` upload that is the first request after a restart is recognised too. Sessions stored by 0.10.18 and before are not imported (the log says how many); each mat logs in again once by itself.
+- **Device keys stay out of logs and reprs.** The device record no longer prints its secret or live key.
 - **Firmware download secrets stay out of the log.** The staging, offer and transfer lines show a 4-character id instead of the download token or an address containing it.
 - **`openthings.stage_wifi_ota` with a `firmware_path` now always needs `sha256`.** Without a file name the recommended or local image is still staged as before (a shipped build's digest is known to the hub).
 
@@ -10,6 +13,8 @@
 - **Each mat's connection is visible.** `openthings/list_devices` and the diagnostics carry `last_secure` (true for TLS, false for plain HTTP, null before the first check-in), the support report's mat line says `connection TLS`, `plain HTTP` or `unknown`, and the "Session opened" log line ends in `tls=yes` or `tls=no`.
 
 ### Fixed
+- **A firmware download in progress is not cut off at the expiry.** The 60 s tick and the download itself now use one rule: a staged update older than 2 hours expires only when no part has been served in the last 10 minutes. Before, a transfer that began just before the deadline could get a 404 from the download while the tick would have left it alone.
+- **"Wake instantly" is offered only to builds that can be woken.** The check compared only a lower bound, so the vendor image (version 6201) counted; it now uses the same gate as the other features.
 - **A remembered sensor value is not shown for a mat that never checked in.** Sensors report unknown until the mat's first real check-in, as the bed sensors already did.
 - **The live calibration view says when it ended.** The hub ends a live stream after its time limit; the card now shows "Live view ended" with a "Start again" button instead of leaving the last frame on screen, and a spot recording cut short by it is not scored.
 - **Hardware switches show the saved value and cannot double-send.** The card keeps one settings object per mat; a switch is locked while its change is saving, and an older refresh can no longer flip it back.
@@ -38,7 +43,7 @@
 Beta for testing on the reference bed: everything below is in; firmware 117 and the remaining card fixes follow in the next release.
 
 ### Security
-- **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
+- **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with one the hub did not issue, are refused (`2555`, the mat just logs in again) and change nothing. An id missing from the table is still accepted when the hub can prove it issued it (a valid tag, under 3 days old, not ended), which covers a crash before the 30 s save; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
 - **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
 - **Firmware staging is strict.** `openthings.stage_wifi_ota` now accepts only a complete, checksummed WSM02 image of an OpenThings build (not the vendor image) whose SHA-256 is known: given by you, or a build Home Assistant ships a recipe for. A file with no digest, a truncated or modified file, or one for another device is refused.
 - **Snoring clip statistics are no longer in the normal log.** The line with duration, loudness and clipping per clip is written at debug level only.
