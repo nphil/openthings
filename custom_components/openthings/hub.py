@@ -1633,7 +1633,7 @@ class OpenThingsHub:
             if kl:
                 headers["X-Yow-Kl"] = kl
             # Wi-Fi change (firmware 115+), same rules: TLS only.
-            wifi = self.wifi_remote.header_for(dev)
+            wifi = self.wifi_remote.header_for(dev, getattr(request, "path", ""))
             if wifi:
                 headers["X-Yow-Wifi"] = wifi
         if (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
@@ -2097,6 +2097,7 @@ class OpenThingsHub:
     async def async_start(self) -> None:
         await self.async_load_storage()
         await self.rekey.async_load()
+        await self.wifi_remote.async_load()
         await self._load_debug_rows()
         await self._load_mat_reports()
         await self._load_snore_clips()
@@ -2203,6 +2204,7 @@ class OpenThingsHub:
             self._udp_protocol = None
         await self.async_save_storage()
         await self.rekey.async_flush()
+        await self.wifi_remote.async_flush()
         if self._runner is not None:
             await self._runner.cleanup()
         self._runner = None
@@ -2514,6 +2516,9 @@ class OpenThingsHub:
             params["sessionid"] = sid
         dev = self._resolve_device_by_session(params)
         if dev is None:
+            if request.query.get("type") == "9":
+                # A clip or an outcome report (YWFS, YRKS) the mat will have to send again.
+                _LOGGER.info("Binary upload type=9 refused: unknown session")
             return _json_keepalive_response({"status": 2555})
 
         mtype = _opt_int(request.query.get("type"))
@@ -2523,9 +2528,13 @@ class OpenThingsHub:
         elif mtype == 9 and body[:4] == REKEY_REPORT_MAGIC:
             if getattr(request, "secure", False):
                 self.rekey.handle_report(dev, body)
+            else:
+                _LOGGER.warning("Re-key report from mat=%s ignored: it did not arrive over TLS", dev.mac)
         elif mtype == 9 and body[:4] == WIFI_REPORT_MAGIC:
             if getattr(request, "secure", False):
                 self.wifi_remote.handle_report(dev, body)
+            else:
+                _LOGGER.warning("Wi-Fi report from mat=%s ignored: it did not arrive over TLS", dev.mac)
         elif (
             mtype == 4
             and dev.hardware_settings.get("debug_streams", False)

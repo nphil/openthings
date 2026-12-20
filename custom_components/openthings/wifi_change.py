@@ -21,7 +21,7 @@ from .ble_ota import (
     async_wait_fresh_advert,
 )
 from .calibration import OP_BLE_WAKE, OP_CHECKIN
-from .const import BLE_UDP_WAKE_MIN_FIRMWARE, MODEL_WSM02, normalize_mac
+from .const import BLE_UDP_WAKE_MIN_FIRMWARE, DOMAIN, MODEL_WSM02, normalize_mac
 from .onboarding import _format_owner_host, classify_onboarding_error
 from .wifi_remote import MOVED_STATE, PENDING, WifiRemoteError, supports_wifi_remote
 
@@ -343,6 +343,28 @@ def join_report(res: dict[str, Any]) -> dict[str, Any]:
     return {k: res[k] for k in _JOIN_REPORT_FIELDS if k in res and res[k] not in (None, "")}
 
 
+def current_hub(hass: Any) -> Any | None:
+    """The hub that is serving now. A job outlives an integration reload, so it asks again each time."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        hub = getattr(entry, "runtime_data", None)
+        if hub is not None:
+            return hub
+    return None
+
+
+def _ago(then: float | None) -> str:
+    return f"{_span(max(time.time() - then, 0.0))} ago" if then else "never"
+
+
+def _where_it_stopped(job: WifiChangeJob) -> str:
+    """The last step that was confirmed, in plain words (no network name, no password)."""
+    if not job.offers:
+        why = {"bed_occupied": "the bed was occupied", "no_admin_key": "no admin key is known for the mat"}.get(job.withheld)
+        return "No offer reached the mat" + (f" ({why})." if why else ".")
+    seen = "the mat's report arrived" if job.report_at else "no report reached Home Assistant"
+    return f"Offered {job.offers} time(s), last {_ago(job.offered_at)}; {seen}."
+
+
 @dataclass
 class WifiChangeJob:
     """What the card shows about one Wi-Fi change. Holds no network name and no password."""
@@ -360,6 +382,13 @@ class WifiChangeJob:
     # What the mat itself reported for its test join (codes and the address it got; never
     # the network name or password), so a failure can be explained instead of guessed.
     mat_report: dict[str, Any] = field(default_factory=dict)
+    # How far the encrypted route got, from the hub's own bookkeeping: `step` is queued, offered,
+    # reported or resumed (see `WifiRemoteManager.status`). Not a claim about the mat's flash.
+    step: str = ""
+    offers: int = 0
+    offered_at: float | None = None
+    report_at: float | None = None
+    withheld: str = ""
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -374,6 +403,11 @@ class WifiChangeJob:
             "error": self.error,
             "hint": self.hint,
             "mat_report": dict(self.mat_report),
+            "step": self.step,
+            "offers": self.offers,
+            "offered_at": self.offered_at,
+            "report_at": self.report_at,
+            "withheld": self.withheld,
         }
 
 
@@ -385,9 +419,47 @@ class WifiChangeManager:
         self._jobs: dict[str, WifiChangeJob] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
 
+    def _hub_now(self, fallback: Any = None) -> Any | None:
+        return current_hub(self.hass) or fallback
+
     def status(self, mac: str) -> dict[str, Any] | None:
-        job = self._jobs.get(normalize_mac(mac))
+        norm = normalize_mac(mac)
+        job = self._jobs.get(norm)
+        if job is None:
+            job = self._adopt(norm)
         return job.to_public_dict() if job is not None else None
+
+    def _adopt(self, norm: str) -> WifiChangeJob | None:
+        """After a Home Assistant restart: pick up a change the mat may have taken, or say it was dropped."""
+        hub = self._hub_now()
+        if hub is None:
+            return None
+        reply = hub.wifi_remote.status(norm)
+        if reply["state"] == PENDING and reply.get("resumed"):
+            job = WifiChangeJob(mac=norm, stage="waiting_report", started_at=reply["started_at"])
+            job.label = "Home Assistant restarted; waiting for the mat's report of the network change"
+            job.deadline_at = time.time() + REPORT_WAIT_S
+            self._note_steps(job, reply)
+            self._jobs[norm] = job
+            self._tasks[norm] = self.hass.async_create_task(self._watch_trial(job))
+            return job
+        if reply["state"] == FAILED and reply.get("outcome") in ("restarted", "no_report") and reply.get("finished_at"):
+            if time.time() - reply["finished_at"] < REPORT_WAIT_S * 4:
+                job = WifiChangeJob(mac=norm, started_at=reply["finished_at"])
+                self._fail(job, reply["outcome"], reply.get("message", ""), "")
+                self._note_steps(job, reply)
+                self._jobs[norm] = job
+                return job
+        return None
+
+    @staticmethod
+    def _note_steps(job: WifiChangeJob, reply: dict[str, Any]) -> None:
+        """Copy how far the encrypted route got from the hub's bookkeeping."""
+        job.step = str(reply.get("step") or job.step)
+        job.offers = int(reply.get("offers") or 0)
+        job.offered_at = reply.get("offered_at")
+        job.report_at = reply.get("report_at")
+        job.withheld = str(reply.get("withheld") or "")
 
     async def async_start(
         self, hub: Any, mac: str, ssid: str, password: str, *, preferred_source: str = "", bluetooth: bool = False
@@ -418,7 +490,7 @@ class WifiChangeManager:
             job = WifiChangeJob(mac=norm, stage="waiting_offer", label="Waiting for the mat's encrypted check-in")
             job.deadline_at = time.time() + OFFER_WAIT_S
             self._jobs[norm] = job
-            self._tasks[norm] = self.hass.async_create_task(self._watch_trial(job, hub))
+            self._tasks[norm] = self.hass.async_create_task(self._watch_trial(job))
             if int(dev.firmware_version) >= 116:
                 hub._send_udp_control(norm, op=OP_CHECKIN)
             return job.to_public_dict()
@@ -451,11 +523,20 @@ class WifiChangeManager:
         )
         return job.to_public_dict()
 
-    async def _watch_trial(self, job: WifiChangeJob, hub: Any) -> None:
-        remote = hub.wifi_remote
+    async def _watch_trial(self, job: WifiChangeJob) -> None:
+        """Follow one change to its end. The hub is looked up again on every tick: a reload replaces it."""
         try:
             while True:
-                reply = remote.status(job.mac)
+                hub = self._hub_now()
+                if hub is None:  # between the old hub stopping and the new one starting
+                    if time.time() >= job.deadline_at:
+                        self._fail(job, "no_report", "Home Assistant did not come back in time. The network change is unconfirmed.",
+                                   "Check the mat's current network before trying again.")
+                        return
+                    await asyncio.sleep(CHECKIN_POLL_S)
+                    continue
+                reply = hub.wifi_remote.status(job.mac)
+                self._note_steps(job, reply)
                 if "reply" in reply:
                     job.mat_report.update({k: reply[k] for k in ("reply", "wifi_code", "dhcp_code") if k in reply})
                 if reply["state"] == MOVED_STATE:
@@ -475,11 +556,12 @@ class WifiChangeManager:
                     self._fail(job, "bed_occupied", "Someone got into bed. Nothing was sent.", "Try again later.")
                     return
                 if time.time() >= job.deadline_at:
+                    where = _where_it_stopped(job)
                     if reply["offers"]:
-                        self._fail(job, "no_report", "No result arrived. The network change is unconfirmed.",
+                        self._fail(job, "no_report", f"No result arrived. The network change is unconfirmed. {where}",
                                    "Check the mat's current network before trying again.")
                     else:
-                        self._fail(job, "no_checkin", "No encrypted check-in arrived. Nothing was sent.",
+                        self._fail(job, "no_checkin", f"No encrypted check-in arrived. Nothing was sent. {where}",
                                    "Try Bluetooth recovery with the mat nearby.")
                     return
                 await asyncio.sleep(CHECKIN_POLL_S)
@@ -487,7 +569,9 @@ class WifiChangeManager:
             self._fail(job, "cancelled", "Stopped waiting for the mat.", "")
             raise
         finally:
-            remote.cancel(job.mac)
+            hub = self._hub_now()
+            if hub is not None:
+                hub.wifi_remote.cancel(job.mac)
 
     async def _run(
         self,
@@ -500,8 +584,9 @@ class WifiChangeManager:
         asked_at: float,
     ) -> None:
         def guard() -> None:
-            clear_wake(hub, job.mac)
-            if bed_occupied(hub, job.mac):
+            now_hub = self._hub_now(hub)
+            clear_wake(now_hub, job.mac)
+            if bed_occupied(now_hub, job.mac):
                 raise WifiChangeError(
                     "bed_occupied",
                     "Someone got into the bed while the mat was being reached. Nothing was changed.",
@@ -565,8 +650,9 @@ class WifiChangeManager:
                     reason += _NOT_CHANGED
                 raise WifiChangeError(code, reason, hint)
             if res.get("trial_stamp"):
-                hub.wifi_remote.watch_bluetooth(job.mac, res["trial_stamp"])
-                await self._watch_trial(job, hub)
+                self._hub_now(hub).wifi_remote.watch_bluetooth(job.mac, res["trial_stamp"])
+                job.deadline_at = time.time() + REPORT_WAIT_S
+                await self._watch_trial(job)
                 return
             saved_at = time.time()
             job.stage = "waiting_checkin"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import struct
 import time
@@ -938,5 +939,125 @@ def test_bluetooth_recovery_waits_for_its_own_rollback_result(tmp_path, monkeypa
         _reply(hub, 0x8000007B, 9)
         result = await _finish(mgr, MAT_A)
         assert result["error_code"] == "lost" and "mat reply 9" in result["error"]
+
+    asyncio.run(go())
+
+
+# --- the job outlives an integration reload and a Home Assistant restart (B32) -------------------
+
+
+def _swap_hub(hass: _Hass, hub: OpenThingsHub) -> None:
+    hass.config_entries = SimpleNamespace(
+        async_entries=lambda d: [SimpleNamespace(entry_id="e1", runtime_data=hub)] if d == DOMAIN else []
+    )
+
+
+def test_a_job_keeps_following_the_change_when_the_hub_is_replaced_by_a_reload(tmp_path, monkeypatch, ble_calls):
+    old, new = _hub(tmp_path), _hub(tmp_path / "new")
+    for hub in (old, new):
+        hub.devices[MAT_A].firmware_version = 116
+    new.wifi_remote._pending = old.wifi_remote._pending  # what hass.data does across a reload
+    hass = _Hass(old)
+    mgr = wifi_change.WifiChangeManager(hass)
+    monkeypatch.setattr(old, "_send_udp_control", lambda mac, *, op: None)
+
+    async def go():
+        await mgr.async_start(old, MAT_A, "Home", PASSWORD)
+        _swap_hub(hass, None)  # between the old hub stopping and the new one starting
+        await asyncio.sleep(0.05)
+        assert mgr.status(MAT_A)["state"] == "running"
+        _swap_hub(hass, new)
+        header = new.wifi_remote.header_for(new.devices[MAT_A], "/session")
+        stamp = struct.unpack_from("<I", bytes.fromhex(header))[0]
+        await asyncio.sleep(0.05)
+        status = mgr.status(MAT_A)
+        assert (status["stage"], status["step"], status["offers"]) == ("waiting_report", "offered", 1)
+        assert status["offered_at"] and status["report_at"] is None
+        new.devices[MAT_A].last_ip = "192.0.2.58"
+        head = b"YWFS" + bytes([1, 1, 0, 0]) + struct.pack("<I", stamp)
+        key = admin_key(MAT_A, new.devices[MAT_A].secret)
+        new.wifi_remote.handle_report(new.devices[MAT_A], head + struct.pack("<Q", siphash24(key, head)))
+        result = await _finish(mgr, MAT_A)
+        assert result["state"] == "done" and result["ip"] == "192.0.2.58" and result["report_at"]
+        assert PASSWORD not in repr(result)
+
+    asyncio.run(go())
+    assert not new.wifi_remote._pending
+
+
+def test_a_failed_wait_names_the_last_step_that_was_confirmed(tmp_path, monkeypatch, ble_calls):
+    hub = _hub(tmp_path)
+    hub.devices[MAT_A].firmware_version = 116
+    mgr = wifi_change.WifiChangeManager(_Hass(hub))
+    monkeypatch.setattr(hub, "_send_udp_control", lambda mac, *, op: None)
+    monkeypatch.setattr(wifi_change, "REPORT_WAIT_S", 0)
+
+    async def go():
+        await mgr.async_start(hub, MAT_A, "Home", PASSWORD)
+        assert hub.wifi_remote.header_for(hub.devices[MAT_A], "/maint")
+        result = await _finish(mgr, MAT_A)
+        assert result["error_code"] == "no_report"
+        assert "Offered 1 time(s)" in result["error"] and "no report reached Home Assistant" in result["error"]
+        assert (result["step"], result["offers"]) == ("offered", 1)
+
+    asyncio.run(go())
+
+
+def test_a_change_nobody_offered_says_why(tmp_path, monkeypatch, ble_calls):
+    hub = _hub(tmp_path)
+    hub.devices[MAT_A].firmware_version = 116
+    mgr = wifi_change.WifiChangeManager(_Hass(hub))
+    monkeypatch.setattr(hub, "_send_udp_control", lambda mac, *, op: None)
+    monkeypatch.setattr(wifi_change, "OFFER_WAIT_S", 0)
+
+    async def go():
+        await mgr.async_start(hub, MAT_A, "Home", PASSWORD)
+        result = await _finish(mgr, MAT_A)
+        assert result["error_code"] == "no_checkin" and "No offer reached the mat" in result["error"]
+
+    asyncio.run(go())
+
+
+class _Store:
+    data: dict[str, Any] | None = None
+
+    def async_delay_save(self, fn: Any, _delay: float) -> None:
+        self.data = json.loads(json.dumps(fn()))
+
+    async def async_load(self) -> dict[str, Any] | None:
+        return self.data
+
+
+@pytest.mark.parametrize("offered", [True, False])
+def test_after_a_restart_the_card_finds_the_change_again_or_is_told_it_was_dropped(tmp_path, monkeypatch, ble_calls, offered):
+    store = _Store()
+    before = _hub(tmp_path)
+    before.devices[MAT_A].firmware_version = 116
+    before.wifi_remote._store = store
+    after = _hub(tmp_path / "after")
+    after.devices[MAT_A].firmware_version = 116
+    after.wifi_remote._store = store
+    mgr = wifi_change.WifiChangeManager(_Hass(after))  # a new manager: the old one died with Home Assistant
+    monkeypatch.setattr(wifi_change, "CHECKIN_POLL_S", 0.01)
+    before.wifi_remote.request(MAT_A, "Home", PASSWORD)
+    stamp = 0
+    if offered:
+        header = before.wifi_remote.header_for(before.devices[MAT_A], "/maint")
+        stamp = struct.unpack_from("<I", bytes.fromhex(header))[0]
+
+    async def go():
+        await after.wifi_remote.async_load()
+        status = mgr.status(MAT_A)
+        if not offered:
+            assert (status["state"], status["error_code"]) == ("failed", "restarted")
+            assert "restarted" in status["error"] and PASSWORD not in repr(status)
+            return
+        assert (status["state"], status["stage"], status["step"]) == ("running", "waiting_report", "resumed")
+        after.devices[MAT_A].last_ip = "192.0.2.59"
+        head = b"YWFS" + bytes([1, 1, 0, 0]) + struct.pack("<I", stamp)
+        key = admin_key(MAT_A, after.devices[MAT_A].secret)
+        after.wifi_remote.handle_report(after.devices[MAT_A], head + struct.pack("<Q", siphash24(key, head)))
+        result = await _finish(mgr, MAT_A)
+        assert result["state"] == "done" and result["ip"] == "192.0.2.59"
 
     asyncio.run(go())

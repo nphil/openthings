@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import logging
 import struct
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -283,6 +286,244 @@ def test_the_password_never_reaches_the_log(tmp_path: Path, caplog: pytest.LogCa
     hub.wifi_remote.handle_report(hub.devices[MAT], _report(6, ts, wifi=3))
     hub.wifi_remote.handle_report(hub.devices[MAT], _report(1, ts, corrupt=True))
     assert PASSWORD not in caplog.text
+
+
+# --- observability: every step is logged and the status says how far it got (B32) -----------------------------
+
+
+def _lines(caplog: pytest.LogCaptureFixture, *words: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records if all(w in r.getMessage() for w in words)]
+
+
+def test_every_step_is_logged_at_info_without_the_network_name_or_password(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=wifi_remote.__name__)
+    hub = _hub(tmp_path)
+    dev = hub.devices[MAT]
+    hub.wifi_remote.request(MAT, SSID, PASSWORD, reason="card")
+    assert _lines(caplog, "queued", MAT)
+    value = hub.wifi_remote.header_for(dev, "/maint")
+    ts = _decode(value or "", admin_key(MAT, SECRET))[0]
+    assert _lines(caplog, "offered", MAT, "offer=1", f"ts={ts}", "via=/maint")
+    for _ in range(3):  # the card job waits for the report; the reason is logged once, not per response
+        assert hub.wifi_remote.header_for(dev, "/session") is None
+    assert len(_lines(caplog, "withheld", "waiting_for_report")) == 1
+    hub.wifi_remote.handle_report(dev, _report(6, ts, wifi=3, dhcp=0))
+    assert _lines(caplog, "report received", MAT, "outcome=join_failed(6)", "wifi_code=3", "dhcp_code=0", f"ts={ts}", "pending=True")
+    assert _lines(caplog, "finished", "outcome=join_failed", "offers=1")
+    hub.wifi_remote.handle_report(dev, _report(6, ts, wifi=3))  # a second copy of the same report
+    assert _lines(caplog, "ignored", "no change is pending")
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
+    hub.wifi_remote.handle_report(dev, _report(1, 12345))
+    assert _lines(caplog, "ignored", "12345 was not offered by this hub")
+    hub.wifi_remote.handle_report(dev, _report(1, ts, corrupt=True))
+    assert _lines(caplog, "not signed by this mat")
+    hub.wifi_remote.handle_report(dev, b"YWFS" + b"\x01" * 5)
+    assert _lines(caplog, "unknown format", "9 bytes")
+    for secret in (PASSWORD, SSID, SECRET, admin_key(MAT, SECRET).hex(), (value or "")):
+        assert secret not in caplog.text
+
+
+def test_status_says_which_step_was_last_confirmed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = _hub(tmp_path)
+    dev = hub.devices[MAT]
+    t = [1_800_000_000.0]
+    _now(monkeypatch, t)
+    status = hub.wifi_remote.request(MAT, SSID, PASSWORD)
+    assert (status["step"], status["offers"], status["offered_at"], status["report_at"]) == ("queued", 0, None, None)
+    ts = _offer(hub)
+    status = hub.wifi_remote.status(MAT)
+    assert (status["step"], status["offers"], status["offered_at"], status["report_at"]) == ("offered", 1, t[0], None)
+    t[0] += 20
+    hub.wifi_remote.handle_report(dev, _report(4, ts))  # clock_off: the job goes on
+    status = hub.wifi_remote.status(MAT)
+    assert (status["step"], status["report"], status["report_at"]) == ("reported", "clock_off", t[0])
+    ts = _offer(hub)
+    t[0] += 5
+    hub.wifi_remote.handle_report(dev, _report(1, ts))
+    done = hub.wifi_remote.status(MAT)
+    assert done["state"] == "moved" and done["offers"] == 2 and done["report_at"] == t[0]
+    assert PASSWORD not in repr(done)
+
+
+def test_an_offer_is_withheld_while_someone_is_in_bed_and_the_reason_is_visible(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=wifi_remote.__name__)
+    hub = _hub(tmp_path)
+    dev = hub.devices[MAT]
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
+    dev.engine.in_bed = True  # got into bed after the button press
+    assert hub.wifi_remote.header_for(dev) is None and hub.wifi_remote.header_for(dev) is None
+    status = hub.wifi_remote.status(MAT)
+    assert (status["step"], status["offers"], status["withheld"]) == ("queued", 0, "bed_occupied")
+    assert len(_lines(caplog, "withheld", "reason=bed_occupied")) == 1
+    dev.engine.in_bed = False
+    assert _offer(hub), "the bed is empty again: the offer goes out"
+    assert hub.wifi_remote.status(MAT)["withheld"] == ""
+
+
+class _Store:
+    """The part of Home Assistant's Store the manager uses; keeps what it would write."""
+
+    data: dict[str, Any] | None = None
+
+    def async_delay_save(self, fn: Any, _delay: float) -> None:
+        self.data = json.loads(json.dumps(fn()))  # as written to the file
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        self.data = json.loads(json.dumps(data))
+
+    async def async_load(self) -> dict[str, Any] | None:
+        return self.data
+
+
+def test_after_a_restart_an_offered_change_waits_for_its_report_and_the_password_is_gone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=wifi_remote.__name__)
+    store = _Store()
+    first = _hub(tmp_path)
+    first.wifi_remote._store = store
+    first.wifi_remote.request(MAT, SSID, PASSWORD)
+    ts = _offer(first)
+    assert PASSWORD not in json.dumps(store.data) and SSID in json.dumps(store.data), "only the bookkeeping is saved"
+
+    second = _hub(tmp_path / "second")
+    second.wifi_remote._store = store
+    asyncio.run(second.wifi_remote.async_load())
+    status = second.wifi_remote.status(MAT)
+    assert (status["state"], status["step"], status["resumed"], status["offers"], status["ssid"]) == ("pending", "resumed", True, 1, SSID)
+    assert second.wifi_remote.header_for(second.devices[MAT]) is None, "no password left to offer"
+    assert second.wifi_remote.status(MAT)["withheld"] == "resumed_report_only"
+    second.wifi_remote.handle_report(second.devices[MAT], _report(1, ts))
+    assert second.wifi_remote.status(MAT)["state"] == "moved"
+    assert PASSWORD not in caplog.text
+
+
+def test_after_a_restart_a_change_that_was_never_offered_is_dropped_and_says_so(tmp_path: Path) -> None:
+    store = _Store()
+    first = _hub(tmp_path)
+    first.wifi_remote._store = store
+    first.wifi_remote.request(MAT, SSID, PASSWORD)
+    second = _hub(tmp_path / "second")
+    second.wifi_remote._store = store
+    asyncio.run(second.wifi_remote.async_load())
+    status = second.wifi_remote.status(MAT)
+    assert (status["state"], status["outcome"]) == ("failed", "restarted")
+    assert "restarted" in status["message"] and "Nothing was changed" in status["message"]
+    assert second.wifi_remote.header_for(second.devices[MAT]) is None
+
+
+def test_a_resumed_change_ends_when_its_report_never_comes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _Store()
+    first = _hub(tmp_path)
+    first.wifi_remote._store = store
+    first.wifi_remote.request(MAT, SSID, PASSWORD)
+    _offer(first)
+    second = _hub(tmp_path / "second")
+    second.wifi_remote._store = store
+    asyncio.run(second.wifi_remote.async_load())
+    t = [time.time() + wifi_remote.RESUME_WAIT_S + 1]
+    _now(monkeypatch, t)
+    status = second.wifi_remote.status(MAT)
+    assert (status["state"], status["outcome"]) == ("failed", "no_report")
+    assert "unconfirmed" in status["message"]
+
+
+def test_an_integration_reload_keeps_the_change_and_its_password_in_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wifi_remote, "Store", None)
+    hass = SimpleNamespace(data={})
+    old, new = _hub(tmp_path), _hub(tmp_path / "new")
+    old.hass = new.hass = hass
+    old.wifi_remote, new.wifi_remote = wifi_remote.WifiRemoteManager(old), wifi_remote.WifiRemoteManager(new)
+    old.wifi_remote.request(MAT, SSID, PASSWORD)
+    new.wifi_remote._store = _Store()
+    new.wifi_remote._store.data = {"pending": {MAT: {"ssid": "Other", "sent": [5], "started": 1.0}}}
+    asyncio.run(new.wifi_remote.async_load())
+    assert new.wifi_remote.status(MAT)["ssid"] == SSID and not new.wifi_remote.status(MAT)["resumed"], "the live record wins"
+    assert _offer(new), "the new hub still has the password to offer"
+
+
+def test_a_report_over_plain_http_is_logged_and_does_not_count(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    hub = _hub(tmp_path)
+    hub.wifi_remote.request(MAT, SSID, PASSWORD)
+    ts = _offer(hub)
+    hub._sessions["sid"] = MAT
+
+    class _Req:
+        secure = False
+        query = {"type": "9"}
+        headers = {"Session-Id": "sid"}
+        content_type = "application/x-binary"
+        can_read_body = True
+        remote = "192.0.2.7"
+
+        async def read(self) -> bytes:
+            return _report(1, ts)
+
+    asyncio.run(hub._handle_binary_upload(_Req(), 0.0))  # type: ignore[arg-type]
+    assert hub.wifi_remote.status(MAT)["state"] == "pending"
+    assert _lines(caplog, "Wi-Fi report", "did not arrive over TLS")
+    hub._sessions.clear()
+    asyncio.run(hub._handle_binary_upload(_Req(), 0.0))  # type: ignore[arg-type]
+    assert _lines(caplog, "type=9 refused: unknown session")
+
+
+def test_the_offer_survives_the_real_aiohttp_response_shape(tmp_path: Path) -> None:
+    """A session reply that carries every offer header, as aiohttp writes it to the wire.
+
+    The mat reads the header block with the stock TLS read, one record at a time; the offer line
+    must sit well inside the first record, in a header line of its own with CRLF endings.
+    """
+    from aiohttp import web
+
+    hub = _hub(tmp_path)
+    hub.wifi_remote.request(MAT, "N" * 32, "p" * 63)  # the longest offer
+    hub.rekey.request(MAT, "admin_request")
+    hub._pending_cmds[MAT] = "ble"
+    nonce = "0123456789abcdef"
+    hub._nonces.append(nonce)
+
+    class _Opened:
+        secure = True
+        transport = None
+        can_read_body = False
+        query = {"action": "new", "auth": MAT, "hash": hashlib.sha256(f"{MAT}:{SECRET}:{nonce}".encode()).hexdigest()}
+        headers: dict[str, str] = {}
+        remote = "192.0.2.7"
+        path = "/session"
+
+    async def serve() -> bytes:
+        async def handler(_request: web.Request) -> web.Response:
+            return await hub._handle_session(_Opened())  # type: ignore[arg-type]
+
+        app = web.Application()
+        app.router.add_get("/session", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /session HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        raw = await reader.read(65536)
+        writer.close()
+        await runner.cleanup()
+        return raw
+
+    raw = asyncio.run(serve())
+    head, _, body = raw.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200 OK\r\n")
+    lines = head.split(b"\r\n")
+    wifi = [ln for ln in lines if ln.lower().startswith(b"x-yow-wifi:")]
+    assert len(wifi) == 1
+    assert head.find(b"X-Yow-Wifi") + len(wifi[0]) < 1024, "the offer line ends inside the first record's first kilobyte"
+    value = wifi[0].split(b": ", 1)[1].decode()
+    assert _decode(value, admin_key(MAT, SECRET))[1:] == (b"N" * 32, b"p" * 63)
+    assert len(body) == int(next(ln for ln in lines if ln.lower().startswith(b"content-length:")).split(b": ")[1])
 
 
 # --- the Bluetooth key change under the admin key (B27) ---------------------------------------------------------
