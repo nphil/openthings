@@ -42,6 +42,7 @@ from .const import (
     DOMAIN,
     MODEL_WSM02,
     REKEY_MIN_FIRMWARE,
+    firmware_at_least,
     normalize_mac,
 )
 
@@ -103,7 +104,7 @@ class RekeyError(Exception):
 
 def proof_key(dev: Any) -> bytes:
     """The key the mat checks a proof under: its own admin key from firmware 115, the live key before."""
-    if dev.firmware_version is not None and int(dev.firmware_version) >= ADMIN_KEY_MIN_FIRMWARE:
+    if firmware_at_least(dev.firmware_version, ADMIN_KEY_MIN_FIRMWARE):
         return admin_key(dev.mac, dev.secret)
     return derive_live_key(dev.mac, dev.secret)
 
@@ -113,8 +114,7 @@ def _eligible(dev: Any) -> bool:
         dev is not None
         and dev.model == MODEL_WSM02
         and bool(dev.secret)
-        and dev.firmware_version is not None
-        and int(dev.firmware_version) >= REKEY_MIN_FIRMWARE
+        and firmware_at_least(dev.firmware_version, REKEY_MIN_FIRMWARE)
     )
 
 
@@ -190,7 +190,7 @@ class RekeyManager:
             raise RekeyError("not_found", "That mat is not set up in OpenThings.")
         if dev.model != MODEL_WSM02:
             raise RekeyError("unsupported", "Only the sleep mat has a Bluetooth key to change.")
-        if dev.firmware_version is None or int(dev.firmware_version) < REKEY_MIN_FIRMWARE:
+        if not firmware_at_least(dev.firmware_version, REKEY_MIN_FIRMWARE):
             raise RekeyError(
                 "firmware_too_old",
                 f"The mat needs firmware {REKEY_MIN_FIRMWARE} or newer to change its Bluetooth key "
@@ -297,7 +297,7 @@ class RekeyManager:
         # An admin-key tag is valid from any firmware (only a 115 mat can make one); a live-key tag
         # only from a mat the hub knows to be older than 115, so a leaked live key cannot forge a report.
         keys = [admin_key(dev.mac, dev.secret)]
-        if dev.firmware_version is None or int(dev.firmware_version) < ADMIN_KEY_MIN_FIRMWARE:
+        if not firmware_at_least(dev.firmware_version, ADMIN_KEY_MIN_FIRMWARE):
             keys.append(derive_live_key(dev.mac, dev.secret))
         if not any(k and hmac.compare_digest(struct.pack("<Q", siphash24(k, body[:12])), body[12:]) for k in keys):
             _LOGGER.warning("Bluetooth key report from mat=%s dropped (not signed by this mat)", dev.mac)

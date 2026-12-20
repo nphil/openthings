@@ -24,6 +24,7 @@ from .const import (
     SIGNAL_DEVICE_NEW,
     SIGNAL_DEVICE_UPDATE,
     SLEEP_PUSH_MIN_FIRMWARE,
+    firmware_at_least,
 )
 from .entity import OpenThingsEntity, register_platform_devices
 from .hub import OpenThingsHub
@@ -93,7 +94,7 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
             return False
         if self.entity_description.requires_sleep_push:
             dev = self.hub.devices.get(self.mac)
-            return bool(dev and (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE)
+            return bool(dev and firmware_at_least(dev.firmware_version, SLEEP_PUSH_MIN_FIRMWARE))
         return True
 
     @property
@@ -122,8 +123,7 @@ class OpenThingsBinarySensor(OpenThingsEntity, BinarySensorEntity):
         if dev is None:
             return None
         if dev.last_seen == 0 and not dev.engine.nights and dev.engine.last_presence_ts == 0:
-            if self._restored_state is not None:
-                return self._restored_state == "on"
+            # Never checked in, and nothing stored: a state restored from before is not a reading.
             return None
         snap = self.hub.get_sleep_snapshot(self.mac)
         return bool(snap.get(self.entity_description.snapshot_key, False))
