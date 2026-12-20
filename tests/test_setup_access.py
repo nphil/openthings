@@ -135,6 +135,36 @@ def test_export_download_gives_an_admin_the_file(tmp_path: Path) -> None:
     assert resp.status == 200
 
 
+def test_export_download_takes_the_async_snapshot_and_packs_it_off_the_loop(tmp_path: Path, monkeypatch: Any) -> None:
+    import custom_components.openthings.importers.withings_sleep as imp_mod
+
+    hub = _hub(tmp_path)
+    hass = _service_hass(tmp_path, hub)
+    seen: dict[str, Any] = {}
+
+    async def snapshot(mac: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        seen["mac"] = mac
+        return [{"night_id": "a"}], [{"night_id": "a"}]
+
+    def explode(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("the synchronous overview or night copy ran on the event loop")
+
+    hub.async_export_snapshot = snapshot  # type: ignore[method-assign]
+    hub.get_sleep_overview = explode  # type: ignore[method-assign]
+
+    def fake_build(*, device_meta: Any, nights_overview: Any, nights_raw: Any, fmt: str) -> tuple[bytes, str, str]:
+        seen["packed"] = (nights_overview, nights_raw, fmt)
+        return b"x", "application/json", "x.json"
+
+    monkeypatch.setattr(imp_mod, "build_sleep_export", fake_build)
+    req = _Request(hass, SimpleNamespace(is_admin=True))
+    req.query = {"format": "json"}
+    resp = asyncio.run(OpenThingsExportDownloadView().get(req))  # type: ignore[arg-type]
+    assert resp.status == 200 and resp.body == b"x"
+    assert seen["mac"] == MAT.lower() or seen["mac"] == MAT
+    assert seen["packed"] == ([{"night_id": "a"}], [{"night_id": "a"}], "json")
+
+
 def test_cancel_probe_command_cancels_a_running_check_and_reports_none_otherwise(tmp_path: Path) -> None:
     hass: Any = SimpleNamespace(data={}, config=SimpleNamespace(path=lambda *p: str(tmp_path.joinpath(*p))))
     mgr = OpenThingsOnboardingManager(hass)

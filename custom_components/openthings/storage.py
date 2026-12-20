@@ -125,6 +125,10 @@ class RedundantSleepStore:
         # True when the copy loaded is not the primary file: the newest state may be lost,
         # so what only the newest state could have said (a revoked consent) is unknown.
         self.last_load_ambiguous: bool = False
+        # True when archive files exist but none of them could be read. That is not a new
+        # install (no files at all): the owner's settings are unknown, same as above.
+        self.last_load_unreadable: bool = False
+        self.corrupt_path = self.root_dir / "hub_state.corrupt.json.gz"
         self._lock = threading.Lock()
 
     def _sweep_temp_files(self) -> None:
@@ -161,6 +165,11 @@ class RedundantSleepStore:
                     "Skipping backup rotation because existing primary archive was unreadable: %s",
                     err,
                 )
+                # Keep the damaged file for a manual look instead of writing over it.
+                try:
+                    os.replace(self.primary_path, self.corrupt_path)
+                except OSError:
+                    pass
         revision = max(self.last_revision, int((old_meta or {}).get("revision", 0))) + 1
         gz_bytes, digest = encode_envelope_gz(payload, revision)
 
@@ -195,7 +204,14 @@ class RedundantSleepStore:
         """Load the newest integrity-verified archive across primary, bak1, and daily snapshots.
 
         "Newest" is the highest saved revision (saved time breaks ties, primary wins a
-        full tie). ``last_load_ambiguous`` says whether the winner is not the primary file.
+        full tie). ``last_load_ambiguous`` says whether the winner is not the primary file;
+        ``last_load_unreadable`` says that files exist and none could be read.
+
+        Loading never writes. A recovered copy is NOT copied over the primary here: the
+        caller applies its privacy policy to the recovered state first, and the next
+        ``save_sync`` of that state becomes the new primary (one revision above every copy).
+        Until then each start finds the same recovery situation again, so a crash in
+        between cannot turn an old copy into a "normal" primary.
         """
         with self._lock:
             return self._load_locked()
@@ -210,7 +226,10 @@ class RedundantSleepStore:
             for snap_path in sorted(self.snapshots_dir.glob("*.json.gz"), reverse=True):
                 candidates.append((f"snapshot:{snap_path.stem}", snap_path))
 
-        best: tuple[tuple[int, int], str, Path, bytes, dict[str, Any], dict[str, Any]] | None = None
+        best: tuple[tuple[int, int], str, Path, dict[str, Any], dict[str, Any]] | None = None
+        self.last_load_ambiguous = False
+        self.last_load_unreadable = False
+        unreadable = 0
         for label, path in candidates:
             if not path.exists():
                 continue
@@ -223,14 +242,16 @@ class RedundantSleepStore:
                     path.name,
                     err,
                 )
+                unreadable += 1
                 continue
             key = (meta["revision"], meta["saved_at"])
             if best is None or key > best[0]:
-                best = (key, label, path, raw, payload, meta)
+                best = (key, label, path, payload, meta)
         if best is None:
+            self.last_load_unreadable = unreadable > 0
             return None, ""
 
-        _key, label, path, raw, payload, meta = best
+        _key, label, path, payload, meta = best
         self.last_sha256 = meta["sha256"]
         self.last_saved_at = meta["saved_at"]
         self.last_revision = meta["revision"]
@@ -238,14 +259,11 @@ class RedundantSleepStore:
         self.last_load_ambiguous = label != "primary"
         if label != "primary":
             _LOGGER.warning(
-                "Recovered OpenThings sleep archive from %s (%s); repairing primary copy",
+                "Recovered OpenThings sleep archive from %s (%s); the primary is replaced "
+                "when the recovered state has been saved",
                 label,
                 path.name,
             )
-            try:
-                _atomic_write_bytes(self.primary_path, raw)
-            except OSError:
-                pass
         return payload, label
 
     def status_sync(self) -> dict[str, Any]:
@@ -519,7 +537,7 @@ def build_sleep_export(
             f"openthings_{safe_name}_{stamp}.csv",
         )
 
-    # 2. Lossless portable JSON payload (with SHA-256 checksum & full columnar samples)
+    # 2. Portable JSON payload: every stored field of each night (columnar samples) plus a SHA-256 checksum
     export_payload = {
         "format": EXPORT_FORMAT_ID,
         "exported_at": _iso_utc(time.time()),

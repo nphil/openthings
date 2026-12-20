@@ -3,7 +3,6 @@
 ## Unreleased
 
 ### Security
-
 - **Ended sessions stay ended; sessions have provenance.** Session ids carry an HMAC tag made with a key saved in the hub's storage. A mat's `delete` and a session dropped for newer ones are saved as ended, and no crash recovery brings them back (before, a recovery path could, and it also depended on the mat's address). A header-only binary `/maint` upload that is the first request after a restart is recognised too. Sessions stored by 0.10.18 and before are not imported (the log says how many); each mat logs in again once by itself.
 - **Device keys stay out of logs and reprs.** The device record no longer prints its secret or live key.
 - **Firmware download secrets stay out of the log.** The staging, offer and transfer lines show a 4-character id instead of the download token or an address containing it.
@@ -15,6 +14,10 @@
 ### Fixed
 - **A firmware download in progress is not cut off at the expiry.** The 60 s tick and the download itself now use one rule: a staged update older than 2 hours expires only when no part has been served in the last 10 minutes. Before, a transfer that began just before the deadline could get a 404 from the download while the tick would have left it alone.
 - **"Wake instantly" is offered only to builds that can be woken.** The check compared only a lower bound, so the vendor image (version 6201) counted; it now uses the same gate as the other features.
+- **Restoring a backup keeps a night and its nap apart.** A restore used to treat sessions within 45 minutes of each other as the same night, so a nap 37 minutes after a night could be skipped or could replace the night just restored. A backup's sessions now conflict only with nights that were on the mat before the restore, and come back as they were (also with "overwrite").
+- **A damaged archive cannot bring the microphone back.** A recovered archive is no longer copied over the primary file before the privacy settings are checked; the safe state is saved first, and an interrupted start just repeats the check. If archive files exist but none can be read, the snoring microphone, clips and debug streams start off even when the Home Assistant copy has them on. A damaged primary file is kept as `hub_state.corrupt.json.gz`.
+- **A CSV or live upload that touches the oldest night while starting a new one no longer fails.** At 365 stored nights the new night used to remove the oldest one before the upload had finished with it. Old nights are removed once, after the whole upload.
+- **A delayed scale or thermometer upload after an update cannot overwrite a newer reading.** Values saved before the update get the time of their last measurement.
 - **A remembered sensor value is not shown for a mat that never checked in.** Sensors report unknown until the mat's first real check-in, as the bed sensors already did.
 - **The live calibration view says when it ended.** The hub ends a live stream after its time limit; the card now shows "Live view ended" with a "Start again" button instead of leaving the last frame on screen, and a spot recording cut short by it is not scored.
 - **Hardware switches show the saved value and cannot double-send.** The card keeps one settings object per mat; a switch is locked while its change is saving, and an older refresh can no longer flip it back.
@@ -33,6 +36,10 @@
 
 ### Changed
 - **Faster card refresh.** A refresh no longer recomputes a year of fused nights: the card gets the newest 14 nights with the current data and loads older ones separately (`get_sleep_history` with `skip`, only when `history_rev` changes). A history page is built from one fixed list of nights with its revision and rebuilt if the history changes meanwhile; the card only adopts a page of the revision it asked for, and Last Night follows the backend's main night, not a nap after it. Fused nights are cached per revision and heavy work runs off the event loop. On a synthetic 365-night, two-mat dataset with detailed data a refresh went from about 2.6 s on the event loop to about 15 ms warm.
+- **The export download no longer holds up Home Assistant.** The hub copies a mat's nights a few at a time, computes the overview off the event loop, and packs the file in the background; a night that changes during the copy is copied again. Before, up to 365 nights were processed in one go on the event loop.
+- **Shutdown saves last.** When the integration stops, the hub first stops taking requests and lets running ones finish, cancels the pending save timer, waits for a save in progress, and then saves once. A save is no longer queued after the final one.
+- **The CSV export is a summary, not a backup.** The CSV download has one row per night (the ZIP adds a short minute table). Only the backup JSON restores nights as they were.
+- **Faster card refresh.** A refresh no longer recomputes a year of fused nights: the card gets the newest 14 nights with the current data and loads older ones separately (`get_sleep_history` with `skip`, only when `history_rev` changes). Fused nights are cached per revision and heavy work runs off the event loop. On a synthetic 365-night, two-mat dataset with detailed data a refresh went from about 2.6 s on the event loop to about 15 ms warm.
 - **Hydration is now a mass sensor in kg** (`Hydration mass`, device class weight). The old percent entity `{mac}_hydration` is removed from the registry on start; its statistics stay in the database under the old id.
 
 ### Firmware
