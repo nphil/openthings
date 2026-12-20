@@ -316,7 +316,8 @@ def test_websocket_vitals_subscription_and_time_limit(tmp_path: Path, monkeypatc
     hub = _make_hub(tmp_path, monkeypatch)
     entry: Any = SimpleNamespace(entry_id="e1", runtime_data=hub)
     hass: Any = SimpleNamespace(
-        config_entries=SimpleNamespace(async_entries=lambda d: [entry] if d == DOMAIN else [])
+        data={},
+        config_entries=SimpleNamespace(async_entries=lambda d: [entry] if d == DOMAIN else []),
     )
     sent: list[dict[str, Any]] = []
     subs: dict[int, Any] = {}
@@ -346,6 +347,18 @@ def test_websocket_vitals_subscription_and_time_limit(tmp_path: Path, monkeypatc
         assert TEST_MAC in hub._calib_vitals
         subs.pop(8)()
         assert TEST_MAC not in hub._calib_vitals
+
+        # a stream without the heart-rate view ends by itself too, and when the integration unloads
+        sent.clear()
+        await fn(hass, conn, {**base, "id": 9, "max_s": 0.2})
+        await asyncio.sleep(0.35)
+        assert 9 not in subs and sent[-1] == {"event": "ended", "reason": "time_limit"}
+        await fn(hass, conn, {**base, "id": 10, "max_s": 60})
+        from custom_components.openthings.websocket_api import async_end_live_subscriptions
+
+        async_end_live_subscriptions(hass)
+        assert 10 not in subs and sent[-1] == {"event": "ended", "reason": "unloaded"}
+        assert not hub._calib_subs
 
     asyncio.run(scenario())
 

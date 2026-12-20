@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import re
+from collections.abc import Callable
 import time
 from pathlib import Path
 from typing import Any
@@ -29,8 +30,12 @@ from .ble_ota import (
     async_flash_firmware,
     async_probe_device,
     async_scan_wifi,
+    bluetooth_stack_versions,
     discover_ble_mats,
     gatt_seen,
+    read_bluez_version,
+    scanner_kinds,
+    setup_trail,
 )
 from .const import (
     BED_SIDE_LEFT,
@@ -85,6 +90,7 @@ from .wifi_change import (
 _LOGGER = logging.getLogger(__name__)
 
 WS_REGISTERED_KEY = f"{DOMAIN}_ws_registered"
+LIVE_SUBS_KEY = f"{DOMAIN}_live_subscriptions"
 ONBOARDING_MANAGER_KEY = f"{DOMAIN}_onboarding_manager"
 WIFI_CHANGE_MANAGER_KEY = f"{DOMAIN}_wifi_change_manager"
 LIVE_LINK_POLL_S = 1.0  # how often a live subscription checks whether its link state changed
@@ -877,7 +883,7 @@ async def ws_onboarding_probe(
         vol.Required("ble_address"): str,
         vol.Optional("wifi_mac", default=""): str,
         vol.Optional("name", default=""): str,
-        vol.Optional("user_id", default=1): vol.Coerce(int),
+        vol.Optional("user_id", default=1): vol.All(vol.Coerce(int), vol.Range(min=1)),
         vol.Optional("user_name", default="User"): str,
         vol.Optional("person_entity_id", default=""): str,
         vol.Optional("bed_mode", default="separate"): vol.In(["shared", "separate"]),
@@ -990,6 +996,24 @@ async def ws_onboarding_cancel(
 @websocket_api.require_admin
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): f"{DOMAIN}/onboarding_cancel_probe",
+        vol.Required("ble_address"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_onboarding_cancel_probe(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Stop the first check of a mat (the wizard's Cancel button or closing the wizard)."""
+    mgr = _get_onboarding_manager(hass)
+    connection.send_result(msg["id"], {"ok": True, "cancelled": mgr.async_cancel_probe(msg["ble_address"])})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): f"{DOMAIN}/support_report",
         vol.Optional("ble_address", default=""): str,
         vol.Optional("mac", default=""): str,
@@ -1009,6 +1033,12 @@ async def ws_support_report(
     names = {person["name"]: "[person]" for person in _list_ha_persons(hass)}
     names.update({area.name: "[room]" for area in ar.async_get(hass).async_list_areas()})
     names[hass.config.location_name] = "[home]"
+    bluez = await hass.async_add_executor_job(read_bluez_version)
+    environment = {
+        "versions": bluetooth_stack_versions(),
+        "bluez": bluez,
+        "scanners": scanner_kinds(hass),
+    }
     connection.send_result(
         msg["id"],
         {
@@ -1021,6 +1051,8 @@ async def ws_support_report(
                 gatt=gatt_seen(addr) if addr else None,
                 about_mac=msg["mac"],
                 names=names,
+                trail=setup_trail(addr) if addr else None,
+                environment=environment,
             ),
             "issue_url": NEW_ISSUE_URL,
         },
@@ -1466,8 +1498,8 @@ async def ws_remove_withings_entry(
         vol.Required("type"): f"{DOMAIN}/subscribe_calibration",
         vol.Required("mac"): str,
         vol.Optional("rate_hz", default=5): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
-        # Live heart/breathing view: adds a ~1 Hz "vitals" result to the frame events and
-        # ends by itself after max_s seconds, so a forgotten card never keeps the mat busy.
+        # Live heart/breathing view: adds a ~1 Hz "vitals" result to the frame events.
+        # Any live stream ends by itself after max_s seconds and when the integration unloads.
         vol.Optional("vitals", default=False): bool,
         vol.Optional("max_s", default=LIVE_VITALS_MAX_S): vol.All(
             vol.Coerce(int), vol.Range(min=10, max=LIVE_VITALS_MAX_S)
@@ -1504,6 +1536,7 @@ async def ws_subscribe_calibration(
     )
     timer: asyncio.TimerHandle | None = None
     loop = asyncio.get_running_loop()
+    live: set[Callable[[str], None]] = hass.data.setdefault(LIVE_SUBS_KEY, set())
 
     async def _watch_link() -> None:
         # Tell the card why no frames are arriving, as soon as the answer changes.
@@ -1519,27 +1552,26 @@ async def ws_subscribe_calibration(
 
     link_task = loop.create_task(_watch_link())
 
-    def _unsub() -> None:
+    def _cleanup() -> None:
         if timer is not None:
             timer.cancel()
         link_task.cancel()
         hub.unsubscribe_calibration(norm_mac, sub_id)
+        live.discard(_end)
+
+    def _unsub() -> None:
+        _cleanup()
+
+    def _end(reason: str) -> None:
+        if connection.subscriptions.pop(msg_id, None) is None:
+            return
+        _cleanup()
+        connection.send_message(websocket_api.event_message(msg_id, {"event": "ended", "reason": reason}))
 
     connection.subscriptions[msg_id] = _unsub
-    if want_vitals:
-
-        def _expire() -> None:
-            if connection.subscriptions.pop(msg_id, None) is None:
-                return
-            link_task.cancel()
-            hub.unsubscribe_calibration(norm_mac, sub_id)
-            connection.send_message(
-                websocket_api.event_message(
-                    msg_id, {"event": "ended", "reason": "time_limit"}
-                )
-            )
-
-        timer = loop.call_later(msg["max_s"], _expire)
+    live.add(_end)
+    # Every live stream ends by itself, so a forgotten card never keeps the mat busy.
+    timer = loop.call_later(msg["max_s"], _end, "time_limit")
     status = {
         **hub.get_calibration_status(norm_mac),
         "subscription_id": sub_id,
@@ -1654,11 +1686,32 @@ async def ws_record_live_stream(
         )
 
 
+def _redact_keys_in_ws_debug_log() -> None:
+    """Make Home Assistant's websocket debug log hide the mat keys it would otherwise print.
+
+    Home Assistant masks a fixed set of key names (password, token, ...) in the messages it
+    logs at debug level; our commands also carry `secret` and `kl_secret`.
+    """
+    try:
+        from homeassistant.components.websocket_api import connection as ws_connection
+
+        ws_connection.REDACT_KEYS.update(("secret", "kl_secret"))
+    except (ImportError, AttributeError):  # pragma: no cover - a Home Assistant without that set
+        _LOGGER.debug("Could not extend the websocket log redaction list")
+
+
+def async_end_live_subscriptions(hass: HomeAssistant, reason: str = "unloaded") -> None:
+    """End every live calibration stream (the integration is unloading)."""
+    for end in list(hass.data.get(LIVE_SUBS_KEY, ())):
+        end(reason)
+
+
 def async_register_websocket_api(hass: HomeAssistant) -> None:
     """Register all OpenThings WebSocket commands once per Home Assistant instance."""
     if hass.data.get(WS_REGISTERED_KEY):
         return
     hass.data[WS_REGISTERED_KEY] = True
+    _redact_keys_in_ws_debug_log()
 
     _get_onboarding_manager(hass)
     install_report_log()
@@ -1686,6 +1739,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_onboarding_resume,
         ws_onboarding_status,
         ws_onboarding_cancel,
+        ws_onboarding_cancel_probe,
         ws_support_report,
         ws_update_bed_assignment,
         ws_set_hardware_setting,
