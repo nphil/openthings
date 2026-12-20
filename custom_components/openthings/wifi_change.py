@@ -21,7 +21,7 @@ from .ble_ota import (
     async_wait_fresh_advert,
 )
 from .calibration import OP_BLE_WAKE, OP_CHECKIN
-from .const import BLE_UDP_WAKE_MIN_FIRMWARE, DOMAIN, MODEL_WSM02, normalize_mac
+from .const import BLE_UDP_WAKE_MIN_FIRMWARE, DOMAIN, MODEL_WSM02, firmware_at_least, normalize_mac
 from .onboarding import _format_owner_host, classify_onboarding_error
 from .wifi_remote import MOVED_STATE, PENDING, WifiRemoteError, supports_wifi_remote
 
@@ -66,7 +66,7 @@ def can_wake_instantly(hub: Any, mac: str) -> bool:
         and dev.model == MODEL_WSM02
         and dev.secret
         and dev.last_ip
-        and (dev.firmware_version or 0) >= BLE_UDP_WAKE_MIN_FIRMWARE
+        and firmware_at_least(dev.firmware_version, BLE_UDP_WAKE_MIN_FIRMWARE)
         and not bed_occupied(hub, norm)
     )
 
