@@ -38,6 +38,7 @@ from .ble_ota import (
     setup_trail,
 )
 from .const import (
+    firmware_at_least,
     BED_SIDE_LEFT,
     BED_SIDE_RIGHT,
     BED_SIDE_SINGLE,
@@ -244,13 +245,13 @@ def _serialize_device_summary(
         "bed_name": dev.bed_name,
         "bed_side": dev.bed_side,
         "firmware_version": dev.firmware_version,
-        "supports_live_calibration": dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104,
+        "supports_live_calibration": dev.model == MODEL_WSM02 and firmware_at_least(dev.firmware_version, 104),
         "supports_snore_clips": dev.model == MODEL_WSM02
-        and (dev.firmware_version or 0) >= SNORE_CLIPS_MIN_FIRMWARE,
+        and firmware_at_least(dev.firmware_version, SNORE_CLIPS_MIN_FIRMWARE),
         "snore_clip_count": hub.snore_clip_count(dev.mac) if hub is not None else 0,
         "mat_reports": hub.mat_reports(dev.mac) if hub is not None else [],
         "supports_sleep_push": dev.model == MODEL_WSM02
-        and (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE,
+        and firmware_at_least(dev.firmware_version, SLEEP_PUSH_MIN_FIRMWARE),
         "sleep_push_evidence": [dict(e) for e in dev.sleep_push_evidence],
         "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
         "last_seen": dev.last_seen,
@@ -496,7 +497,7 @@ async def ws_ping_device(
         {
             "mac": dev.mac,
             "last_seen": dev.last_seen,
-            "supports_live_calibration": dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104,
+            "supports_live_calibration": dev.model == MODEL_WSM02 and firmware_at_least(dev.firmware_version, 104),
             "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
             "last_sync_latency_ms": dev.last_sync_latency_ms,
             "firmware_version": dev.firmware_version,
