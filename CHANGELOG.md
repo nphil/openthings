@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **A mat that lost its Bluetooth login account can be repaired.** Offline analysis of the stock firmware explains the "no account" result of firmware 113 on the right mat: the mat deletes every Bluetooth login account whose id is not in the `accountids` the hub sends, and it keeps demanding a login while it has a user. The Bluetooth key change now explains the new "no user yet" outcome and points the 113 failures at firmware 114.
+
+### Firmware
+- **Test build `114`: account heal.** `113` plus the account of the mat's current user is written with the new key, and created when missing, so the mat's own cleanup keeps it. Other accounts are never edited; a mat with no user writes nothing. Tested offline against the real stock account getter, login check and cleanup code, not flashed. Builds 109 through 113 are byte-identical to before. The hardware-secret proof (B27) is planned as 115.
+
 ## 0.10.14
 
 ### Fixed
