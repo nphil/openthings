@@ -27,6 +27,9 @@
 - **Faster card refresh.** A refresh no longer recomputes a year of fused nights: the card gets the newest 14 nights with the current data and loads older ones separately (`get_sleep_history` with `skip`, only when `history_rev` changes). Fused nights are cached per revision and heavy work runs off the event loop. On a synthetic 365-night, two-mat dataset with detailed data a refresh went from about 2.6 s on the event loop to about 15 ms warm.
 - **Hydration is now a mass sensor in kg** (`Hydration mass`, device class weight). The old percent entity `{mac}_hydration` is removed from the registry on start; its statistics stay in the database under the old id.
 
+### Firmware
+- **Test build 117** (not flashed) keeps everything in 116 and fixes what its review found: a rollback never deletes or zero-fills the saved networks (a failed move demotes the new one, and a power cut at any write is recovered), Wi-Fi and re-key headers split across two reads are read, a report that failed to upload three times no longer blocks the next one, a failed radio request is reported as its own result (`radio_busy` on the card), and a completed request cannot be replayed after a reboot.
+
 ## 0.10.19
 
 Beta for testing on the reference bed: everything below is in; firmware 117 and the remaining card fixes follow in the next release.
@@ -91,7 +94,6 @@ Beta for testing on the reference bed: everything below is in; firmware 117 and 
 ### Firmware
 - **Test build 115** adds the encrypted Wi-Fi change with rollback and uses a device-derived key, not the live-stream key, to verify Wi-Fi and Bluetooth key changes.
 - **Test build 116** also checks the configured hub instead of a factory address during Bluetooth setup, verifies the saved network, and protects both kinds of move with rollback. A signed wake-up packet can bring the next check-in forward while the bed is empty. Neither build has been flashed or promoted to recommended.
-- **Test build 117** (not flashed) keeps everything in 116 and fixes what its review found: a rollback never deletes or zero-fills the saved networks (a failed move demotes the new one, and a power cut at any write is recovered), Wi-Fi and re-key headers split across two reads are read, a report that failed to upload three times no longer blocks the next one, a failed radio request is reported as its own result (`radio_busy` on the card), and a completed request cannot be replayed after a reboot.
 
 ### Fixed
 - **Change Wi-Fi** now distinguishes failure to look up the test address from failure to contact Home Assistant. It shows the mat's actual result code and no longer treats the test target as the mat's address.
