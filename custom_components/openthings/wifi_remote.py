@@ -98,7 +98,7 @@ OUTCOMES = {
     8: "hub_unreachable",
     9: "lost",
     10: "interrupted",
-    11: "radio_busy",  # firmware 118: the stock radio request failed, no join was tried
+    11: "radio_busy",  # firmware 119: the stock radio request failed, no join was tried
 }
 # Detail of `join_failed`: the stock Wi-Fi result code the mat saw on the new network.
 JOIN_DETAILS = {

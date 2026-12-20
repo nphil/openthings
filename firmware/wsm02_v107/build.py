@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 firmware variants 106 through 118 from stock v6201."""
+"""Build WSM02 firmware variants 106 through 119 from stock v6201."""
 
 import argparse
 import hashlib
@@ -191,7 +191,7 @@ def build(source, variant="109"):
     console-only code regions as holes (constants.HOLES_V115);
     "116": use the verified owner for the Bluetooth join test, protect both moves with a trial,
     suppress stock password prints and allow a signed check-in nudge;
-    "118": 116 with a header scanner that carries a split line over to the next TLS read, report slots that a new
+    "119": 116 with a header scanner that carries a split line over to the next TLS read, report slots that a new
     operation can take over, a Wi-Fi commit and rollback that work on the table already read and verified (never
     deleting a network, never zero-filling it), an explicit commit state, the radio request status and the last
     admin stamps kept in flash.
@@ -222,8 +222,8 @@ def build(source, variant="109"):
             v112 += ["-DYOW_V113", "-DYOW_V114", "-DYOW_V115"]
             if variant in C.V116:
                 v112.append("-DYOW_V116")
-            if variant == "118":
-                v112.append("-DYOW_V118")
+            if variant == "119":
+                v112.append("-DYOW_V119")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in holes],

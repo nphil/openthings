@@ -5,9 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef YOW_V118
-/* 118 carries a split response header line to the next TLS read (8 more bytes), so it has its own magic. */
-enum { Y101_MAGIC = 0x38313159u };       /* 'Y','1','1','8' */
+#ifdef YOW_V119
+/* 119 carries a split response header line to the next TLS read (8 more bytes), so it has its own magic. */
+enum { Y101_MAGIC = 0x39313159u };       /* 'Y','1','1','9' */
 #elif defined(YOW_V115)
 /* 115 grows the slot again (the staged Wi-Fi change), so it has its own magic. */
 enum { Y101_MAGIC = 0x35313159u };       /* 'Y','1','1','5' */
@@ -151,15 +151,21 @@ typedef struct {
     uint8_t wf_pad[2];
     uint8_t wf_buf[100];
 #endif
-#ifdef YOW_V118
-    /* v118: the response header scanner (tls_http_read.c) keeps the unfinished last line of a TLS read in a small
+#ifdef YOW_V119
+    /* v119: the response header scanner (tls_http_read.c) keeps the unfinished last line of a TLS read in a small
      * heap block (hc_buf, hc_len bytes) until the next read. hc_st: 0 = not inside a header block, 1 = inside
-     * one, 2 = inside one and skipping the rest of a line too long to keep. wf_pad[0] is set once the stored
-     * admin stamps (admin_v112.h) were loaded into wf_ts and rk_ts. */
+     * one, 2 = inside one and skipping the rest of a line too long to keep; hc_conn is the connection that
+     * response came from (kept whether or not a line is carried). wf_pad[0] is set once the stored admin stamps
+     * (admin_v112.h) were loaded into wf_ts and rk_ts. hc_fin: the outcome (V112_RK_* / V115_WF_* code) of a
+     * Wi-Fi trial that is decided but whose record is not yet erased, hc_stamp the correlation stamp of that
+     * request (trial record word 1): it is reported with that stamp once the erase is confirmed. */
     uint32_t hc_buf;
+    uint32_t hc_conn;
     uint8_t hc_len;
     uint8_t hc_st;
-    uint8_t hc_pad[2];
+    uint8_t hc_fin;
+    uint8_t hc_pad;
+    uint32_t hc_stamp;
 #endif
 } yow_state_t;
 
@@ -175,8 +181,8 @@ typedef struct {
     uint32_t checksum;
 } yow_calib_nv_t;
 
-#ifdef YOW_V118
-_Static_assert(sizeof(yow_state_t) == 0x154, "v118 uses the whole 340-byte slot");
+#ifdef YOW_V119
+_Static_assert(sizeof(yow_state_t) == 0x15C, "v119 uses the whole 348-byte slot");
 _Static_assert(offsetof(yow_state_t, rk_key) == 192, "v112 fields follow the v111 slot");
 #elif defined(YOW_V115)
 _Static_assert(sizeof(yow_state_t) == 0x14C, "v115 uses the whole 332-byte slot");
