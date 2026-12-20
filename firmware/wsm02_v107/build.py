@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 firmware variants 106 through 116 from stock v6201."""
+"""Build WSM02 firmware variants 106 through 117 from stock v6201."""
 
 import argparse
 import hashlib
@@ -190,7 +190,11 @@ def build(source, variant="109"):
     and checks the admin headers under a key it derives itself, with a state slot of 0x14C bytes and two more
     console-only code regions as holes (constants.HOLES_V115);
     "116": use the verified owner for the Bluetooth join test, protect both moves with a trial,
-    suppress stock password prints and allow a signed check-in nudge.
+    suppress stock password prints and allow a signed check-in nudge;
+    "117": 116 with a header scanner that carries a split line over to the next TLS read, report slots that a new
+    operation can take over, a Wi-Fi commit and rollback that work on the table already read and verified (never
+    deleting a network, never zero-filling it), an explicit commit state, the radio request status and the last
+    admin stamps kept in flash.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -216,8 +220,10 @@ def build(source, variant="109"):
             v112 += ["-DYOW_V113", "-DYOW_V114"]
         elif variant in C.V115:
             v112 += ["-DYOW_V113", "-DYOW_V114", "-DYOW_V115"]
-            if variant == "116":
+            if variant in C.V116:
                 v112.append("-DYOW_V116")
+            if variant == "117":
+                v112.append("-DYOW_V117")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in holes],
@@ -288,7 +294,7 @@ def build(source, variant="109"):
     patch(C.URL_HOOK_VA, thumb_bl(C.URL_HOOK_VA, url_wrapper_va))
     patch(C.URL_HOOK_POST_VA, bytes.fromhex(C.URL_HOOK_POST_NEW))
 
-    if variant == "116":
+    if variant in C.V116:
         # WPP 0x0103: use the same validated owner as /once, not default-bank item 2.
         # On validation failure owner_url_target returns an empty name (lwIP rejects it).
         checked_bytes(source, 0x2EA94, "0220eff71fff02aa234924481cf01af9")

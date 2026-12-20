@@ -70,13 +70,29 @@ static uint32_t yow_u32_parse(const uint8_t *s, uint32_t *pos, uint32_t len, uin
     return v;
 }
 
+#ifdef YOW_V117
+/* 117: scans the complete lines of buf and returns where the unfinished last line starts (len when none).
+ * *done is set when the blank line that ends the header block was seen. */
+static inline uint32_t yow_scan_yow_headers(const uint8_t *buf, uint32_t len, uint32_t *done) {
+#else
 static inline void yow_scan_yow_headers(const uint8_t *buf, uint32_t len) {
+#endif
     volatile yow_state_t *const st = YOW_STATE;
     uint32_t pos = 0;
     while (pos < len) {
-        if (pos + 1u < len && buf[pos] == '\r' && buf[pos + 1u] == '\n') break;
+        if (pos + 1u < len && buf[pos] == '\r' && buf[pos + 1u] == '\n') {
+#ifdef YOW_V117
+            *done = 1u;
+            return len;
+#else
+            break;
+#endif
+        }
         uint32_t line_end = pos;
         while (line_end < len && buf[line_end] != '\n') line_end++;
+#ifdef YOW_V117
+        if (line_end >= len) return pos;
+#endif
         uint32_t end = line_end;
         if (end > pos && buf[end - 1u] == '\r') end--;
         while (end > pos && (buf[end - 1u] == ' ' || buf[end - 1u] == '\t')) end--;
@@ -143,21 +159,93 @@ static inline void yow_scan_yow_headers(const uint8_t *buf, uint32_t len) {
 #endif
             }
         }
+#ifndef YOW_V117
         if (line_end >= len) break;
+#endif
         pos = line_end + 1u;
     }
+#ifdef YOW_V117
+    return len;
+#endif
 }
+
+#ifdef YOW_V117
+/* A response header block can arrive in several TLS reads, cut anywhere. The unfinished last line of a read is
+ * kept in a small heap block and put in front of the next read, so every X-Yow-* line is parsed whole. hc_st 0:
+ * between responses (a read starting with "HTTP/", or a shorter read that is the start of it, opens one); 1: inside
+ * the header block; 2: inside it, skipping the rest of a line too long to keep. The stock parser still gets every
+ * read as it came. */
+enum { CARRY_CAP = 255 };
+
+static inline void yow_v117_scan(volatile yow_state_t *st, uint8_t *scratch, uint32_t count) {
+    static const uint8_t tag[5] = {'H', 'T', 'T', 'P', '/'};
+    uint8_t *buf = scratch;
+    uint32_t len = count;
+    if (st->hc_st == 0u) {
+        for (uint32_t i = 0; i < 5u && i < len; i++) {
+            if (buf[i] != tag[i]) return;
+        }
+        st->hc_st = 1u;
+    }
+    uint8_t *held = (uint8_t *)st->hc_buf;
+    if (held != 0) {
+        uint32_t hl = st->hc_len;
+        buf = scratch - hl;
+        len += hl;
+        for (uint32_t i = 0; i < hl; i++) buf[i] = held[i];
+        FW_FREE(held);
+        st->hc_buf = 0u;
+        st->hc_len = 0u;
+    }
+    if (st->hc_st == 2u) {
+        uint32_t i = 0;
+        while (i < len && buf[i] != '\n') i++;
+        if (i >= len) return;
+        buf += i + 1u;
+        len -= i + 1u;
+        st->hc_st = 1u;
+    }
+    uint32_t done = 0;
+    uint32_t used = yow_scan_yow_headers(buf, len, &done);
+    if (done != 0u) {
+        st->hc_st = 0u;
+        return;
+    }
+    uint32_t rest = len - used;
+    if (rest == 0u) return;
+    uint8_t *keep = rest <= (uint32_t)CARRY_CAP ? (uint8_t *)FW_MALLOC(rest) : 0;
+    if (keep == 0) {
+        st->hc_st = 2u;
+        return;
+    }
+    for (uint32_t i = 0; i < rest; i++) keep[i] = buf[used + i];
+    st->hc_buf = (uint32_t)(uintptr_t)keep;
+    st->hc_len = (uint8_t)rest;
+}
+#endif
 
 HTTP_FN
 int v100_http_read_parse(void *const *connection_slot) {
+#ifdef YOW_V117
+    /* room in front of the read for the line carried over from the previous one */
+    uint8_t *raw = (uint8_t *)FW_MALLOC(STAGING_CAP + CARRY_CAP);
+    if (!raw) return -8;
+    uint8_t *scratch = raw + CARRY_CAP;
+#else
     uint8_t *scratch = (uint8_t *)FW_MALLOC(STAGING_CAP);
     if (!scratch) return -8;
+#endif
 
     int count = FW_TLS_READ(scratch);
     if (count >= 0) {
         if ((uint32_t)count > STAGING_CAP || !*connection_slot) {
             count = -8;
         } else {
+#ifdef YOW_V117
+            if (YOW_STATE->magic == Y101_MAGIC && count > 0) {
+                yow_v117_scan(YOW_STATE, scratch, (uint32_t)count);
+            }
+#else
             if (
                 YOW_STATE->magic == Y101_MAGIC
                 && count >= 12
@@ -169,11 +257,16 @@ int v100_http_read_parse(void *const *connection_slot) {
             ) {
                 yow_scan_yow_headers(scratch, (uint32_t)count);
             }
+#endif
             uint8_t *connection = (uint8_t *)*connection_slot;
             FW_HTTP_PARSE(connection + 0x250, connection + 0x270,
                           scratch, (uint32_t)count);
         }
     }
+#ifdef YOW_V117
+    FW_FREE(raw);
+#else
     FW_FREE(scratch);
+#endif
     return count;
 }
