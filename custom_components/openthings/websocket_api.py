@@ -30,10 +30,9 @@ from .ble_ota import (
     async_flash_firmware,
     async_probe_device,
     async_scan_wifi,
-    bluetooth_stack_versions,
     discover_ble_mats,
     gatt_seen,
-    read_bluez_version,
+    read_bluetooth_versions,
     scanner_kinds,
     setup_trail,
 )
@@ -824,7 +823,7 @@ async def ws_ble_flash_firmware(
     else:
         art, image = await async_find_local_firmware(hass, load_bytes=True)
         if art is None or image is None:
-            connection.send_error(msg["id"], "firmware_missing", "No local YOW firmware image found")
+            connection.send_error(msg["id"], "firmware_missing", "The recommended firmware could not be prepared")
             return
 
     try:
@@ -923,6 +922,7 @@ async def ws_onboarding_probe(
         vol.Optional("preferred_source", default=""): str,
         vol.Optional("owner_transport", default="https"): vol.In(["https", "http"]),
         vol.Optional("force_reflash", default=False): bool,
+        vol.Optional("use_custom_firmware", default=False): bool,
     }
 )
 @websocket_api.async_response
@@ -1055,9 +1055,9 @@ async def ws_support_report(
     names = {person["name"]: "[person]" for person in _list_ha_persons(hass)}
     names.update({area.name: "[room]" for area in ar.async_get(hass).async_list_areas()})
     names[hass.config.location_name] = "[home]"
-    bluez = await hass.async_add_executor_job(read_bluez_version)
+    versions, bluez = await hass.async_add_executor_job(read_bluetooth_versions)
     environment = {
-        "versions": bluetooth_stack_versions(),
+        "versions": versions,
         "bluez": bluez,
         "scanners": scanner_kinds(hass),
     }

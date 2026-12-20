@@ -31,7 +31,7 @@
 OpenThings runs Withings sleep mats fully locally in Home Assistant. A custom firmware makes the mat send its data to a small server inside your Home Assistant instead of the Withings cloud, and a dashboard card shows your nights. Setup, firmware updates and Wi-Fi changes all happen from the card.
 
 > [!WARNING]
-> **Experimental.** I am still testing and tweaking the custom firmware to make sure everything works reliably, so expect rough edges and changes between releases. Bug reports are appreciated: use **Copy report for GitHub** in the setup wizard (or Settings > Firmware > Report a problem), which collects versions and logs with private details removed, and paste it into a [new issue](https://github.com/nphil/openthings/issues/new/choose). The sleep mat comes first; scales and other Withings devices come later.
+> **Experimental.** I am still testing and tweaking the custom firmware to make sure everything works reliably, so expect rough edges and changes between releases. Bug reports are appreciated: use **Copy report for GitHub** in the setup wizard (or Settings > Firmware > Report a problem), which collects versions and logs with addresses, names and keys removed (log lines that would show when someone slept or was in bed are shown without times), and paste it into a [new issue](https://github.com/nphil/openthings/issues/new/choose). The sleep mat comes first; scales and other Withings devices come later.
 
 > [!IMPORTANT]
 > **Not a medical device.** The numbers OpenThings shows are not for diagnosing or treating anything. See [Not a medical device](#not-a-medical-device).
@@ -57,7 +57,7 @@ All screenshots come from the built-in demo with made-up sleepers, never from a 
 - **Sleep and presence.** Per mat: `In bed`, `Asleep` (confirmed after 10 minutes, the one to use in automations), `Likely asleep` (the mat's own decision, the minute it happens, firmware 105 and newer) and `Bed state` (away, awake in bed or asleep, from that mat's data only). Sleep stages, sleep onset and wake, Sleep and Recovery scores.
 - **Body signals.** Heart rate, breathing rate, HRV, snoring minutes, apnea-hypopnea index, AFib probability and mat pressure.
 - **Shared beds.** Two mats on one bed (left and right) with `Anyone in bed` and `Both in bed` sensors. When one mat picks up the partner (their heartbeat, snoring or movement), the hub notices and does not count it for the wrong person.
-- **Guided setup.** The card finds the mat over Bluetooth, prepares and installs the firmware, connects the mat to Wi-Fi and adds it to Home Assistant. It works with factory-reset mats and with mats still linked to a Withings account (with that mat's key). When a step fails it says why and what to do, and **Copy report for GitHub** collects what is needed for a bug report.
+- **Guided setup.** The card finds the mat over Bluetooth, prepares and installs the firmware, connects the mat to Wi-Fi and adds it to Home Assistant. It is built to work with factory-reset mats and with mats still linked to a Withings account (with that mat's key). When a step fails it says why and what to do, and **Copy report for GitHub** collects what is needed for a bug report.
 - **Updates and Wi-Fi from Home Assistant.** Each mat has a `Firmware` update entity, and Settings > Firmware > Change Wi-Fi moves a mat to another network. Both refuse while someone is in that bed.
 - **History.** Up to 365 nights per mat, with export and import. Earlier history can be imported from Home Assistant's Withings integration, from Recorder history, or from a Withings data export (`.zip`, `sleep.csv` or `.json`).
 - **Optional and experimental.** Detailed night data (the mat's stage confidence, snoring intensity and limb movements), a live heart and breathing view, and snoring clips. Snoring clips are off by default, follow the microphone switch and are kept for 7 days.
@@ -66,13 +66,13 @@ All screenshots come from the built-in demo with made-up sleepers, never from a 
 
 | Device | Status |
 | --- | --- |
-| Withings Sleep / Sleep Analyzer (`WSM02`, model 63, bootloader 6) | Supported and tested. Units come with one of two Bluetooth layouts; both work. |
+| Withings Sleep / Sleep Analyzer (`WSM02`, model 63, bootloader 6) | Supported and tested. Units come with one of two Bluetooth layouts; setup recognises both. A complete setup through a plain USB adapter on the Home Assistant host has not been independently confirmed on either layout. |
 | Withings Body+ (`WBS05`, model 5) and Thermo (`SCT01`, model 70) | Code is included but not yet tested on real hardware. |
 | Bootloader 8 revisions (for example newer `WBS05S`) | Not supported. |
 
 Which firmware builds are proven on a real mat: [Firmware Status](docs/ONBOARDING.md#firmware-status).
 
-**Bluetooth for setup.** An ESPHome Bluetooth proxy near the mat is the tested path. A Bluetooth adapter plugged into the Home Assistant host is supported but less tested; if setup stalls, use **Copy report for GitHub** and open an issue.
+**Bluetooth for setup.** An ESPHome Bluetooth proxy near the mat is the tested path. A Bluetooth adapter plugged into the Home Assistant host is detected and has time limits and a report, but it is not independently confirmed to complete a setup on every layout; if setup stalls, use **Copy report for GitHub** and open an issue.
 
 ## Requirements
 

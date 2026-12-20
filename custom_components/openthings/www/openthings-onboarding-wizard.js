@@ -1,7 +1,8 @@
 import { OT_BRAND } from "./openthings-brand.js?v=0.10.19";
 import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.10.19";
 
-// The server gives up on a first check after 90 s; wait a little longer than that for its answer.
+// The server ends a first check at 85 s from the click (waits, scan and cleanup included) and answers then;
+// wait a little longer than that for its answer.
 const PROBE_LIMIT_S = 100;
 
 const STAGE_INDEX = Object.freeze({
@@ -100,6 +101,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._firmwareReady = false;
     this._fwUploading = false;
     this._fwNotice = "";
+    this._customFw = null;
+    this._useCustomFw = false;
     this._includeAllBle = false;
 
     this._selectedAddr = "";
@@ -341,8 +344,9 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       if (!resp.ok || !res?.ok) {
         throw new Error(res?.error || `Upload failed (HTTP ${resp.status})`);
       }
-      this._fwNotice = `Uploaded ${res.filename} (v${res.version}, ${fmtBytes(res.size)})`;
+      this._fwNotice = `Uploaded ${res.filename} (v${res.version}, ${fmtBytes(res.size)}). It will be used for this setup.`;
       await this._discover();
+      this._useCustomFw = Boolean(this._customFw);
     } catch (err) {
       this._error = err?.message || "Firmware upload failed.";
     } finally {
@@ -408,6 +412,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       this._persons = res?.persons || [];
       this._firmwareReady = Boolean(res?.firmware_ready);
       this._firmwareInfo = res?.firmware || null;
+      this._customFw = res?.custom_firmware || null;
+      if (!this._customFw) this._useCustomFw = false;
 
       // Auto-select first unconfigured bed partner if shared mode wasn't explicit
       if (!this._prefillContext && this._beds.length > 0 && !this._form.partnerMac) {
@@ -441,6 +447,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     this._step = 1;
     this._loading = true;
     this._error = "";
+    this._probe = null; // an earlier attempt's answer must never be shown for this one
     const token = ++this._probeToken;
     const addr = this._selectedAddr;
     const stale = () => token !== this._probeToken || addr !== this._selectedAddr || !this._open;
@@ -481,7 +488,15 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       }
     } catch (err) {
       if (stale()) return;
-      this._error = err?.message || "The mat check failed.";
+      // A failed call is a failed check: Retry and Back are shown, never "Mat checked".
+      this._probe = {
+        ok: false,
+        needs_auth: false,
+        ble_address: addr,
+        error_code: "transport",
+        error: err?.message || "The mat check failed.",
+        action_hint: "Check again. If it keeps failing, copy the report below into an issue.",
+      };
       this._hass
         .callWS({ type: `${OT_BRAND.wsPrefix}/onboarding_cancel_probe`, ble_address: addr })
         .catch(() => {});
@@ -496,7 +511,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
 
   _probeElapsedText() {
     const s = Math.max(0, Math.round((Date.now() - this._probeStartedAt) / 1000));
-    return s < 8 ? "Connecting..." : `Still trying, ${s} s (it gives up after about 90 s)`;
+    return s < 8 ? "Connecting..." : `Still trying, ${s} s (it gives up after about 85 s)`;
   }
 
   async _startOnboarding(forceReflash = false) {
@@ -535,6 +550,7 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
         preferred_source: this._probe?.source || "",
         owner_transport: this._form.transport,
         force_reflash: forceReflash,
+        use_custom_firmware: Boolean(this._useCustomFw && this._customFw),
       });
       this._job = job;
       this._startPolling();
@@ -598,6 +614,9 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       el.addEventListener("click", () => this._openReport());
     });
     root.querySelector('[data-action="rescan"]')?.addEventListener("click", () => this._discover());
+    root.querySelector("#ot-fw-custom")?.addEventListener("change", (ev) => {
+      this._useCustomFw = Boolean(ev.target.checked);
+    });
     root.querySelector("#ot-fw-upload")?.addEventListener("change", (ev) => {
       const file = ev.target.files?.[0];
       if (file) this._uploadFirmwareFile(file);
@@ -846,7 +865,10 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
     const fwBadge = this._firmwareReady
       ? `<span class="ot-pill ot-ok">${svgIcon("check", 14)} Firmware ready</span>`
       : `<span class="ot-pill ot-warn">${svgIcon("warn", 14)} Firmware not prepared yet</span>`;
-    const fwUploadLabel = this._fwUploading ? "Uploading..." : this._firmwareReady ? "Replace firmware file" : "Choose firmware file";
+    const fwUploadLabel = this._fwUploading ? "Uploading..." : this._customFw ? "Replace my firmware file" : "Choose firmware file";
+    const customHtml = this._customFw
+      ? `<label class="ot-toggle-line"><input id="ot-fw-custom" type="checkbox" ${this._useCustomFw ? "checked" : ""} /><span>Use my file (${escHtml(this._customFw.filename)}, version ${escHtml(String(this._customFw.version))}) instead of the recommended firmware</span></label>`
+      : "";
 
     const listHtml = this._loading
       ? `<div class="ot-empty">${svgIcon("spin", 22)}<span>Looking for nearby sleep mats over Bluetooth...</span></div>`
@@ -901,7 +923,8 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       <details class="ot-details" ${this._fwUploading || this._fwNotice ? "open" : ""}>
         <summary>Advanced: use your own firmware file</summary>
         <div class="ot-details-body">
-          <p class="ot-muted-text">Not needed normally. A file chosen here is used instead of the automatic one, so only pick a file you built yourself.</p>
+          <p class="ot-muted-text">Not needed normally. Only a file you upload here and tick below replaces the recommended firmware; builds other updates prepared are never picked for you.</p>
+          ${customHtml}
           <label class="ot-btn ot-btn-secondary ot-upload-btn">
             ${svgIcon("upload", 15)} ${fwUploadLabel}
             <input id="ot-fw-upload" type="file" accept=".bin" ${this._fwUploading ? "disabled" : ""} />
@@ -926,13 +949,13 @@ export class OpenThingsOnboardingWizard extends HTMLElement {
       `;
     }
     const p = this._probe;
-    if (p && !p.ok) {
-      const needsAuth = Boolean(p.needs_auth);
+    if (!p || !p.ok) {
+      const needsAuth = Boolean(p?.needs_auth);
       return `
         <div class="ot-alert ${needsAuth ? "ot-alert-info" : "ot-alert-err"}">
           <div class="ot-alert-head">${svgIcon(needsAuth ? "bt" : "err", 20)} <strong>${escHtml(needsAuth ? "This mat is already linked to a Withings account" : "The mat check did not work")}</strong></div>
-          ${p.error_code === "auth_required" ? "" : `<p>${escHtml(p.error || "The mat did not answer.")}</p>`}
-          ${p.action_hint && !needsAuth ? `<p class="ot-muted-text">${escHtml(p.action_hint)}</p>` : ""}
+          ${p.error_code === "auth_required" ? "" : `<p>${escHtml(p?.error || "The mat did not answer.")}</p>`}
+          ${p?.action_hint && !needsAuth ? `<p class="ot-muted-text">${escHtml(p.action_hint)}</p>` : ""}
           ${
             needsAuth
               ? `<p class="ot-muted-text">Choose one way to continue:</p>

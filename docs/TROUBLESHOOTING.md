@@ -18,12 +18,12 @@ Private details are replaced before the text is shown: device and network addres
 
 ## Setup Stops at "Checking the Mat" or Says the Bluetooth Adapter Stalled (`ble_stalled`, `ble_adapter_refused`, `ble_adapter_error`)
 
-The mat was seen, but the Bluetooth adapter of the computer did not finish a step: turning on notifications, pairing, or reading the packet size. The wizard gives up after at most about 90 seconds, names the step, and drops the link; **Cancel** does the same sooner.
+The mat was seen, but the Bluetooth adapter of the computer did not finish a step: turning on notifications, pairing, or reading the packet size. The wizard gives up after about 85 seconds from the click (the wait for the mat, connecting, the Wi-Fi scan and the cleanup all come out of that), names the step that stalled, and drops the link; **Cancel** does the same sooner.
 
 - This is not a problem with the mat or its key. Resetting the mat does not help.
 - A plain USB adapter used by Home Assistant Container (local BlueZ) may not support the pairing this mat asks for. The tested way is an **ESPHome Bluetooth proxy** (`bluetooth_proxy: { active: true }`) within a few metres of the mat.
 - To keep the adapter: use a USB 2 port with an extension cable away from USB 3 devices and Wi-Fi dongles, restart Bluetooth on the host, then **Retry**.
-- Click **Copy report for GitHub**. The report lists every Bluetooth step with its time (also for a check that is still running), the adapter type, the bleak, bleak-retry-connector and habluetooth versions and the BlueZ version.
+- Click **Copy report for GitHub**. The report lists every Bluetooth step with its time (also for a check that is still running), the adapter type, the bleak, bleak-retry-connector and habluetooth versions and the BlueZ version when it can be read.
 - `ble_busy` means an earlier task for the same mat is still running; wait a minute.
 - If the Wi-Fi scan does not finish, the mat is still identified: type the network name, or **Check again**.
 
@@ -69,7 +69,7 @@ Open **Settings > Firmware > Change Wi-Fi** as an administrator, with both sides
 - **"Cannot reach Home Assistant from there"**: the mat joined but could not reach this Home Assistant from the new network (often a guest or isolated network). Pick the network Home Assistant is on.
 - **"Has not checked in for 3 minutes"**: the mat joined the new network but did not report. It may still be starting up and checks in by itself. If it never appears, copy the report and open an issue; as a last resort run the Setup Wizard again.
 
-The Wi-Fi password is only sent to the mat over Bluetooth. It is not logged, stored or included in the report.
+The Wi-Fi password goes to the mat over Bluetooth during setup, and over the encrypted check-in when you change the network of a mat that already runs firmware 115 or later. It is not logged, stored or included in the report.
 
 **What the mat itself reported.** Every Change Wi-Fi attempt logs the mat's own result of its test join as `Wi-Fi change for mat ...: mat reported wifi_rc=... dhcp_rc=... dns_rc=... ip=... probe_rc=... ws_rc=... http_status=... owner_updated=...` (no network name or password), and the card's job status carries the same fields as `mat_report`. Non-zero `wifi_rc` means the network or password was refused, `dhcp_rc` no address, and `dns_rc`/`probe_rc`/`ws_rc` a failed check of Home Assistant from the new network; `ip` is the address the mat got there. The lines are part of Copy report for GitHub.
 
@@ -80,7 +80,7 @@ The live view needs the mat to send data to Home Assistant on **UDP port 8446**.
 - **Different networks (a guest or IoT Wi-Fi, a separate VLAN)**: move the mat to Home Assistant's network with **Change Wi-Fi**, or allow UDP port 8446 from the mat to Home Assistant in the router or firewall.
 - **Same network**: something blocks that port, or the Wi-Fi keeps devices apart (client isolation or guest mode). Allow UDP 8446 or turn the isolation off for the mat.
 - **Mat powered off or not on Wi-Fi**: after the wait the view says the mat has not checked in; check that the mat has power and Wi-Fi.
-- **"Needs the encrypted port" (`needs_tls`)**: the mat checks in over plain HTTP (port 8085), and the live key is only ever sent over TLS, so the live view stays off for that mat. Home Assistant logs "checks in over plain HTTP" once for it. Nothing else is affected. Set the mat up to use the encrypted port (8445).
+- **"Needs the encrypted port" (`needs_tls`)**: the mat checks in over plain HTTP (port 8085), and the live key, a Wi-Fi change and a Bluetooth key change are only ever sent over TLS, so those stay off for that mat. Home Assistant logs "checks in over plain HTTP" once for it. Nothing else is affected. Set the mat up to use the encrypted port (8445).
 
 Normal sleep data uses the hub's HTTPS or HTTP port, which is why a mat on such a network still reports every night while only the live view stays empty.
 

@@ -180,7 +180,13 @@ def test_websocket_command_reports_on_the_mat_being_set_up(tmp_path: Path, monke
     monkeypatch.setattr(ws_mod, "_get_onboarding_manager", lambda _hass: manager)
     monkeypatch.setattr(ws_mod.ar, "async_get", lambda _hass: SimpleNamespace(async_list_areas=lambda: [SimpleNamespace(name="Attic")]))
     monkeypatch.setattr(ws_mod, "gatt_seen", lambda _addr: GATT)
-    monkeypatch.setattr(ws_mod, "read_bluez_version", lambda: "5.79")
+    calls: list[str] = []
+
+    def _versions() -> tuple[dict[str, str], str]:
+        calls.append("executor")  # one blocking read, run in the executor
+        return {"bleak": "1.0"}, "5.79"
+
+    monkeypatch.setattr(ws_mod, "read_bluetooth_versions", _versions)
     monkeypatch.setattr(ws_mod, "scanner_kinds", lambda _hass: {"local adapter": 1})
     REPORT_LOG.entries.clear()
     REPORT_LOG.entries.append((NOW, "WARNING", "onboarding", "Robin Hood of Castle could not be reached"))
@@ -198,6 +204,7 @@ def test_websocket_command_reports_on_the_mat_being_set_up(tmp_path: Path, monke
     assert sent[0]["issue_url"] == "https://github.com/nphil/openthings/issues/new?template=bug_report.yml"
     text = sent[0]["markdown"]
     assert "Error: `ble_timeout`" in text and "layout 2 of 2 known" in text
+    assert calls == ["executor"] and "5.79" in text and "bleak" in text
     assert "[person] of [home] could not be reached" in text
 
 
@@ -229,17 +236,27 @@ def test_report_shows_a_check_that_is_still_running_with_its_steps_and_no_secret
         assert private not in text
 
 
-def test_report_counts_snoring_clip_lines_without_their_times_and_dates_the_service_table(tmp_path: Path) -> None:
+def test_report_shows_recording_and_bed_occupancy_lines_without_any_time(tmp_path: Path) -> None:
+    import time as _time
+
     entries = [
         (NOW - 30, "INFO", "hub", "Snoring clip stored mac=aa:bb:cc:00:00:01 seconds=12"),
         (NOW - 20, "DEBUG", "hub", "snoring clip retention pass"),
+        (NOW - 15, "INFO", "hub", "Holding Wi-Fi OTA offer mac=aa:bb:cc:00:00:01 while the bed is occupied"),
+        (NOW - 12, "WARNING", "hub", "Snoring clip rejected mac=aa:bb:cc:00:00:01 bytes=900: too quiet"),
+        (NOW - 11, "WARNING", "hub", "Snoring clip rejected mac=aa:bb:cc:00:00:01 bytes=700: too quiet"),
         (NOW - 10, "WARNING", "hub", "Snoring clip retention pass failed"),
+        (NOW - 5, "WARNING", "hub", "Something else went wrong"),
     ]
     text = build_support_report(
         _hub(tmp_path), ha_version="2099.1.0", entries=entries, ble_address=NEW_BLE,
         gatt={**GATT, "seen_at": NOW - 600}, now=NOW,
     )
-    assert "Snoring clip stored" not in text and "retention pass\n" not in text
-    assert "retention pass failed" in text, "a warning is a problem report, not a sleep signal"
-    assert "2 snoring clip log lines left out" in text
+    stamp = lambda offset: _time.strftime("%m-%d %H:%M:%S", _time.gmtime(NOW - offset))  # noqa: E731
+    for offset in (30, 20, 15, 12, 11, 10):
+        assert stamp(offset) not in text, "a time next to such a line would show when someone slept"
+    assert "Snoring clip stored" not in text and "retention pass\n" not in text and "Holding Wi-Fi" not in text
+    assert "3 routine lines, 2 warning or error kinds" in text
+    assert "2 x WARNING hub: Snoring clip rejected" in text and "1 x WARNING hub: Snoring clip retention pass failed" in text
+    assert f"{stamp(5)} WARNING hub: Something else went wrong" in text, "ordinary warnings keep their time"
     assert "service table was read 10 min ago" in text

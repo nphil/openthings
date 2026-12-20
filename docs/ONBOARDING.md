@@ -15,7 +15,7 @@ Adding a sleep mat is done in the browser, from the OpenThings Sleep Card. No co
 1. **Reset the mat** (recommended): with the mat plugged in, hold the small reset hole on its side for **5 seconds** with a paperclip until the light blinks. A factory-new mat needs no reset. To keep an existing Withings pairing instead, see [Keeping the Withings Pairing](#keeping-the-withings-pairing).
 2. On the OpenThings Sleep Card click **+ Add Mat** (or the empty side of a bed). The setup wizard opens with five steps.
 3. **Find mat**: choose your mat from the list. Not listed? Click **Rescan**, and check that the mat is powered and close to the Bluetooth adapter or proxy.
-4. **Check mat**: OpenThings connects over Bluetooth and reads the mat's model and firmware. This takes up to half a minute. If the mat is still linked to a Withings account, the wizard says so and offers the reset (step 1) or the key.
+4. **Check mat**: OpenThings connects over Bluetooth and reads the mat's model and firmware. This usually takes a few seconds. If the mat or the Bluetooth adapter does not answer, the check ends by itself after 85 seconds and says which step stalled. If the mat is still linked to a Withings account, the wizard says so and offers the reset (step 1) or the key.
 5. **Bed and Wi-Fi**: name the mat, choose its bed (a bed of its own, or the left or right side of a bed that already has a mat), the person and the room, then pick your 2.4 GHz network and type its password. Click **Start setup**.
 6. **Install**: the wizard works through its checklist by itself: Bluetooth link, firmware prepared, firmware running on the mat, Wi-Fi set up, added to Home Assistant, first data received. Sending the firmware over Bluetooth is the long part. Keep the mat plugged in; there is nothing to do unless a message appears.
 7. **Done**: the mat is on the card and its entities exist. Sleep data appears after the first night.
@@ -24,7 +24,7 @@ Adding a sleep mat is done in the browser, from the OpenThings Sleep Card. No co
 
 - The wizard names what went wrong and what to do next. **Retry from where it stopped** keeps the steps that are finished: a firmware that is already on the mat is not sent again, and a Wi-Fi typo can be corrected in place.
 - **Copy report for GitHub** is on every step and next to every error. It shows a text with the versions, the mat's model and firmware, the step and error, the mat's Bluetooth services and the newest OpenThings log entries, with addresses, names and keys already removed. Click **Copy**, then **Open GitHub issue**, and paste it. Details: [Troubleshooting, Reporting a Problem](TROUBLESHOOTING.md#reporting-a-problem).
-- **Checking the mat** shows the seconds so far and a **Cancel** button. Closing the wizard cancels the check. The first check ends by itself after about 90 seconds; see [Troubleshooting](TROUBLESHOOTING.md) for a stalled adapter (a plain USB adapter, versus an ESPHome Bluetooth proxy, the tested way).
+- **Checking the mat** shows the seconds so far and a **Cancel** button. Closing the wizard cancels the check. The first check ends by itself after about 85 seconds (waiting, connecting and the Wi-Fi scan included); see [Troubleshooting](TROUBLESHOOTING.md) for a stalled adapter (a plain USB adapter, versus an ESPHome Bluetooth proxy, the tested way).
 - Common causes are listed in the [Troubleshooting Guide](TROUBLESHOOTING.md).
 
 ### Keeping the Withings Pairing
@@ -105,7 +105,7 @@ python3 firmware/wsm02_v105/build.py \
   --output /path/to/wsm02_yow_105.bin
 ```
 
-Give Home Assistant your own image under **Advanced: use your own firmware file** in the first step (**Find mat**) of the setup wizard (admin only; `POST /api/openthings/upload_firmware`, multipart field `file`), or copy it into `<ha_config>/openthings_firmware/`. A local image at or above the recommended version is used instead of the automatic one. To send a specific image to a mat that is already set up, call `openthings.stage_wifi_ota` with the mat's `mac`, `firmware_path` (a file name inside `openthings_firmware/` is enough) and its `sha256`; do it with the bed empty.
+Give Home Assistant your own image under **Advanced: use your own firmware file** in the first step (**Find mat**) of the setup wizard (admin only; `POST /api/openthings/upload_firmware`, multipart field `file`), or copy it into `<ha_config>/openthings_firmware/custom/`. The file must be a complete, intact WSM02 image with an OpenThings version number (100 to 999). It is used only when you tick **Use my file** in that section (uploading selects it). Builds that another mat's update left in `openthings_firmware/` are never picked for a new setup: the wizard always prepares the recommended build unless you chose your own file. To send a specific image to a mat that is already set up, call `openthings.stage_wifi_ota` with the mat's `mac`, `firmware_path` (a file name inside `openthings_firmware/` is enough) and its `sha256`; do it with the bed empty.
 
 You can also verify the patch against the included ARM Unicorn emulator suite (also needs `unicorn`):
 
