@@ -85,6 +85,10 @@ SLEEP_PUSH_MIN_FIRMWARE = 105
 # Firmware >= 112: the mat starts its Bluetooth window on one signed UDP packet (OTL1 op 6).
 BLE_UDP_WAKE_MIN_FIRMWARE = 112
 REKEY_MIN_FIRMWARE = 113  # 112 only writes the Bluetooth discovery key, not the account key
+# Firmware >= 115: the mat derives an admin key itself from its hardware secret and checks the proofs of
+# `X-Yow-Kl` and `X-Yow-Wifi` under it (`calibration.admin_key`), so a leaked live key proves nothing.
+ADMIN_KEY_MIN_FIRMWARE = 115
+WIFI_REMOTE_MIN_FIRMWARE = 115  # Wi-Fi change over the encrypted check-in (`wifi_remote.py`)
 ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
 AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
 BED_ENTRY_SETTLE_S = 120  # an asleep push this soon after getting into bed is ignored

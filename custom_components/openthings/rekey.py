@@ -3,7 +3,7 @@
 Why: some mats keep a Bluetooth key the hub does not hold (for example the original account
 pairing), so every Bluetooth login fails with WPP error -6. A mat on firmware 113 takes a new key
 from the authenticated TLS session's last reply in ``X-Yow-Kl`` with a SipHash proof under its
-live key. It writes both stock key records and verifies them before reporting the outcome in
+live key (firmware 115: under an admin key the mat derives itself, ``calibration.admin_key``). It writes both stock key records and verifies them before reporting the outcome in
 a signed upload (``YRKS``) at the next check-in. Firmware 114 writes the account of the mat's
 current user and creates it when the account table lost it; 113 only updated a sole existing one.
 
@@ -34,8 +34,9 @@ import struct
 import time
 from typing import Any
 
-from .calibration import derive_live_key, rekey_proof, siphash24
+from .calibration import admin_key, derive_live_key, rekey_proof, siphash24
 from .const import (
+    ADMIN_KEY_MIN_FIRMWARE,
     CONF_DEVICES,
     CONF_KL_SECRET,
     DOMAIN,
@@ -98,6 +99,13 @@ class RekeyError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def proof_key(dev: Any) -> bytes:
+    """The key the mat checks a proof under: its own admin key from firmware 115, the live key before."""
+    if dev.firmware_version is not None and int(dev.firmware_version) >= ADMIN_KEY_MIN_FIRMWARE:
+        return admin_key(dev.mac, dev.secret)
+    return derive_live_key(dev.mac, dev.secret)
 
 
 def _eligible(dev: Any) -> bool:
@@ -245,11 +253,14 @@ class RekeyManager:
     def header_for(self, dev: Any, live_key_delivered: bool) -> str | None:
         """The `X-Yow-Kl` value for the next response to this mat, or None.
 
-        Sent only on firmware 113 or newer, while a change is pending, only after the mat has been
-        given the live key (the proof is checked under it), and at most once per `OFFER_INTERVAL_S`.
+        Sent only on firmware 113 or newer, while a change is pending, at most once per
+        `OFFER_INTERVAL_S`. Firmware 113 and 114 check the proof under the live key, so it is sent
+        only after the mat has been given that key; firmware 115 derives its own admin key.
         """
         rec = self._pending.get(dev.mac)
-        if rec is None or rec["state"] != PENDING or not live_key_delivered or not _eligible(dev):
+        if rec is None or rec["state"] != PENDING or not _eligible(dev):
+            return None
+        if not live_key_delivered and int(dev.firmware_version) < ADMIN_KEY_MIN_FIRMWARE:
             return None
         now = time.time()
         if now - float(rec.get("offered_at", 0.0)) < OFFER_INTERVAL_S:
@@ -266,7 +277,7 @@ class RekeyManager:
             return None
         rec["offered_at"] = now
         rec["unanswered"] = int(rec.get("unanswered", 0)) + 1
-        live = derive_live_key(dev.mac, dev.secret)
+        live = proof_key(dev)
         if not live:
             return None
         # A newer time stamp every time: the mat ignores a proof that is not newer than the last.
@@ -283,9 +294,12 @@ class RekeyManager:
         if len(body) != REPORT_LEN or body[:4] != REPORT_MAGIC or body[4] != 1:
             _LOGGER.warning("Bluetooth key report from mat=%s dropped (unknown format)", dev.mac)
             return
-        live = derive_live_key(dev.mac, dev.secret)
-        want = struct.pack("<Q", siphash24(live, body[:12])) if live else b""
-        if not want or not hmac.compare_digest(want, body[12:]):
+        # An admin-key tag is valid from any firmware (only a 115 mat can make one); a live-key tag
+        # only from a mat the hub knows to be older than 115, so a leaked live key cannot forge a report.
+        keys = [admin_key(dev.mac, dev.secret)]
+        if dev.firmware_version is None or int(dev.firmware_version) < ADMIN_KEY_MIN_FIRMWARE:
+            keys.append(derive_live_key(dev.mac, dev.secret))
+        if not any(k and hmac.compare_digest(struct.pack("<Q", siphash24(k, body[:12])), body[12:]) for k in keys):
             _LOGGER.warning("Bluetooth key report from mat=%s dropped (not signed by this mat)", dev.mac)
             return
         outcome = body[5]

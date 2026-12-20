@@ -592,6 +592,17 @@ V101_FN int yow_wifim_cleanup(int sync_rc) {
             return 3;
         }
     }
+#ifdef YOW_V115
+    if (cmd == 0u && yow_v115_cleanup(sync_rc) != 0) {
+        /* Wi-Fi was left for the change and released: the stock cold retry runs the sync again, on the new
+         * network if it was saved and on the old one if not. */
+        st->mic_tail_blocks = 20u;
+        st->used_standby = 0;
+        st->standby_retried = 0;
+        SESSION_TS_VAR = 0;
+        return 1;
+    }
+#endif
 
     uint32_t now = CALL_SYS_NOW();
     uint8_t keep_live = (

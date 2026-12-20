@@ -84,6 +84,22 @@ def derive_live_key(mac: str, secret: str) -> bytes:
     return digest[:16]
 
 
+def admin_key(mac: str, secret: str) -> bytes:
+    """The 16-byte admin key of a mat (firmware 115 and newer), checked by the mat itself.
+
+    ``sha256("ot-adm1:" + mac + ":" + secret)[:16]`` with the MAC in lowercase colon form and the
+    secret stripped, a different label than the live key so one never proves the other. The mat
+    builds the same value from its own MAC and device secret in flash (`admin_v112.h`), so it
+    does not depend on any key the hub sent it. It signs the Bluetooth-key and Wi-Fi change
+    proofs and the mat's reports.
+    """
+    sec = str(secret or "").strip()
+    norm = normalize_mac(mac)
+    if not sec or not norm:
+        return b""
+    return hashlib.sha256(f"ot-adm1:{norm}:{sec}".encode("utf-8")).digest()[:16]
+
+
 def rekey_proof(live_key: bytes, ts: int, kl_secret: str) -> str:
     """The `X-Yow-Kl` header value (56 hex characters) that tells a mat to take a new Bluetooth key.
 

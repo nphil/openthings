@@ -440,7 +440,66 @@ CLIP_FN int yow_clip_body(uint8_t *dst, uint32_t max, void *ctx) {
     return (int)n;
 }
 
-#ifdef YOW_V112
+#ifdef YOW_V115
+/* 115: both outcome reports (YRKS re-key, YWFS Wi-Fi change) are signed with the admin key the mat derives
+ * itself (admin_v112.h), not the live key. 'YWFS': 'YWFS', 1, outcome, stock join code, DHCP code, u32 time of
+ * the proof it answers, u64 SipHash-2-4 tag over the first 12 bytes. Same uploader, same try limit as YRKS. */
+CLIP_FN int yow_v112_body(uint8_t *dst, uint32_t max, void *ctx) {
+    v112_report_t *r = (v112_report_t *)ctx;
+    uint32_t n = (uint32_t)V112_REPORT_BYTES - r->sent;
+    if (n > max) {
+        n = max;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        dst[i] = r->body[r->sent + i];
+    }
+    r->sent += n;
+    return (int)n;
+}
+
+CLIP_FN static void v115_send(volatile yow_state_t *st, uint8_t wifi) {
+    uint8_t rep = wifi ? st->wf_rep : st->rk_rep;
+    uint8_t tries = wifi ? st->wf_tries : st->rk_tries;
+    if (rep == 0u || tries >= V112_REPORT_TRIES) {
+        return;
+    }
+    uint8_t key[16];
+    if (v115_adm_key(key) != 0) {
+        return;
+    }
+    v112_report_t *r = (v112_report_t *)CALL_MALLOC(sizeof(v112_report_t));
+    if (r == 0) {
+        return;
+    }
+    r->body[0] = 'Y';
+    r->body[1] = wifi ? 'W' : 'R';
+    r->body[2] = wifi ? 'F' : 'K';
+    r->body[3] = 'S';
+    r->body[4] = 1u;
+    r->body[5] = rep;
+    r->body[6] = wifi ? st->wf_d0 : 0u;
+    r->body[7] = wifi ? st->wf_d1 : 0u;
+    v104_wr_u32(r->body + 8, wifi ? st->wf_rts : st->rk_ts);
+    v104_wr_u64(r->body + 12, v104_siphash24(key, r->body, 12u));
+    r->sent = 0u;
+    r->resp[0] = 0u;
+    if (wifi) {
+        st->wf_tries++;
+    } else {
+        st->rk_tries++;
+    }
+    int32_t status = -1;
+    int rc = CALL_POST_BIN(CLIP_UPLOAD_TYPE, r->resp, yow_v112_body, r);
+    if (rc == 0 && CALL_PARSE(r->resp, &status) == 0 && status == 0) {
+        if (wifi) {
+            st->wf_rep = 0u;
+        } else {
+            st->rk_rep = 0u;
+        }
+    }
+    CALL_FREE(r);
+}
+#elif defined(YOW_V112)
 CLIP_FN int yow_v112_body(uint8_t *dst, uint32_t max, void *ctx) {
     v112_report_t *r = (v112_report_t *)ctx;
     uint32_t n = (uint32_t)V112_REPORT_BYTES - r->sent;
@@ -500,7 +559,12 @@ CLIP_FN void yow_clip_sync(void) {
     clip_load_nv(st);
     yow_clip_flush();
 #ifdef YOW_V112
+#ifdef YOW_V115
+    v115_send(st, 0u);
+    v115_send(st, 1u);
+#else
     v112_report(st);
+#endif
 #endif
     clip_t *c = (clip_t *)st->clip_buf;
     if (c == 0 || c->state != ST_READY) {
