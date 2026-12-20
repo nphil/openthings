@@ -44,6 +44,10 @@ START_NOTIFY_TIMEOUT_S = 15.0  # turning on notifications
 PAIR_TIMEOUT_S = 30.0  # pairing, which may wait for an answer nobody gives
 CONNECT_BUDGET_S = 55.0  # connect, notifications, probe, login and Wi-Fi scan, after the advert wait
 FIRST_CHECK_WAIT_S = 35  # how long the first check waits for the mat's advertisement
+FIRST_CHECK_DEADLINE_S = 85.0  # the whole first check, from the user's click (waits, lock, scan and cleanup included)
+TEARDOWN_RESERVE_S = 10.0  # kept back at the end for notification shutdown and disconnect
+SCAN_SLICE_S = 20.0  # most of the first check's time the optional Wi-Fi scan may take
+MIN_SCAN_S = 5.0  # less than this is left: skip the scan, the name can be typed
 LOCK_WAIT_S = 30.0  # how long a new task waits for an earlier one on the same mat
 MTU_TIMEOUT_S = 5.0
 
@@ -218,20 +222,26 @@ TRAIL_MATS = 8  # mats remembered
 _TRAILS: dict[str, dict[str, Any]] = {}
 
 
-def trail_note(address: str, text: str, *, reset: bool = False) -> None:
-    """Record one setup step for a mat; `reset` starts a new attempt (the old steps are dropped)."""
+def trail_note(address: str, text: str, *, reset: bool = False, active: bool = True) -> None:
+    """Record one setup step for a mat; `reset` starts a new attempt (the old steps are dropped).
+
+    `active=False` marks a lifecycle or cleanup entry (giving up, releasing the link, a failed
+    attempt): it is shown in the trail but never named as the step that stalled.
+    """
     key = address.strip().upper()
     now = time.monotonic()
     trail = _TRAILS.get(key)
     if trail is None or reset:
         _TRAILS.pop(key, None)
-        trail = {"started": now, "steps": deque(maxlen=TRAIL_KEEP), "running": True, "ended": 0.0}
+        trail = {"started": now, "steps": deque(maxlen=TRAIL_KEEP), "running": True, "ended": 0.0, "active": ""}
         _TRAILS[key] = trail
         while len(_TRAILS) > TRAIL_MATS:
             del _TRAILS[next(iter(_TRAILS))]
     if reset:
         trail["running"] = True
     trail["steps"].append((now - trail["started"], text))
+    if active:
+        trail["active"] = text
 
 
 def trail_end(address: str) -> None:
@@ -240,6 +250,12 @@ def trail_end(address: str) -> None:
     if trail is not None:
         trail["running"] = False
         trail["ended"] = time.monotonic()
+
+
+def active_trail_step(address: str) -> str:
+    """The newest step that was really being worked on (not cleanup), for naming what stalled."""
+    trail = _TRAILS.get(address.strip().upper())
+    return str(trail.get("active") or "") if trail else ""
 
 
 def setup_trail(address: str) -> dict[str, Any] | None:
@@ -267,7 +283,7 @@ def _package_version(name: str) -> str:
 
 
 def bluetooth_stack_versions() -> dict[str, str]:
-    """Versions of the Bluetooth libraries Home Assistant uses (cheap, no I/O beyond metadata)."""
+    """Versions of the Bluetooth libraries Home Assistant uses (reads package metadata: blocking)."""
     return {name: _package_version(name) for name in ("bleak", "bleak-retry-connector", "habluetooth")}
 
 
@@ -285,6 +301,11 @@ def read_bluez_version() -> str:
     except (OSError, subprocess.SubprocessError):
         return "not readable here"
     return out.removeprefix("bluetoothctl:").strip() or "not readable here"
+
+
+def read_bluetooth_versions() -> tuple[dict[str, str], str]:
+    """Library versions and the BlueZ version in one blocking call (run it in one executor job)."""
+    return bluetooth_stack_versions(), read_bluez_version()
 
 
 def _scanner_kind(scanner: Any) -> str:
@@ -1165,46 +1186,114 @@ async def _ensure_mtu(client: Any) -> int:
     return int(_mtu_of(client) or mtu)
 
 
+TEARDOWN_STOP_NOTIFY_S = 2.0
+TEARDOWN_CLEAR_CACHE_S = 4.0
+TEARDOWN_DISCONNECT_S = 4.0
+# One cleanup task per connected client, by mat address: {address: {id(client): task}}.
+_TEARDOWNS: dict[str, dict[int, asyncio.Task[None]]] = {}
+
+
 async def _release_client(client: Any, char_uuid: str, subscribed: bool, *, clear_cache: bool = False) -> None:
     """Turn notifications off and drop the link; every step is time-limited and never raises."""
     if client is None:
         return
     if subscribed and char_uuid:
         try:
-            await asyncio.wait_for(client.stop_notify(char_uuid), timeout=2.0)
+            await asyncio.wait_for(client.stop_notify(char_uuid), timeout=TEARDOWN_STOP_NOTIFY_S)
         except Exception:  # noqa: BLE001
             pass
-    if client.is_connected:
+    if getattr(client, "is_connected", False):
         if clear_cache:
             # A proxy can hand back an old service list: forget it, so the next
             # attempt reads the mat's services again.
             try:
-                await asyncio.wait_for(client.clear_cache(), timeout=4.0)
+                await asyncio.wait_for(client.clear_cache(), timeout=TEARDOWN_CLEAR_CACHE_S)
             except Exception:  # noqa: BLE001
                 pass
         try:
-            await asyncio.wait_for(client.disconnect(), timeout=4.0)
+            await asyncio.wait_for(client.disconnect(), timeout=TEARDOWN_DISCONNECT_S)
         except Exception:  # noqa: BLE001
             pass
 
 
+async def _teardown_client(
+    address: str, client: Any, char_uuid: str, subscribed: bool, *, clear_cache: bool = False
+) -> None:
+    """The one cleanup of a connected client: bounded, and finished even if the caller is cancelled again.
+
+    The first caller starts the cleanup as its own task; any later caller (a retry, shutdown,
+    the `finally` of the same operation) joins that task instead of starting or interrupting
+    another. Cancelling a caller never cancels the cleanup, so the link is down before the
+    mat's lock is handed on. The cleanup is bounded (about 10 s) by its per-step limits.
+    """
+    if client is None:
+        return
+    key = address.strip().upper()
+    tasks = _TEARDOWNS.setdefault(key, {})
+    task = tasks.get(id(client))
+    if task is None:
+        if not getattr(client, "is_connected", False) and not subscribed:
+            return
+        task = asyncio.ensure_future(_release_client(client, char_uuid, subscribed, clear_cache=clear_cache))
+        tasks[id(client)] = task
+
+        def _forget(_t: asyncio.Future[None], _key: str = key, _cid: int = id(client)) -> None:
+            group = _TEARDOWNS.get(_key)
+            if group is not None:
+                group.pop(_cid, None)
+                if not group:
+                    _TEARDOWNS.pop(_key, None)
+
+        task.add_done_callback(_forget)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done() and task.cancelled():
+                break
+            cancelled = True  # keep waiting: the link must be down first
+        except Exception:  # noqa: BLE001
+            break
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _drain_teardowns(address: str) -> None:
+    """Wait for every cleanup of this mat's clients (never interrupted), before its lock is released."""
+    cancelled = False
+    while True:
+        pending = [t for t in _TEARDOWNS.get(address.strip().upper(), {}).values() if not t.done()]
+        if not pending:
+            break
+        try:
+            await asyncio.shield(asyncio.wait(pending))
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 @asynccontextmanager
-async def _ble_session(address: str) -> AsyncIterator[None]:
+async def _ble_session(address: str, wait_s: float = LOCK_WAIT_S) -> AsyncIterator[None]:
     """The per-mat lock, with a limit on the wait, so an earlier stuck task is reported, not queued behind."""
     lock = _get_ble_lock(address)
     try:
-        await asyncio.wait_for(lock.acquire(), timeout=LOCK_WAIT_S)
+        await asyncio.wait_for(lock.acquire(), timeout=max(0.1, min(wait_s, LOCK_WAIT_S)))
     except TimeoutError as err:
         raise BleBusyError(address) from err
     try:
         yield
     finally:
-        lock.release()
+        try:
+            await _drain_teardowns(address)  # the previous link is down before the next task may start
+        finally:
+            lock.release()
 
 
 def _last_trail_step(address: str) -> str:
-    trail = setup_trail(address)
-    return trail["steps"][-1]["text"] if trail and trail["steps"] else "before the first step"
+    """The step that was being worked on when time ran out, never a cleanup entry."""
+    return active_trail_step(address) or "before the first step"
 
 
 @asynccontextmanager
@@ -1220,7 +1309,7 @@ async def _overall_deadline(address: str, seconds: float) -> AsyncIterator[None]
     except TimeoutError as err:
         if cm.expired():
             step = _last_trail_step(address)
-            trail_note(address, f"gave up after {seconds:.0f} s; last step: {step}")
+            trail_note(address, f"gave up after {seconds:.0f} s; last step: {step}", active=False)
             raise BleSetupTimeoutError(seconds, step) from err
         raise
 
@@ -1259,25 +1348,32 @@ async def _connect_and_auth(
             )
         else:
             try:
-                ble_dev, adv_dict = await _wait_for_ble_device(
-                    hass,
-                    addr,
-                    12 if failed_sources else 25,
-                    "",
-                    min_seen_time=min_seen,
-                    exclude_sources=failed_sources or None,
-                )
+                try:
+                    ble_dev, adv_dict = await _wait_for_ble_device(
+                        hass,
+                        addr,
+                        12 if failed_sources else 25,
+                        "",
+                        min_seen_time=min_seen,
+                        exclude_sources=failed_sources or None,
+                    )
+                except TimeoutError:
+                    if not failed_sources:
+                        raise
+                    ble_dev, adv_dict = await _wait_for_ble_device(
+                        hass,
+                        addr,
+                        13,
+                        "",
+                        min_seen_time=min_seen,
+                        exclude_sources=None,
+                    )
             except TimeoutError:
-                if not failed_sources:
-                    raise
-                ble_dev, adv_dict = await _wait_for_ble_device(
-                    hass,
-                    addr,
-                    13,
-                    "",
-                    min_seen_time=min_seen,
-                    exclude_sources=None,
-                )
+                # No second advertisement: the first attempt's adapter error says more than "not seen".
+                if last_err is not None and (is_bt_layer_error(last_err) or isinstance(last_err, BleChannelNotFoundError)):
+                    trail_note(addr, "no new advertisement for the second attempt; reporting the first failure", active=False)
+                    raise last_err
+                raise
         kind = adapter_kind(hass, str(adv_dict.get("source") or ""))
         _LOGGER.info(
             "BLE connecting %s via source=%s rssi=%s (attempt %d)",
@@ -1476,8 +1572,8 @@ async def _connect_and_auth(
             return client, stream, adv_dict, probe_reply
         except asyncio.CancelledError:
             # Cancel, timeout of a wider deadline or Home Assistant stopping: never leave the mat linked.
-            trail_note(addr, "cancelled, releasing the Bluetooth link")
-            await _release_client(client, char_uuid, subscribed)
+            trail_note(addr, "cancelled, releasing the Bluetooth link", active=False)
+            await _teardown_client(addr, client, char_uuid, subscribed)
             raise
         except Exception as err:  # noqa: BLE001
             if is_wpp_auth_rejected(err):
@@ -1491,11 +1587,13 @@ async def _connect_and_auth(
                 addr,
                 err,
             )
-            trail_note(addr, f"attempt {attempt} failed: {type(err).__name__}: {str(err)[:160]}")
+            trail_note(addr, f"attempt {attempt} failed: {type(err).__name__}: {str(err)[:160]}", active=False)
             if src:
                 failed_sources.add(str(src).upper())
             min_seen = max(min_seen, time.monotonic() - 1.0)
-            await _release_client(client, char_uuid, subscribed, clear_cache=isinstance(err, BleChannelNotFoundError))
+            await _teardown_client(
+                addr, client, char_uuid, subscribed, clear_cache=isinstance(err, BleChannelNotFoundError)
+            )
             if isinstance(err, BleAuthRejectedError):
                 # Eligible mats can take a new key over their encrypted check-in.
                 note_auth_rejected(hass, addr, clean_secret)
@@ -1521,19 +1619,15 @@ async def async_wait_device_disconnect(
     return not getattr(client, "is_connected", False), round(time.monotonic() - t0, 2)
 
 
-async def async_safe_teardown(client: Any) -> None:
-    """Close notifications/connection only if still connected."""
-    if client is None or not getattr(client, "is_connected", False):
+async def async_safe_teardown(client: Any, address: str = "") -> None:
+    """Close notifications and the connection of a client that is still connected (one shared cleanup)."""
+    if client is None:
         return
     try:
-        await asyncio.wait_for(client.stop_notify(resolve_wpp_char(client)), timeout=3.0)
+        char_uuid = resolve_wpp_char(client)
     except Exception:  # noqa: BLE001
-        pass
-    if getattr(client, "is_connected", False):
-        try:
-            await asyncio.wait_for(client.disconnect(), timeout=5.0)
-        except Exception:  # noqa: BLE001
-            pass
+        char_uuid = ""
+    await _teardown_client(address, client, char_uuid, bool(char_uuid))
 
 
 async def async_probe_device(
@@ -1571,7 +1665,7 @@ async def async_probe_device(
                     "rssi": adv.get("rssi"),
                 }
         finally:
-            await async_safe_teardown(client)
+            await async_safe_teardown(client, addr)
             trail_end(addr)
 
 
@@ -1585,19 +1679,24 @@ async def async_probe_for_onboarding(
     wait_seconds: int = FIRST_CHECK_WAIT_S,
     preferred_source: str = "",
     scan_wifi: bool = True,
-    deadline_s: float | None = None,
+    deadline_at: float | None = None,
 ) -> dict[str, Any]:
     """Server-side probe capturing factory secret + optional Wi-Fi scan for onboarding.
 
-    The whole check, the Wi-Fi scan included, has one deadline (the advertisement wait plus
-    `CONNECT_BUDGET_S`, 90 s for the first check), so it cannot hold the mat's lock forever.
-    Cancelling it, or hitting the deadline, always releases the Bluetooth link.
+    The whole check has one absolute deadline (`deadline_at`, a `time.monotonic()` value; default:
+    `FIRST_CHECK_DEADLINE_S` from now) that covers the wait for the mat's lock, the advertisement
+    wait, connecting, logging in, the optional Wi-Fi scan and the cleanup. The last
+    `TEARDOWN_RESERVE_S` are kept for the cleanup; the scan gets at most `SCAN_SLICE_S` of what is
+    left and is skipped (the name can be typed) when too little is left. A scan that runs out of
+    time never throws away the identification. Cancelling, or hitting the deadline, releases the link.
     """
     addr = address.strip().upper()
-    limit = float(deadline_s) if deadline_s is not None else wait_seconds + CONNECT_BUDGET_S
-    async with _ble_session(addr):
+    if deadline_at is None:
+        deadline_at = time.monotonic() + FIRST_CHECK_DEADLINE_S
+    async with _ble_session(addr, deadline_at - time.monotonic() - TEARDOWN_RESERVE_S):
         client = None
         trail_note(addr, "probe started", reset=True)
+        limit = max(0.1, deadline_at - time.monotonic() - TEARDOWN_RESERVE_S)
         try:
             async with _overall_deadline(addr, limit):
                 client, stream, adv, probe = await _connect_and_auth(
@@ -1612,17 +1711,24 @@ async def async_probe_for_onboarding(
                 wifi_scan: dict[str, Any] = {"current_ssid": "", "networks": []}
                 scan_warning = ""
                 if scan_wifi:
-                    trail_note(addr, "scanning for Wi-Fi networks")
-                    try:
-                        wifi_scan = await scan_wifi_on_stream(stream)
-                    except Exception as scan_err:  # noqa: BLE001
-                        # The mat is identified; a scan that never ended must not throw that away.
-                        _LOGGER.warning("Wi-Fi scan on %s did not finish: %s", addr, scan_err)
-                        trail_note(addr, f"Wi-Fi scan did not finish ({type(scan_err).__name__})")
-                        scan_warning = (
-                            "The mat did not finish listing Wi-Fi networks. Type the network name yourself, "
-                            "or check again to scan once more."
-                        )
+                    scan_budget = min(SCAN_SLICE_S, deadline_at - TEARDOWN_RESERVE_S - time.monotonic())
+                    scan_warning = (
+                        "The mat did not finish listing Wi-Fi networks. Type the network name yourself, "
+                        "or check again to scan once more."
+                    )
+                    if scan_budget < MIN_SCAN_S:
+                        trail_note(addr, "no time left for a Wi-Fi scan", active=False)
+                    else:
+                        trail_note(addr, "scanning for Wi-Fi networks")
+                        try:
+                            # The scan has its own time slice: running out of it must keep the identification.
+                            wifi_scan = await asyncio.wait_for(
+                                scan_wifi_on_stream(stream, timeout=scan_budget), timeout=scan_budget + 1.0
+                            )
+                            scan_warning = ""
+                        except Exception as scan_err:  # noqa: BLE001
+                            _LOGGER.warning("Wi-Fi scan on %s did not finish: %s", addr, scan_err)
+                            trail_note(addr, f"Wi-Fi scan did not finish ({type(scan_err).__name__})", active=False)
                 trail_note(addr, "probe finished")
                 return {
                     "ok": True,
@@ -1644,7 +1750,7 @@ async def async_probe_for_onboarding(
                     "scan_warning": scan_warning,
                 }
         finally:
-            await async_safe_teardown(client)
+            await async_safe_teardown(client, addr)
             trail_end(addr)
 
 
@@ -1804,7 +1910,7 @@ async def async_configure_target(
                 disconnected = await reboot_on_stream(stream, client, reboot_delay)
                 return {**base, "reboot_sent": True, "device_disconnected": disconnected}
         finally:
-            await async_safe_teardown(client)
+            await async_safe_teardown(client, addr)
             trail_end(addr)
 
 
@@ -1976,7 +2082,7 @@ async def async_flash_firmware(
             res["sha256"] = actual_sha
             return res
         finally:
-            await async_safe_teardown(client)
+            await async_safe_teardown(client, addr)
             trail_end(addr)
 
 
@@ -2135,8 +2241,9 @@ def decode_wifi_connect_reply(tlvs: list[dict[str, Any]]) -> dict[str, Any]:
 async def scan_wifi_on_stream(stream: WppStream, *, timeout: float = 25.0) -> dict[str, Any]:
     """Read saved SSID (0x0104) and scan visible 2.4 GHz networks (0x0102)."""
     current_ssid = ""
+    deadline = time.monotonic() + timeout  # one clock for the saved-name read and the scan
     try:
-        fr_cfg = await stream.request(0x0104, timeout=5.0)
+        fr_cfg = await stream.request(0x0104, timeout=max(0.5, min(5.0, timeout / 3)))
         tlv_cfg = next((t for t in fr_cfg["tlvs"] if t["type"] == 0x0104), None)
         if tlv_cfg is not None:
             current_ssid = decode_saved_wifi_tlv(bytes.fromhex(tlv_cfg["hex"]))
@@ -2144,7 +2251,6 @@ async def scan_wifi_on_stream(stream: WppStream, *, timeout: float = 25.0) -> di
         pass
 
     await stream.send(0x0102, tlv_encode(0x0102, b"\x00"))
-    deadline = time.monotonic() + timeout
     best_by_ssid: dict[str, dict[str, Any]] = {}
     while True:
         remaining = deadline - time.monotonic()
@@ -2274,7 +2380,7 @@ async def async_change_wifi(
             res["mac"] = normalize_mac(probe.get("mac") or "")
             return res
         finally:
-            await async_safe_teardown(client)
+            await async_safe_teardown(client, addr)
             trail_end(addr)
 
 
@@ -2368,7 +2474,7 @@ async def async_provision_v103_on_ble(
                 "device_disconnected": disconnected,
             }
         finally:
-            await async_safe_teardown(client)
+            await async_safe_teardown(client, addr)
             trail_end(addr)
 
 
@@ -2408,7 +2514,7 @@ async def async_scan_wifi(
             res["mac"] = normalize_mac(probe.get("mac") or "")
             return res
         finally:
-            await async_safe_teardown(client)
+            await async_safe_teardown(client, addr)
             trail_end(addr)
 
 
@@ -2448,5 +2554,5 @@ async def async_configure_wifi(
             res["mac"] = normalize_mac(probe.get("mac") or "")
             return res
         finally:
-            await async_safe_teardown(client)
+            await async_safe_teardown(client, addr)
             trail_end(addr)

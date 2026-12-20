@@ -427,7 +427,7 @@ def _fake_ble(monkeypatch: pytest.MonkeyPatch, transport: str) -> list[dict[str,
         configured.append({"ssid": ssid, "password": password, **kw})
         return {"ok": True, "saved": True}
 
-    async def teardown(_client: Any) -> None:
+    async def teardown(_client: Any, _address: str = "") -> None:
         return None
 
     monkeypatch.setattr(ble_ota, "_connect_and_auth", connect)
@@ -822,7 +822,7 @@ def test_the_connect_step_gets_the_freshness_limit(monkeypatch: pytest.MonkeyPat
         seen.update(wait=wait_seconds, source=preferred_source, **kw)
         raise RuntimeError("stop here")
 
-    async def teardown(_client: Any) -> None:
+    async def teardown(_client: Any, _address: str = "") -> None:
         return None
 
     monkeypatch.setattr(ble_ota, "_connect_and_auth", connect)
