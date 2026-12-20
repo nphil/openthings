@@ -5,7 +5,7 @@ OpenThings builds upon open-source hardware research, reverse engineering, and H
 ## Core Withings Research & Firmware Prior Art
 
 - **Tom Anthony / [YourOwnWeigh](https://github.com/TomAnthony/YourOwnWeigh)** (MIT License)
-  Pioneered local-first firmware patching on Withings Bootloader 6 (`WBS05`), established the `YOW1` NVRAM record (`0x1F0`), defined the `WPP 0x0170` owner-server configuration protocol, developed local TLS 1.3 verification bypasses, and demonstrated Unicorn-based Bootloader 6 verification. OpenThings' `WSM02` firmware patch pipeline (`firmware/wsm02_v103/`), owner protocol constants, and WPP provisioning framing directly extend and attribute this work.
+  Pioneered local-first firmware patching on Withings Bootloader 6 (`WBS05`), established the `YOW1` NVRAM record (`0x1F0`), defined the `WPP 0x0170` owner-server configuration protocol, developed local TLS 1.3 owner-server support (the device trusting the owner's own server), and demonstrated Unicorn-based Bootloader 6 verification. OpenThings' `WSM02` firmware patch pipeline (`firmware/wsm02_v103/`), owner protocol constants, and WPP provisioning framing directly extend and attribute this work.
 
 - **[rworne/withings-ble-protocol-study](https://github.com/rworne/withings-ble-protocol-study)**
   Published open reverse-engineering notes on Withings' proprietary Bluetooth Low Energy WPP command framing, SHA-1 challenge-response authentication (`0x0128`/`0x0101`), device discovery characteristics, and device families that informed early `WSM02` BLE protocol work.

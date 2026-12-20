@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Docs
+- README rewritten in plain terms: what OpenThings does, supported hardware, the tested Bluetooth path (an ESPHome proxy; a local adapter is supported but less tested), requirements and installation.
+- New README sections: **Not a medical device** (readings are not validated and must not be used for diagnosis) and **Legal and interoperability** (for hardware you own; no Withings firmware, code, keys or logos are in the repository; the stock image is downloaded by your own Home Assistant from Withings and patched there; trademarks).
+- The setup wizard and settings screenshots in the README now come in light and dark versions that follow the reader's theme.
+- Firmware notes and credits describe the owner-server change as what it is (the mat trusts the owner's own server) instead of "bypass" wording.
+
 ## 0.10.18
 
 ### Added
