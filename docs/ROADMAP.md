@@ -5,8 +5,8 @@
 The short list: what is happening, what waits on the owner, what needs nights and what needs nothing more. Details are in the bug table (B numbers) and the sections below.
 
 **Being finished now: one clean baseline release**
-1. **Integration:** every finding of three code reviews (two independent reviewers) is fixed on the release branch; a final check of the round-3 fixes is running. 600 integration tests pass.
-2. **Firmware `119`** (superseding `117` and `118`, which were reviewed and never released): everything in `116` plus rollback that never loses a working network, split-header parsing, durable trial completion, report-slot and replay fixes. Emulator only so far; its pre-flash review is running.
+1. **Integration:** every finding of three code reviews (two independent reviewers) is fixed, and the final check found it ready for outside testers. 602 integration tests pass.
+2. **Firmware `119`** (superseding `117` and `118`, which were reviewed and never released): everything in `116` plus rollback that never loses a working network, split-header parsing, durable trial completion, report-slot and replay fixes. Emulator only so far; its pre-flash review says go for one mat first.
 3. **Then:** release, install `119` on the right mat first and on the left mat after a clean night on the right (owner's OK each time, bed empty), then snoring clips and Detailed night data on for both mats. That makes both mats one baseline for the tests that need nights.
 
 **Field state now**
@@ -137,7 +137,8 @@ Other open items:
 2. **Nights on the baseline:** morning reviews in the order of the review steps above; the items under "Needs nights".
 3. **Bed state sensor in the automations**, then the position test with live readings.
 4. **Score formula review** with the owner on 2026-12-27 (B14).
-5. **Admin-key signing of firmware offers and commands** (open since the `116` review): does not fit in the flash left in `119` (102 B in the extension, 319 B in `console_d`, about 250 to 400 B needed); needs space reclaimed first. Reasoning in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).
+5. **Firmware follow-up from the `119` review:** when the mat cannot read its replay history (a flash read error, never seen), it drops a Wi-Fi change from the card without a report. The mat stays on its network; the card says "unconfirmed" after about 15 minutes. Fix: answer with a storage-error outcome for that request.
+6. **Admin-key signing of firmware offers and commands** (open since the `116` review): does not fit in the flash left in `119` (102 B in the extension, 319 B in `console_d`, about 250 to 400 B needed); needs space reclaimed first. Reasoning in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).
 
 ## Long-Term Direction: Fully Own Firmware
 
