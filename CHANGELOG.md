@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Security
+- **A mat's requests now need a session the hub issued.** Events, measurements, uploads and activity requests with no session, or with an unknown one, are refused (`2555`, the mat just logs in again) and change nothing; a MAC or user id alone no longer identifies a mat. `/once` hands out only a nonce, so a queued command or Wi-Fi offer can no longer be spent by whoever asks. Login nonces are single-use and kept per address, and the session table is capped (8 per mat, 128 in all).
+- **The live key is sent only over TLS.** A mat that checks in over plain HTTP gets no live view (the card says so, and Home Assistant logs it once) instead of receiving its live key in the clear.
+- **Firmware staging is strict.** `openthings.stage_wifi_ota` now accepts only a complete, checksummed WSM02 image of an OpenThings build (not the vendor image) whose SHA-256 is known: given by you, or a build Home Assistant ships a recipe for. A file with no digest, a truncated or modified file, or one for another device is refused.
+- **Snoring clip statistics are no longer in the normal log.** The line with duration, loudness and clipping per clip is written at debug level only.
+
 ### Fixed
 - **A nap after a short break is its own session.** Out of bed 30 min or more after a stay of 6 h or more with 4 h of sleep, then 20 min or more of sleep, used to join the night (the new-night gap is 45 min), so last night's totals and score included the nap. It is now cut at the break, and a night already stored that way is repaired when the hub starts. Replayed on 14 stored nights per mat, only two nights changed: the 2026-12-19 night (01:58 to 13:27, 532 min of sleep, score 75) became 01:58 to 10:07 (414 min, score 83) plus a 118 min nap, and 2026-12-20 (03:19 to 14:12, 381 min, score 54) became 03:19 to 09:48 (274 min, score 50) plus a 107 min nap. Breaks that are not a nap (a bathroom trip, 27 min out of bed, a break before 6 h) leave the night whole. (B21)
 - **Coverage of the last hours of a night no longer reads too high.** Minutes that came only from the live upload have no gain column and always counted as valid heart rate. They are now marked pending, and the night detail reports `vitals_coverage` on the minutes the 6-hourly CSV has confirmed, with the pending minutes counted separately. Heart rate and breathing values are unchanged. (B6)
@@ -11,6 +17,11 @@
 - **A split night keeps firmware sleep totals that exist only in the night events.** The merge guard now reads the totals the way scoring does.
 - **The `Stage confidence` line no longer wraps in a narrow score box.** The text column moves under the ring when the box is too narrow for it (a small dashboard column), not only on phone-wide screens. (B16)
 - **The session reply no longer carries the `livezcr` flag**, which no firmware reads. (B15)
+- **A firmware update waits for an empty bed.** The service used to bypass the entity's bed check, and an offer could be made while someone slept. The check now runs when staging, offering and starting the download, on both sides of the bed; a held offer is not used up, and a transfer already under way is finished.
+- **A staged update no longer lingers.** One the mat has not fetched within 2 hours is dropped, and the update entity says `expired`.
+- **A wrong clock on a mat can no longer freeze the bed state.** An in-bed or out-of-bed event stamped in the future is now treated as "now", and a future stamp already stored is corrected when Home Assistant starts, so real events are accepted again.
+- **A mat that never checked in shows unknown.** Its in-bed and asleep sensors no longer present a state Home Assistant remembered as a live reading.
+- **Firmware gates no longer count the vendor image as new.** A stock mat (firmware 6201) is not treated as supporting live calibration, snoring clips, the sleep push or a Bluetooth key change.
 
 ### Changed
 - The card demo (`tools/card_demo/serve.py`) has `--detail` for made-up detailed night data, and its page narrows with the browser window.

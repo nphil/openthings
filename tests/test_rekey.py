@@ -142,10 +142,9 @@ def _offer_every_response(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _open_headers(hub: OpenThingsHub, mac: str = MAT, *, secure: bool = True):
-    nonce = "0123456789abcdef"
-    hub._nonces.append(nonce)
-    digest = hashlib.sha256(f"{mac}:{SECRET}:{nonce}".encode()).hexdigest()
     opened = _Req(secure=secure)
+    nonce = hub._issue_nonce(opened.remote)
+    digest = hashlib.sha256(f"{mac}:{SECRET}:{nonce}".encode()).hexdigest()
     opened.query = {"action": "new", "auth": mac, "hash": digest}
     resp = asyncio.run(hub._handle_session(opened))  # type: ignore[arg-type]
     assert "X-Yow-Live-Key" in resp.headers

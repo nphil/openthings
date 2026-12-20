@@ -54,6 +54,18 @@ def _nap_break(stay_s: int, sleep_before_s: int, break_s: int, sleep_after_s: in
     )
 
 
+EVENT_EPOCH_SKEW_S = 300  # a mat's clock may run a little ahead; more than this is not "now"
+
+
+def clamp_event_epoch(epoch: int, now: float | None = None) -> int:
+    """An event time never lies in the future: a later stamp would make the gate in
+    `ingest_event` reject every real event until that time (the bed would stay "occupied" or
+    "empty" for days). A stamp more than a few minutes ahead counts as "now"."""
+    now_s = int(time.time() if now is None else now)
+    epoch = int(epoch)
+    return now_s if epoch > now_s + EVENT_EPOCH_SKEW_S else epoch
+
+
 def _opt_int(val: Any) -> int | None:
     if val is None or val == "":
         return None
@@ -1216,6 +1228,15 @@ class SleepEngine:
         peers = [self.nights[nid] for nid in self._ordered_night_ids()]
         night.withings_score = compute_withings_score(night, peer_nights=peers)
         night.recovery_score = compute_recovery_score(night)
+
+    def repair_future_presence(self, now: float | None = None) -> bool:
+        """Pull a stored `last_presence_ts` that lies in the future back to now (see `clamp_event_epoch`)."""
+        fixed = clamp_event_epoch(self.last_presence_ts, now)
+        if fixed == self.last_presence_ts:
+            return False
+        self.last_presence_ts = fixed
+        self._bump_rev()
+        return True
 
     def ingest_event(self, event_type: int, epoch: int) -> None:
         """Process real-time v2/event presence fire with monotonic epoch gating."""

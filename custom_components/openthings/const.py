@@ -89,6 +89,16 @@ REKEY_MIN_FIRMWARE = 113  # 112 only writes the Bluetooth discovery key, not the
 # `X-Yow-Kl` and `X-Yow-Wifi` under it (`calibration.admin_key`), so a leaked live key proves nothing.
 ADMIN_KEY_MIN_FIRMWARE = 115
 WIFI_REMOTE_MIN_FIRMWARE = 115  # Wi-Fi change over the encrypted check-in (`wifi_remote.py`)
+# OpenThings builds are numbered 100 to 999; the vendor's own image is 6201. A gate that only
+# says ">= N" would count the vendor image as new enough, so every one also stops below this.
+CUSTOM_FIRMWARE_LIMIT = 1000
+
+
+def firmware_at_least(version: int | None, minimum: int) -> bool:
+    """True for an OpenThings build numbered ``minimum`` or newer (never the vendor image)."""
+    return version is not None and minimum <= int(version) < CUSTOM_FIRMWARE_LIMIT
+
+
 ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
 AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
 BED_ENTRY_SETTLE_S = 120  # an asleep push this soon after getting into bed is ignored
@@ -102,7 +112,12 @@ ROW_EXIT_GRACE_S = 300
 
 MAX_STORED_NIGHTS = 365
 HA_STORAGE_MIRROR_NIGHTS = 30
-NONCE_HISTORY_LIMIT = 128
+# The hub's login nonces and sessions (see `OpenThingsHub._issue_nonce`).
+NONCE_PER_SOURCE = 8  # open nonces one address may hold; the oldest is dropped first
+NONCE_SOURCES = 64  # addresses that may hold nonces at once; the least recently active is dropped
+NONCE_TTL_S = 600  # a mat uses its nonce within seconds, on the same connection
+SESSION_LIMIT = 128  # open sessions in all; the oldest is dropped first
+SESSIONS_PER_MAT = 8
 
 # WSM02 debug streams: session `ind.stp` value that makes the mat upload its seven
 # per-minute debug records (only bit 4; bits 21/22 must stay clear). Never send another value.

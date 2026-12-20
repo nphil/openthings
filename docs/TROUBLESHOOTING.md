@@ -67,6 +67,7 @@ The live view needs the mat to send data to Home Assistant on **UDP port 8446**.
 - **Different networks (a guest or IoT Wi-Fi, a separate VLAN)**: move the mat to Home Assistant's network with **Change Wi-Fi**, or allow UDP port 8446 from the mat to Home Assistant in the router or firewall.
 - **Same network**: something blocks that port, or the Wi-Fi keeps devices apart (client isolation or guest mode). Allow UDP 8446 or turn the isolation off for the mat.
 - **Mat powered off or not on Wi-Fi**: after the wait the view says the mat has not checked in; check that the mat has power and Wi-Fi.
+- **"Needs the encrypted port" (`needs_tls`)**: the mat checks in over plain HTTP (port 8085), and the live key is only ever sent over TLS, so the live view stays off for that mat. Home Assistant logs "checks in over plain HTTP" once for it. Nothing else is affected. Set the mat up to use the encrypted port (8445).
 
 Normal sleep data uses the hub's HTTPS or HTTP port, which is why a mat on such a network still reports every night while only the live view stays empty.
 
@@ -108,7 +109,9 @@ Clips are played back louder than they were recorded, so a clip that still sound
 
 ### Firmware Could Not Be Prepared, or the Firmware Update Will Not Install
 
-- **"Someone is in the bed"**: the mat reboots during an update, so Install is refused until both sides of that bed are empty.
+- **"Someone is in the bed"**: the mat reboots during an update, so Install (and `openthings.stage_wifi_ota`) is refused until both sides of that bed are empty. An update staged earlier waits: the entity attribute `install_status` reads `waiting_for_empty_bed` and the mat is offered it at the first check-in after the bed is empty.
+- **`install_status: expired`**: the mat did not fetch a staged update within 2 hours (or Home Assistant restarted, which also drops it). Start the update again.
+- **"This image is not a build OpenThings ships, so its SHA-256 is required"** / **"not an OpenThings build"** / **"damaged"**: `openthings.stage_wifi_ota` only takes a complete WSM02 image of an OpenThings build whose `sha256` you pass (a file that is not a recipe build always needs it). The vendor image cannot be staged this way.
 - **Download failed**: Home Assistant needs internet access once to fetch the original image from `cdnfw.withings.net`. After a failure it waits 5 minutes before trying again. Without internet, copy the stock file into `<ha_config>/openthings_firmware/wsm02_6201_stock.bin` (SHA-256 in the [Onboarding Guide](ONBOARDING.md#how-the-firmware-is-prepared-and-updated)).
 - **Update stays "installing"**: the mat fetches the image at its next check-in, about 2 minutes on an empty bed and up to 33 minutes while someone sleeps on it. After three unanswered offers the update is withdrawn and can be started again.
 - **`openthings.stage_wifi_ota` with your own image**: `firmware_path` may be a file name inside `openthings_firmware/`; always pass `sha256` so only that exact image can be staged. An image uploaded in the setup wizard is stored as `wsm02_yow_<version>.bin`.

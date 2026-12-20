@@ -14,7 +14,8 @@ import secrets
 import socket
 import ssl
 import time
-from collections import deque
+import zlib
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -43,6 +44,7 @@ from .const import (
     CONF_BED_NAME,
     CONF_BED_SIDE,
     CONF_PERSON_ENTITY_ID,
+    CUSTOM_FIRMWARE_LIMIT,
     DEBUG_STREAMS_STP,
     DEFAULT_ENABLE_HTTP,
     DEFAULT_HTTP_PORT,
@@ -60,14 +62,19 @@ from .const import (
     MODEL_SCT01,
     MODEL_WBS05,
     MODEL_WSM02,
-    NONCE_HISTORY_LIMIT,
+    NONCE_PER_SOURCE,
+    NONCE_SOURCES,
+    NONCE_TTL_S,
     SCALE_MEASURE_TYPES,
+    SESSION_LIMIT,
+    SESSIONS_PER_MAT,
     SIGNAL_DEVICE_NEW,
     SLEEP_PUSH_MIN_FIRMWARE,
     SIGNAL_DEVICE_UPDATE,
     STORAGE_KEY,
     THERMO_MEASURE_TYPES,
     VALID_BED_SIDES,
+    firmware_at_least,
     normalize_mac,
     normalize_person_entity_id,
     slugify_bed_id,
@@ -86,6 +93,7 @@ from .sleep_engine import (
     _derive_night_metrics,
     _opt_float,
     _opt_int,
+    clamp_event_epoch,
     compute_withings_score,
 )
 from .rekey import REPORT_MAGIC as REKEY_REPORT_MAGIC, RekeyManager
@@ -112,6 +120,44 @@ except ImportError:  # pragma: no cover - allows standalone hub testing
 _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 WIFI_OTA_TTL_S = 7200
+
+# A WSM02 firmware container (the layout the build tools in firmware/ produce and check).
+_FW_IDENTITY = 0x500001
+_FW_SECTION_KIND = 0x100001
+
+
+def validate_wsm02_container(image: bytes) -> int:
+    """Check the WSM02 container framing and every CRC; return the version in its header.
+
+    This is the part of the vendor's own check that does not need the image's contents to be
+    understood: right length, the WSM02 identity, the header and section CRCs. A truncated or
+    foreign file, or one a byte was changed in, fails here instead of being written to a mat.
+    """
+
+    def u32(offset: int) -> int:
+        return int.from_bytes(image[offset : offset + 4], "little")
+
+    size = len(image)
+    if size < 0x100 or u32(0) != size:
+        raise ValueError("Not a WSM02 firmware image (length does not match its header)")
+    if u32(4) != 1 or u32(0x2C) != _FW_IDENTITY:
+        raise ValueError("Not a WSM02 firmware image (wrong identity)")
+    for offset, first, last in ((0x28, 0, 0x28), (0x80, 0x2C, 0x80), (size - 4, 0, size - 4)):
+        if u32(offset) != zlib.crc32(image[first:last]):
+            raise ValueError("Firmware image is damaged (checksum mismatch)")
+    sections = [tuple(u32(0x30 + 20 * i + 4 * j) for j in range(5)) for i in range(4)]
+    for i, (kind, start, length, crc, _version) in enumerate(sections):
+        end = sections[i + 1][1] if i < 3 else size - 4
+        if kind != _FW_SECTION_KIND + i or not (0x84 <= start < start + length <= end <= size - 4):
+            raise ValueError("Firmware image is damaged (section layout)")
+        if zlib.crc32(image[start:end]) != crc:
+            raise ValueError("Firmware image is damaged (section checksum)")
+    version = u32(8)
+    if not 0 < version <= 0xFFFFFF:
+        raise ValueError("Firmware image has no valid version")
+    return version
+
+
 STALE_CHECK_INTERVAL = timedelta(seconds=60)
 # Live view: a mat told to stream (header dispatched) that sends nothing for this long
 # cannot reach the hub's UDP port from where it is.
@@ -172,6 +218,8 @@ class OpenThingsDevice:
     thermo_state: dict[str, Any] = field(default_factory=dict)
     last_seen: float = 0.0
     last_ip: str = ""
+    # Whether the mat's last authenticated request came over TLS (None: not since this run).
+    last_secure: bool | None = None
     last_sync_latency_ms: float = 0.0
     firmware_version: int | None = None
     bootloader_version: int | None = None
@@ -258,6 +306,19 @@ def _compute_ctp() -> dict[str, int]:
     dst = 1 if dst_delta.total_seconds() > 0 else 0
     ngoff = goff - int(dst_delta.total_seconds()) + (0 if dst else 3600)
     return {"goff": goff, "dst": dst, "ngoff": ngoff}
+
+
+def _shipped_firmware_digests() -> set[str]:
+    """SHA-256 of the image each shipped recipe produces (blocking: reads the recipe folder)."""
+    from .firmware_images import FirmwareBuildError, load_recipe, recipe_versions
+
+    digests: set[str] = set()
+    for version in recipe_versions():
+        try:
+            digests.add(str(load_recipe(version)["outputSha256"]).lower())
+        except (FirmwareBuildError, KeyError):
+            continue
+    return digests
 
 
 def _json_keepalive_response(
@@ -358,7 +419,9 @@ class OpenThingsHub:
             self.certs_dir = Path("/tmp/openthings_certs")
 
         self.devices: dict[str, OpenThingsDevice] = {}
-        self._nonces: deque[str] = deque(maxlen=NONCE_HISTORY_LIMIT)
+        # Login nonces per source address (a mat answers on the connection that asked), each with
+        # its issue time; a nonce works once. Sessions are sid -> mat MAC, oldest first.
+        self._nonces: OrderedDict[str, deque[tuple[str, float]]] = OrderedDict()
         self._sessions: dict[str, str] = {}
         self._pending_cmds: dict[str, str] = {}
         # One-shot `clips_on` / `clips_off` per mat; kept apart from `_pending_cmds` so it
@@ -367,9 +430,15 @@ class OpenThingsHub:
         # Mats this run has already given the live key to; a Bluetooth key change is offered
         # only after that, because the mat checks its proof under the live key.
         self._live_key_sent: set[str] = set()
+        # Mats whose live view was held back because they check in over plain HTTP (logged once).
+        self._live_key_withheld: set[str] = set()
         self.rekey = RekeyManager(self)
         self.wifi_remote = WifiRemoteManager(self)
         self._wifi_ota: dict[str, dict[str, Any]] = {}
+        # mac -> target version of a staged update that ran out of time (shown by the update entity)
+        self._wifi_ota_expired: dict[str, int] = {}
+        # SHA-256 of every build the integration ships a recipe for (filled by `async_start`).
+        self._shipped_firmware_digests: set[str] = set()
         # MACs whose hardware settings changed since their last session (in-memory only).
         self._settings_refresh: set[str] = set()
         self._wifi_ota_by_token: dict[str, str] = {}
@@ -852,7 +921,7 @@ class OpenThingsHub:
         if dev.model != MODEL_WSM02:
             return False
         dev.engine.set_sleep_push_supported(
-            (dev.firmware_version or 0) >= SLEEP_PUSH_MIN_FIRMWARE
+            firmware_at_least(dev.firmware_version, SLEEP_PUSH_MIN_FIRMWARE)
         )
         changed = self._refresh_partner_signal(dev)
         return dev.engine.tick(int(time.time())) or changed
@@ -876,6 +945,7 @@ class OpenThingsHub:
     async def _check_mat_staleness(self, _now: datetime) -> None:
         """Rewrite entity states when a mat's stale status flips or its asleep latch
         confirms (no packet arrives then)."""
+        self._expire_staged_updates()
         for mac, dev in self.devices.items():
             if dev.model != MODEL_WSM02:
                 continue
@@ -1116,7 +1186,7 @@ class OpenThingsHub:
         return {
             "mac": norm,
             "supports_live_calibration": bool(
-                dev and dev.model == MODEL_WSM02 and (dev.firmware_version or 0) >= 104
+                dev and dev.model == MODEL_WSM02 and firmware_at_least(dev.firmware_version, 104)
             ),
             "firmware_version": dev.firmware_version if dev else None,
             "udp_port": self.bound_udp_port,
@@ -1189,6 +1259,9 @@ class OpenThingsHub:
             return {"state": "streaming"}
         if got_frames:
             return {"state": "stalled"}
+        if armed_at is None and dev is not None and dev.last_secure is False:
+            # The command and the live key only go to a mat that checks in over TLS.
+            return {"state": "needs_tls"}
         if armed_at is None:
             return {"state": "waiting_checkin", "checkin_max_s": LIVE_CHECKIN_MAX_S}
         if now - armed_at <= LIVE_NO_FRAMES_S:
@@ -1215,7 +1288,7 @@ class OpenThingsHub:
         dev = self.devices.get(norm)
         if dev is None or dev.model != MODEL_WSM02:
             return {"ok": False, "error": "not_found", "mac": norm}
-        if (dev.firmware_version or 0) < 104:
+        if not firmware_at_least(dev.firmware_version, 104):
             return {
                 "ok": False,
                 "error": "firmware_upgrade_required",
@@ -1335,7 +1408,7 @@ class OpenThingsHub:
             return {"ok": True, "mac": norm, "queued": "live"}
 
         if action in ("ping", "capture_baseline", "save_profile", "reset_defaults"):
-            if dev.firmware_version is not None and dev.firmware_version < 104:
+            if dev.firmware_version is not None and not firmware_at_least(dev.firmware_version, 104):
                 return {
                     "ok": False,
                     "error": "firmware_upgrade_required",
@@ -1469,18 +1542,38 @@ class OpenThingsHub:
         *,
         expected_sha256: str = "",
         transport: str = "https",
+        revert_to_stock: bool = False,
     ) -> dict[str, Any]:
-        """Stage a validated firmware image for next-sync Wi-Fi chunked OTA."""
+        """Stage a firmware image for the mat's next check-in (Wi-Fi chunked OTA).
+
+        Accepted only when it is a whole WSM02 image of an OpenThings build (version below 1000;
+        the vendor image needs `revert_to_stock`) and its SHA-256 is known: either the caller
+        names it (`expected_sha256`, which must match) or it is a build this integration ships
+        a recipe for. Nobody may be in the mat's bed.
+        """
         norm = normalize_mac(mac)
-        if norm not in self.devices:
+        dev = self.devices.get(norm)
+        if dev is None:
             raise ValueError(f"Unknown device MAC: {mac}")
-        if len(image) < 0x100 or (image[:4] != b"WSM2" and len(image) <= 0x1000):
-            raise ValueError("Invalid firmware image header or size")
-        target_version = int.from_bytes(image[8:12], "little")
+        if dev.model != MODEL_WSM02:
+            raise ValueError("Firmware updates are for sleep mats only")
+        self.check_bed_empty(norm)
+        target_version = validate_wsm02_container(image)
+        if target_version >= CUSTOM_FIRMWARE_LIMIT and not revert_to_stock:
+            raise ValueError(
+                f"Firmware version {target_version} is the vendor's own image, not an OpenThings "
+                "build; going back to it is a separate action"
+            )
         sha256 = hashlib.sha256(image).hexdigest()
         exp = expected_sha256.strip().lower()
-        if exp and not hmac.compare_digest(sha256, exp):
-            raise ValueError(f"Firmware SHA-256 mismatch: expected {exp}, got {sha256}")
+        if exp:
+            if not hmac.compare_digest(sha256, exp):
+                raise ValueError(f"Firmware SHA-256 mismatch: expected {exp}, got {sha256}")
+        elif sha256 not in self._shipped_firmware_digests:
+            raise ValueError(
+                "This image is not a build OpenThings ships, so its SHA-256 is required "
+                f"(this file's is {sha256})"
+            )
         sha1 = hashlib.sha1(image).hexdigest()  # noqa: S324
 
         old = self._wifi_ota.pop(norm, None)
@@ -1513,6 +1606,7 @@ class OpenThingsHub:
         }
         self._wifi_ota[norm] = entry
         self._wifi_ota_by_token[token] = norm
+        self._wifi_ota_expired.pop(norm, None)
         _LOGGER.info(
             "Staged Wi-Fi OTA mac=%s target_fw=%s size=%d token=%s url=%s",
             norm,
@@ -1522,6 +1616,67 @@ class OpenThingsHub:
             url,
         )
         return {k: v for k, v in entry.items() if k != "image"}
+
+    def bed_occupied_blocker(self, mac: str) -> str | None:
+        """Name of a mat on the same bed with someone on it (the mat itself included), else None.
+
+        A mat reboots at the end of a firmware update, so no one may be on either side of it.
+        """
+        dev = self.devices.get(normalize_mac(mac))
+        if dev is None:
+            return None
+        for other in self.devices.values():
+            same_bed = other.mac == dev.mac or (dev.bed_id and other.bed_id == dev.bed_id)
+            if same_bed and other.model == MODEL_WSM02 and other.engine.in_bed:
+                return other.name
+        return None
+
+    def check_bed_empty(self, mac: str) -> None:
+        """The one check every firmware step shares (staging, the offer, the download)."""
+        blocker = self.bed_occupied_blocker(mac)
+        if blocker is not None:
+            raise ValueError(
+                f"Someone is in the bed ({blocker}). The mat reboots during a firmware "
+                "update, so try again when the bed is empty."
+            )
+
+    def _expire_wifi_ota(self, mac: str, staged: dict[str, Any]) -> None:
+        _LOGGER.info("Expired staged Wi-Fi OTA payload mac=%s target_fw=%s", mac, staged["target_version"])
+        self.clear_wifi_ota(mac)
+        self._wifi_ota_expired[mac] = int(staged["target_version"])
+
+    def _expire_staged_updates(self) -> None:
+        """Drop a staged update nobody fetched within `WIFI_OTA_TTL_S` (called by the 60 s tick).
+
+        A staged image only waits in memory; one that never reached the mat must not linger and
+        be offered days later. A transfer in progress is left alone.
+        """
+        now = time.time()
+        mono = time.monotonic()
+        for mac, staged in list(self._wifi_ota.items()):
+            if now - float(staged.get("staged_at", now)) <= WIFI_OTA_TTL_S:
+                continue
+            if mono - float(staged.get("last_served_mono", -1e9)) < 600:
+                continue
+            self._expire_wifi_ota(mac, staged)
+            self._notify_update(mac)
+
+    def wifi_ota_install_status(self, mac: str) -> str:
+        """`idle`, `staged`, `waiting_for_empty_bed`, `downloading` or `expired` (update entity)."""
+        norm = normalize_mac(mac)
+        staged = self._wifi_ota.get(norm)
+        if staged is None:
+            expired_for = self._wifi_ota_expired.get(norm)
+            dev = self.devices.get(norm)
+            if expired_for is not None and dev is not None and dev.firmware_version == expired_for:
+                self._wifi_ota_expired.pop(norm, None)  # it got there by another way
+                return "idle"
+            return "expired" if expired_for is not None else "idle"
+        if int(staged.get("bytes_served") or 0) > 0:
+            return "downloading"
+        if self.bed_occupied_blocker(norm) is not None:
+            return "waiting_for_empty_bed"
+        return "staged"
 
     def clear_wifi_ota(self, mac: str) -> bool:
         """Clear any staged Wi-Fi OTA payload for mac."""
@@ -1537,6 +1692,8 @@ class OpenThingsHub:
         staged = self._wifi_ota.get(dev.mac)
         if staged is None:
             return 0
+        if int(staged.get("bytes_served") or 0) == 0 and self.bed_occupied_blocker(dev.mac) is not None:
+            return 0  # held: the offer is not made, so no nudge is spent either
         if (
             staged.get("completed")
             or int(staged.get("bytes_served") or 0) > 0
@@ -1616,8 +1773,15 @@ class OpenThingsHub:
         if dev is None:
             return None
         headers: dict[str, str] = {}
-        cmd = self._pending_cmds.pop(dev.mac, None) or self._pending_clips.pop(dev.mac, None)
-        if not cmd and self._calib_subs.get(dev.mac):
+        # The live view needs the live key, and that key only ever goes over TLS: on plain HTTP
+        # a queued `live` stays queued and none is started.
+        tls = bool(getattr(request, "secure", False))
+        queued = self._pending_cmds.get(dev.mac)
+        if queued and (queued != "live" or tls):
+            cmd = self._pending_cmds.pop(dev.mac)
+        else:
+            cmd = self._pending_clips.pop(dev.mac, None)
+        if not cmd and tls and self._calib_subs.get(dev.mac):
             meta = self._calib_rx_meta.get(dev.mac) or {}
             last_rx = float(meta.get("last_rx_monotonic", 0.0))
             if (time.monotonic() - last_rx) > 2.5:
@@ -1636,12 +1800,20 @@ class OpenThingsHub:
             wifi = self.wifi_remote.header_for(dev)
             if wifi:
                 headers["X-Yow-Wifi"] = wifi
-        if (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
+        if not tls and include_live_config and dev.model == MODEL_WSM02 and dev.secret:
+            if dev.mac not in self._live_key_withheld:
+                self._live_key_withheld.add(dev.mac)
+                _LOGGER.warning(
+                    "Mat %s checks in over plain HTTP, so the live key is not sent: its live view "
+                    "and the Bluetooth key change stay off until it uses the encrypted port",
+                    dev.mac,
+                )
+        if tls and (include_live_config or cmd == "live") and dev.model == MODEL_WSM02 and dev.secret:
             target_ip = self._resolve_target_ipv4(request)
             if target_ip:
                 headers["X-Yow-Live-Key"] = derive_live_key(dev.mac, dev.secret).hex()
-                if secure:
-                    self._live_key_sent.add(dev.mac)
+                self._live_key_withheld.discard(dev.mac)
+                self._live_key_sent.add(dev.mac)
                 headers["X-Yow-Live-Target"] = f"{target_ip}:{self.bound_udp_port}"
                 watch = self._live_watch.get(dev.mac)
                 if cmd == "live" and watch is not None:
@@ -1745,6 +1917,15 @@ class OpenThingsHub:
         )
 
     async def async_load_storage(self) -> None:
+        await self._load_storage()
+        for dev in self.devices.values():
+            if dev.engine.repair_future_presence():
+                _LOGGER.warning(
+                    "Mat %s had a presence time in the future in its stored state; set to now",
+                    dev.mac,
+                )
+
+    async def _load_storage(self) -> None:
         if self._storage_loaded:
             return
         if self._store is None and self._archive_store is None:
@@ -1936,7 +2117,7 @@ class OpenThingsHub:
     def supports_snore_clips(dev: OpenThingsDevice) -> bool:
         return (
             dev.model == MODEL_WSM02
-            and (dev.firmware_version or 0) >= SNORE_CLIPS_MIN_FIRMWARE
+            and firmware_at_least(dev.firmware_version, SNORE_CLIPS_MIN_FIRMWARE)
         )
 
     @staticmethod
@@ -2050,7 +2231,8 @@ class OpenThingsHub:
         self._clip_index[dev.mac] = result["index"]
         if result["stored"]:
             entry = result.get("entry") or {}
-            _LOGGER.info(
+            # Duration, loudness and clipping describe a person's night: debug level only.
+            _LOGGER.debug(
                 "Snoring clip stored mac=%s bytes=%d seconds=%s peak=%s rms=%s clipped_pct=%s shift=%s",
                 dev.mac,
                 len(body),
@@ -2095,6 +2277,7 @@ class OpenThingsHub:
         return await self._run_blocking(store.read_wav_sync, norm, epoch, not raw)
 
     async def async_start(self) -> None:
+        self._shipped_firmware_digests = await self._run_blocking(_shipped_firmware_digests)
         await self.async_load_storage()
         await self.rekey.async_load()
         await self._load_debug_rows()
@@ -2222,72 +2405,117 @@ class OpenThingsHub:
                         merged[key] = vals[-1]
         return merged
 
+    @staticmethod
+    def _source(request: Any) -> str:
+        """The address a request came from ("" when the transport does not say)."""
+        return str(getattr(request, "remote", "") or "")
+
+    def _issue_nonce(self, source: str, now: float | None = None) -> str:
+        """A fresh login nonce for ``source``. One address cannot flush another's nonces."""
+        now = time.monotonic() if now is None else now
+        nonce = secrets.token_hex(8)
+        held = self._nonces.pop(source, None)
+        if held is None:
+            held = deque(maxlen=NONCE_PER_SOURCE)
+        held.append((nonce, now))
+        self._nonces[source] = held  # most recently active last
+        while len(self._nonces) > NONCE_SOURCES:
+            self._nonces.popitem(last=False)
+        return nonce
+
     def _verify_session_hash(
-        self, dev: OpenThingsDevice, mac_raw: str, digest_hex: str
+        self, dev: OpenThingsDevice, mac_raw: str, digest_hex: str, source: str = ""
     ) -> bool:
+        """True when ``digest_hex`` answers a nonce this ``source`` was given; that nonce is spent."""
         target = digest_hex.strip().lower()
-        if not dev.secret or not target:
+        held = self._nonces.get(source)
+        if not dev.secret or not target or not held:
             return False
         mac_candidates = [dev.mac]
         if mac_raw and mac_raw not in mac_candidates:
             mac_candidates.append(mac_raw)
         if mac_raw.upper() not in mac_candidates:
             mac_candidates.append(mac_raw.upper())
-        for nonce in reversed(self._nonces):
+        now = time.monotonic()
+        for entry in reversed(held):
+            nonce, issued = entry
+            if now - issued > NONCE_TTL_S:
+                continue
             for mac in mac_candidates:
                 mat = f"{mac}:{dev.secret}:{nonce}".encode("utf-8")
                 sha = hashlib.sha256(mat).hexdigest()
                 md5 = hashlib.md5(mat).hexdigest()
                 if hmac.compare_digest(sha, target) or hmac.compare_digest(md5, target):
+                    held.remove(entry)
+                    if not held:
+                        self._nonces.pop(source, None)
                     return True
         return False
 
+    def _remember_session(self, sid: str, mac: str) -> None:
+        """Record ``sid`` for ``mac``; each mat and the table as a whole keep a bounded number."""
+        self._sessions.pop(sid, None)
+        self._sessions[sid] = mac
+        mine = [s for s, m in self._sessions.items() if m == mac]
+        for old in mine[:-SESSIONS_PER_MAT]:
+            self._sessions.pop(old, None)
+        while len(self._sessions) > SESSION_LIMIT:
+            self._sessions.pop(next(iter(self._sessions)), None)
+
     def _resolve_device_by_session(
-        self, params: dict[str, str], expected_model: int | None = None
+        self,
+        params: dict[str, str],
+        request: Any,
+        expected_model: int | None = None,
     ) -> OpenThingsDevice | None:
+        """The mat that owns this request, or None (the caller then answers 2555 and the mat logs in again).
+
+        Every request of a mat carries the ``sessionid`` the hub issued at its login (a form field,
+        or the ``Session-Id`` header of a binary upload). A session the hub no longer knows (a
+        crash before it was saved) is accepted only from the address of that mat's last
+        authenticated check-in and only when the request names the same mat (its MAC or user id);
+        it is then remembered again. Nothing else identifies a mat.
+        """
         sid = params.get("sessionid", "").strip()
+        if not sid:
+            return None
         mac = self._sessions.get(sid)
         if mac and mac in self.devices:
             return self.devices[mac]
-        auth_mac = normalize_mac(params.get("auth") or params.get("mac") or "")
-        if auth_mac in self.devices:
-            return self.devices[auth_mac]
+        source = self._source(request)
+        if not source:
+            return None
+        claimed = normalize_mac(params.get("auth") or params.get("mac") or "")
         uid = _opt_int(params.get("userid"))
-        if uid is not None:
-            matches = [
-                d
-                for d in self.devices.values()
-                if d.user_id == uid and (expected_model is None or d.model == expected_model)
-            ]
-            if len(matches) == 1:
-                if sid:
-                    self._sessions[sid] = matches[0].mac
-                return matches[0]
-        if len(self.devices) == 1 and not sid:
-            return next(iter(self.devices.values()))
-        return None
+        if not claimed and uid is None:
+            return None
+        matches = [
+            d
+            for d in self.devices.values()
+            if d.last_ip == source
+            and (expected_model is None or d.model == expected_model)
+            and (d.mac == claimed if claimed else d.user_id == uid)
+        ]
+        if len(matches) != 1:
+            return None
+        _LOGGER.info("Session of mat=%s not known any more; continued from its address", matches[0].mac)
+        self._remember_session(sid, matches[0].mac)
+        return matches[0]
 
     def _touch_device(self, dev: OpenThingsDevice, request: web.Request, t0: float) -> None:
         dev.last_seen = time.time()
         dev.last_ip = request.remote or ""
+        dev.last_secure = bool(getattr(request, "secure", False))
         dev.last_sync_latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
     async def _handle_once(self, request: web.Request) -> web.Response:
+        """Hand out a login nonce. Nothing else: no one has proven who they are yet, so no command
+        or offer is attached (a one-shot would be spent on whoever asked)."""
         params = await self._merged_params(request)
         if params.get("action") == "probe":
             return _json_keepalive_response({"status": 0})
-        nonce = secrets.token_hex(8)
-        self._nonces.append(nonce)
-        matches = [
-            d
-            for d in self.devices.values()
-            if d.last_ip and d.last_ip == (request.remote or "")
-        ]
-        dev = matches[0] if len(matches) == 1 else None
-        return _json_keepalive_response(
-            {"status": 0, "body": {"once": nonce}},
-            extra_headers=self._cmd_headers(dev, request),
-        )
+        nonce = self._issue_nonce(self._source(request))
+        return _json_keepalive_response({"status": 0, "body": {"once": nonce}})
 
     async def _handle_session(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
@@ -2302,16 +2530,13 @@ class OpenThingsHub:
                 _LOGGER.warning("Rejected /session from unregistered MAC %s", mac_raw)
                 return _json_keepalive_response({"status": 2555})
 
-            if not self._verify_session_hash(dev, mac_raw, params.get("hash", "")):
+            if not self._verify_session_hash(dev, mac_raw, params.get("hash", ""), self._source(request)):
                 _LOGGER.warning("Rejected /session bad auth hash for %s", mac)
                 return _json_keepalive_response({"status": 2555})
 
             # Keep sessionid <= 30 chars so WSM02's 31-byte buffer never truncates it.
             sid = secrets.token_hex(15)
-            self._sessions[sid] = dev.mac
-            if len(self._sessions) > 128:
-                oldest = next(iter(self._sessions))
-                self._sessions.pop(oldest, None)
+            self._remember_session(sid, dev.mac)
 
             fw = _opt_int(params.get("currentfw"))
             if fw is not None:
@@ -2342,7 +2567,13 @@ class OpenThingsHub:
                 )
                 self.clear_wifi_ota(dev.mac)
                 staged = None
+            elif staged is not None and self.bed_occupied_blocker(dev.mac) is not None:
+                # Someone is in that bed: the offer is held, not spent, until it is empty.
+                if not staged.get("held_logged"):
+                    staged["held_logged"] = True
+                    _LOGGER.info("Holding Wi-Fi OTA offer mac=%s while the bed is occupied", dev.mac)
             elif staged is not None:
+                staged.pop("held_logged", None)
                 if staged["offers"] < staged["max_offers"]:
                     staged["offers"] += 1
                     syp_obj["blc"] = staged["url"]
@@ -2421,7 +2652,7 @@ class OpenThingsHub:
     async def _handle_event(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
         params = await self._merged_params(request)
-        dev = self._resolve_device_by_session(params, expected_model=MODEL_WSM02)
+        dev = self._resolve_device_by_session(params, request, expected_model=MODEL_WSM02)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2429,7 +2660,7 @@ class OpenThingsHub:
         if ev_model is not None and ev_model > 0:
             dev.model = ev_model
         ev_type = _opt_int(params.get("type"))
-        epoch = _opt_int(params.get("epoch")) or int(time.time())
+        epoch = clamp_event_epoch(_opt_int(params.get("epoch")) or int(time.time()))
         evidence: dict[str, Any] = {}
         if ev_type is not None:
             self._tick_sleep(dev)
@@ -2511,7 +2742,7 @@ class OpenThingsHub:
         sid = request.headers.get("Session-Id", "").strip()
         if sid:
             params["sessionid"] = sid
-        dev = self._resolve_device_by_session(params)
+        dev = self._resolve_device_by_session(params, request)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2588,7 +2819,7 @@ class OpenThingsHub:
         if self._is_binary_upload(request):
             return await self._handle_binary_upload(request, t0)
         params = await self._merged_params(request)
-        dev = self._resolve_device_by_session(params)
+        dev = self._resolve_device_by_session(params, request)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2619,7 +2850,7 @@ class OpenThingsHub:
     async def _handle_activity(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
         params = await self._merged_params(request)
-        dev = self._resolve_device_by_session(params)
+        dev = self._resolve_device_by_session(params, request)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2648,7 +2879,7 @@ class OpenThingsHub:
     async def _handle_measure(self, request: web.Request) -> web.Response:
         t0 = time.monotonic()
         params = await self._merged_params(request)
-        dev = self._resolve_device_by_session(params)
+        dev = self._resolve_device_by_session(params, request)
         if dev is None:
             return _json_keepalive_response({"status": 2555})
 
@@ -2746,9 +2977,16 @@ class OpenThingsHub:
             return web.Response(status=404, text="Not found")
         staged_at = float(staged.get("staged_at", 0.0))
         if staged_at > 0 and (time.time() - staged_at) > WIFI_OTA_TTL_S:
-            _LOGGER.info("Expired stale Wi-Fi OTA payload for %s token=%s", mac, token)
-            self.clear_wifi_ota(mac)
+            self._expire_wifi_ota(mac, staged)
+            self._notify_update(mac)
             return web.Response(status=404, text="Not found")
+        if int(staged.get("bytes_served") or 0) == 0 and self.bed_occupied_blocker(mac) is not None:
+            # Offered, but someone got into the bed since: nothing is written. A transfer that has
+            # begun is always finished. The offer is handed back for the next check-in.
+            staged["offers"] = max(0, int(staged.get("offers") or 0) - 1)
+            staged["close_nudges"] = min(int(staged.get("close_nudges") or 0), staged["offers"])
+            _LOGGER.info("Refused Wi-Fi OTA download mac=%s while the bed is occupied", mac)
+            return web.Response(status=503, headers={"Retry-After": "120"}, text="Bed occupied")
 
         image: bytes = staged["image"]
         total = len(image)
@@ -2795,6 +3033,7 @@ class OpenThingsHub:
                 )
             chunk = image[start : end + 1]
             staged["bytes_served"] = int(staged.get("bytes_served", 0)) + len(chunk)
+            staged["last_served_mono"] = time.monotonic()
             if end + 1 >= total:
                 staged["completed"] = True
                 _LOGGER.info(
@@ -2814,6 +3053,7 @@ class OpenThingsHub:
             )
 
         staged["bytes_served"] = int(staged.get("bytes_served", 0)) + total
+        staged["last_served_mono"] = time.monotonic()
         staged["completed"] = True
         _LOGGER.info(
             "Wi-Fi OTA transfer finished mac=%s token=%s total=%d",

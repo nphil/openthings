@@ -444,11 +444,9 @@ def test_session_headers_and_websocket_calibration_commands(tmp_path: Path) -> N
             assert any(k == "msg" and v["event"]["event"] == "status" for k, v in ws_msgs)
             assert 10 in subs
 
-            base = f"http://127.0.0.1:{hub.bound_http_port}"
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f"{base}/once", params={"action": "get"}) as r1:
-                    once_data = await r1.json()
-                    nonce = once_data["body"]["once"]
+            async def _login(session: aiohttp.ClientSession, base: str):
+                async with session.get(f"{base}/once", params={"action": "get"}, ssl=False) as r1:
+                    nonce = (await r1.json())["body"]["once"]
                 digest = hashlib.sha256(
                     f"{TEST_MAC}:{TEST_SECRET}:{nonce}".encode("utf-8")
                 ).hexdigest()
@@ -460,11 +458,23 @@ def test_session_headers_and_websocket_calibration_commands(tmp_path: Path) -> N
                     "hashmethod": "sha256",
                     "mfg_id": "23",
                 }
-                async with session.get(f"{base}/session", params=params) as r2:
-                    assert r2.status == 200
-                    assert r2.headers.get("X-Yow-Cmd") == "live"
-                    assert r2.headers.get("X-Yow-Live-Key") == derive_live_key(TEST_MAC, TEST_SECRET).hex()
-                    assert r2.headers.get("X-Yow-Live-Target") == f"127.0.0.1:{hub.bound_udp_port}"
+                return await session.get(f"{base}/session", params=params, ssl=False)
+
+            async with aiohttp.ClientSession() as session:
+                # Plain HTTP: the live key and the live command are held back, never sent.
+                r_plain = await _login(session, f"http://127.0.0.1:{hub.bound_http_port}")
+                assert r_plain.status == 200
+                assert "X-Yow-Live-Key" not in r_plain.headers
+                assert "X-Yow-Live-Target" not in r_plain.headers
+                assert r_plain.headers.get("X-Yow-Cmd") != "live"
+                assert hub.get_live_link(TEST_MAC)["state"] == "needs_tls"
+
+                # TLS: command, key and target arrive on the session response.
+                r2 = await _login(session, f"https://127.0.0.1:{hub.bound_tls_port}")
+                assert r2.status == 200
+                assert r2.headers.get("X-Yow-Cmd") == "live"
+                assert r2.headers.get("X-Yow-Live-Key") == derive_live_key(TEST_MAC, TEST_SECRET).hex()
+                assert r2.headers.get("X-Yow-Live-Target") == f"127.0.0.1:{hub.bound_udp_port}"
 
             # Tear down subscription cleanly
             subs.pop(10)()
