@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Snoring minutes from Detailed night data are no longer overcounted.** The hub counted every minute with any sound as snoring. A minute now counts, and keeps its loudness on the curve and in the snoring peak, only when the mat's own snoring detector rates it 50 % or more. A week of real nights had 354 "snoring" minutes, of which only 37 passed; those matched the normal report. Stored nights are recalculated, so earlier nights change too.
+
 ## 0.10.17
 
 ### Fixed

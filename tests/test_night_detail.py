@@ -155,6 +155,29 @@ def test_asleep_window_filtering_and_counts() -> None:
     assert abs(d["confidence_avg"] - expected) <= 0.1
 
 
+def test_loud_minutes_without_a_snore_verdict_are_not_snoring() -> None:
+    """Sound level alone is not snoring: only minutes the mat scores as probable snoring count."""
+    n = 60
+    rows = _rows(n)
+    # Room noise: loud, but the mat's snore probability is low (14 %, 49.9 %).
+    rows["SNORING"][T0 + 60 * 10] = {"snor_forest_output": 143, "snor_intensity": 150}
+    rows["SNORING"][T0 + 60 * 11] = {"snor_forest_output": 511, "snor_intensity": 90}
+    # Real snoring: 50 % exactly, and 90 %.
+    rows["SNORING"][T0 + 60 * 20] = {"snor_forest_output": 512, "snor_intensity": 12}
+    rows["SNORING"][T0 + 60 * 21] = {"snor_forest_output": 922, "snor_intensity": 40}
+    out = derive_night_detail(rows, _ts(n), T0, T0 + 60 * (n - 1))
+    d = out["detail"]
+    assert d["snore_minutes"] == 2
+    assert d["snore_intensity_max"] == 40
+    s = out["series"]["snore_intensity"]
+    assert s[10] == 0 and s[11] == 0 and s[20] == 12 and s[21] == 40
+
+    # A night with sound but no probable snoring: zero snoring minutes, no loudness peak.
+    quiet = _rows(n, SNORING={T0 + 60 * 5: {"snor_forest_output": 100, "snor_intensity": 200}})
+    d = derive_night_detail(quiet, _ts(n), T0, T0 + 60 * (n - 1))["detail"]
+    assert d["snore_minutes"] == 0 and d["snore_intensity_max"] is None
+
+
 def test_hrv_uses_only_clean_minutes_and_medians() -> None:
     n = 60
     rows = _rows(n)

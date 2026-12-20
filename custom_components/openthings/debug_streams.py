@@ -290,6 +290,11 @@ NIGHT_DETAIL_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 MIN_DETAIL_MINUTES = 30
 LOW_CONFIDENCE_BELOW = 45.0
+# `snor_intensity` is the sound level of a minute, not a snoring verdict; the mat's own snore
+# classifier (`snor_forest_output`) decides. A minute counts as snoring, and keeps its loudness,
+# only at this probability or above (week review on a real mat: below it the minutes were room
+# noise, at or above it they matched the normal report's snoring minutes).
+SNORE_PROBABLE_PCT = 50.0
 HRV_MIN_QUALITY = 50
 _FOREST_MAX = 1024.0
 _SERIES_KEYS = (
@@ -410,10 +415,17 @@ def derive_night_detail(
         for key, val in zip(("p_awake", "p_light", "p_deep", "p_rem"), probs):
             series[key].append(val)
         series["wake_probability"].append(wake)
-        intensity = sn.get("snor_intensity") if sn else None
+        raw_intensity = sn.get("snor_intensity") if sn else None
         prob = sn.get("snor_forest_output") if sn else None
+        prob_pct = None if prob is None else _pct(prob, _FOREST_MAX)
+        if raw_intensity is None or prob_pct is None:
+            intensity = None
+        elif prob_pct >= SNORE_PROBABLE_PCT:
+            intensity = raw_intensity
+        else:
+            intensity = 0  # sound, but not snoring
         series["snore_intensity"].append(intensity)
-        series["snore_probability"].append(None if prob is None else _pct(prob, _FOREST_MAX))
+        series["snore_probability"].append(prob_pct)
         count = lm.get("count_1min") if lm else None
         series["limb_movements"].append(count)
 
@@ -425,7 +437,7 @@ def derive_night_detail(
             continue
         conf_win.append(conf)
         if intensity is not None:
-            snore_win.append(intensity)
+            snore_win.append(intensity)  # 0 for minutes that are not snoring
         if count is not None:
             limb_win.append(count)
         h = hrv.get(m)
@@ -453,8 +465,9 @@ def derive_night_detail(
         detail["confidence_avg"] = round(sum(conf_win) / len(conf_win), 1)
     detail["low_confidence_minutes"] = sum(1 for c in conf_win if c < LOW_CONFIDENCE_BELOW)
     if snore_win:
-        detail["snore_intensity_max"] = max(snore_win)
-        detail["snore_minutes"] = sum(1 for v in snore_win if v > 0)
+        snoring = [v for v in snore_win if v > 0]
+        detail["snore_intensity_max"] = max(snoring) if snoring else None
+        detail["snore_minutes"] = len(snoring)
     if limb_win:
         detail["limb_movements"] = sum(limb_win)
         detail["limb_movements_per_hour"] = round(sum(limb_win) / (len(limb_win) / 60.0), 1)
