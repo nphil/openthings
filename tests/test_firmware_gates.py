@@ -56,5 +56,7 @@ def test_a_mat_that_never_checked_in_shows_unknown_not_a_remembered_state(tmp_pa
     sensor._restored_state = "on"  # what Home Assistant remembered from before the restart
     assert sensor.is_on is None
 
-    hub.devices[MAC].engine.ingest_event(74, 1_700_000_000)  # a real reading replaces unknown
+    # A real check-in records contact and delivers the reading; imported history alone would not.
+    hub.devices[MAC].last_seen = 1_700_000_000.0
+    hub.devices[MAC].engine.ingest_event(74, 1_700_000_000)
     assert sensor.is_on is not None
