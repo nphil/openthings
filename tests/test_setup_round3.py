@@ -293,3 +293,12 @@ def test_an_uploaded_image_is_offered_only_from_its_own_folder_and_never_replace
     assert custom is not None and custom.version == 212 and raw == make_container(212)
     default, _ = asyncio.run(onb_mod.async_find_local_firmware(_hass(tmp_path)))
     assert default is not None and default.version == RECOMMENDED_FIRMWARE
+
+
+def test_a_lower_version_uploaded_after_a_higher_one_is_the_file_that_gets_flashed(tmp_path: Path) -> None:
+    custom_dir = tmp_path / "openthings_firmware" / "custom"
+    onb_mod._save_validated_firmware_sync(custom_dir, make_container(120))
+    onb_mod._save_validated_firmware_sync(custom_dir, make_container(110))
+    assert sorted(p.name for p in custom_dir.iterdir()) == ["wsm02_yow_110.bin"], "only the last upload stays"
+    custom, raw = asyncio.run(onb_mod.async_find_custom_firmware(_hass(tmp_path), load_bytes=True))
+    assert custom is not None and custom.version == 110 and raw == make_container(110)

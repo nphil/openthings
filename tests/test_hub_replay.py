@@ -44,8 +44,8 @@ def make_hub(tmp_path: Path) -> OpenThingsHub:
 class Wire:
     """One keep-alive connection that speaks the mat's request bytes."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        self.reader, self.writer = reader, writer
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, hub: OpenThingsHub) -> None:
+        self.reader, self.writer, self.hub = reader, writer, hub
 
     @classmethod
     async def open(cls, hub: OpenThingsHub, secure: bool) -> "Wire":
@@ -53,8 +53,8 @@ class Wire:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            return cls(*await asyncio.open_connection("127.0.0.1", hub.bound_tls_port, ssl=ctx))
-        return cls(*await asyncio.open_connection("127.0.0.1", hub.bound_http_port))
+            return cls(*await asyncio.open_connection("127.0.0.1", hub.bound_tls_port, ssl=ctx), hub)
+        return cls(*await asyncio.open_connection("127.0.0.1", hub.bound_http_port), hub)
 
     async def send(self, raw: bytes) -> tuple[dict[str, str], dict[str, Any]]:
         self.writer.write(raw)
@@ -106,8 +106,16 @@ class Wire:
 async def everything_a_mat_sends(wire: Wire, sid: str, now: int) -> None:
     """Every request kind the stock firmware makes in a session; each must be accepted (status 0)."""
     assert (await wire.form("/v2/event", action="fire", sessionid=sid, type=74, epoch=now, userid=42))["status"] == 0
-    row = [{"model": 32, "format": "byvasistas", "types": [44, 11, 57], "vasistas": [{"date": now - 60, "values": [2, 54, 14]}]}]
+    # The real shape: parallel `types`, `dates` and `vasistas` (one row of values per minute).
+    row = [{"model": 32, "types": [44, 11, 57], "dates": [now - 60], "vasistas": [[2, 54, 14]]}]
     assert (await wire.form("/v2/measure", action="storewamhf", sessionid=sid, userid=42, measuregrps=json.dumps(row)))["status"] == 0
+    stored = [
+        night.samples[now - 60]
+        for night in wire.hub.devices[MAC].engine.nights.values()
+        if (now - 60) in night.samples
+    ]
+    assert stored, "the minute was not stored"
+    assert (stored[0].stage, stored[0].hr, stored[0].rr) == (2, 54, 14)
     csv = CSV.format(ts=now - 120)
     assert (await wire.form("/maint", action="store", source=1, type=4, sessionid=sid, mac=MAC, data=csv))["status"] == 0
     assert (await wire.binary_maint(sid, b"section\n1,2,3\n4,5,6\n"))["status"] == 0

@@ -1708,47 +1708,49 @@ async def async_probe_for_onboarding(
                     allow_noauth=allow_noauth,
                     min_seen_time=min_seen_time,
                 )
-                wifi_scan: dict[str, Any] = {"current_ssid": "", "networks": []}
-                scan_warning = ""
-                if scan_wifi:
-                    scan_budget = min(SCAN_SLICE_S, deadline_at - TEARDOWN_RESERVE_S - time.monotonic())
-                    scan_warning = (
-                        "The mat did not finish listing Wi-Fi networks. Type the network name yourself, "
-                        "or check again to scan once more."
-                    )
-                    if scan_budget < MIN_SCAN_S:
-                        trail_note(addr, "no time left for a Wi-Fi scan", active=False)
-                    else:
-                        trail_note(addr, "scanning for Wi-Fi networks")
-                        try:
-                            # The scan has its own time slice: running out of it must keep the identification.
-                            wifi_scan = await asyncio.wait_for(
-                                scan_wifi_on_stream(stream, timeout=scan_budget), timeout=scan_budget + 1.0
-                            )
-                            scan_warning = ""
-                        except Exception as scan_err:  # noqa: BLE001
-                            _LOGGER.warning("Wi-Fi scan on %s did not finish: %s", addr, scan_err)
-                            trail_note(addr, f"Wi-Fi scan did not finish ({type(scan_err).__name__})", active=False)
-                trail_note(addr, "probe finished")
-                return {
-                    "ok": True,
-                    "address": addr,
-                    "mac": normalize_mac(probe.get("mac") or ""),
-                    "pid": probe.get("pid"),
-                    "mfg_id": probe.get("mfg_id") or "",
-                    "firmware_version": probe.get("firmware_version"),
-                    "bootloader_version": probe.get("bootloader_version"),
-                    "secret": probe.get("secret"),
-                    "source": adv.get("source"),
-                    "rssi": adv.get("rssi"),
-                    "saved_ssid": wifi_scan.get("current_ssid", ""),
-                    "aps": wifi_scan.get("networks", []),
-                    "probe": probe,
-                    "auth_mode": str(probe.get("_auth_mode") or "noauth"),
-                    "adv": adv,
-                    "wifi_scan": wifi_scan,
-                    "scan_warning": scan_warning,
-                }
+            # The scan runs outside the overall limit: it has its own slice and its own hard stop, so
+            # the limit cannot cancel it and throw away a mat that is already identified.
+            wifi_scan: dict[str, Any] = {"current_ssid": "", "networks": []}
+            scan_warning = ""
+            if scan_wifi:
+                scan_budget = min(SCAN_SLICE_S, deadline_at - TEARDOWN_RESERVE_S - time.monotonic())
+                scan_warning = (
+                    "The mat did not finish listing Wi-Fi networks. Type the network name yourself, "
+                    "or check again to scan once more."
+                )
+                if scan_budget < MIN_SCAN_S:
+                    trail_note(addr, "no time left for a Wi-Fi scan", active=False)
+                else:
+                    trail_note(addr, "scanning for Wi-Fi networks")
+                    try:
+                        # The scan has its own time slice: running out of it must keep the identification.
+                        wifi_scan = await asyncio.wait_for(
+                            scan_wifi_on_stream(stream, timeout=scan_budget), timeout=scan_budget + 1.0
+                        )
+                        scan_warning = ""
+                    except Exception as scan_err:  # noqa: BLE001
+                        _LOGGER.warning("Wi-Fi scan on %s did not finish: %s", addr, scan_err)
+                        trail_note(addr, f"Wi-Fi scan did not finish ({type(scan_err).__name__})", active=False)
+            trail_note(addr, "probe finished")
+            return {
+                "ok": True,
+                "address": addr,
+                "mac": normalize_mac(probe.get("mac") or ""),
+                "pid": probe.get("pid"),
+                "mfg_id": probe.get("mfg_id") or "",
+                "firmware_version": probe.get("firmware_version"),
+                "bootloader_version": probe.get("bootloader_version"),
+                "secret": probe.get("secret"),
+                "source": adv.get("source"),
+                "rssi": adv.get("rssi"),
+                "saved_ssid": wifi_scan.get("current_ssid", ""),
+                "aps": wifi_scan.get("networks", []),
+                "probe": probe,
+                "auth_mode": str(probe.get("_auth_mode") or "noauth"),
+                "adv": adv,
+                "wifi_scan": wifi_scan,
+                "scan_warning": scan_warning,
+            }
         finally:
             await async_safe_teardown(client, addr)
             trail_end(addr)
