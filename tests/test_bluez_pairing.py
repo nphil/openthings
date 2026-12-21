@@ -287,8 +287,13 @@ def _local_adapter(
     bondable: bool | None = True,
     pair: Any = None,
     on_forget: Any = None,
+    key_before: bool = False,
 ) -> list[str]:
     events: list[str] = []
+
+    async def keys(adapters: list[str], address: str) -> set[str]:
+        events.append("keys")
+        return set(adapters) if key_before else set()
 
     @asynccontextmanager
     async def window(address: str):  # type: ignore[no-untyped-def]
@@ -313,6 +318,8 @@ def _local_adapter(
         return on_forget() if on_forget else False
 
     monkeypatch.setattr(ble_mod, "has_local_adapter", lambda _h: True)
+    monkeypatch.setattr(ble_mod, "local_adapters", lambda _h: ["hci0"])
+    monkeypatch.setattr(ble_mod.bluez_pairing, "adapters_with_key", keys)
     monkeypatch.setattr(ble_mod.bluez_pairing, "pairing_window", window)
     monkeypatch.setattr(ble_mod.bluez_pairing, "adapter_bondable", bondable_now)
     monkeypatch.setattr(ble_mod.bluez_pairing, "pair_device", pair_device)
@@ -378,7 +385,7 @@ def test_on_the_first_check_a_key_the_mat_lost_is_dropped_and_the_second_attempt
     mat = _BondOnlyMat(*LAYOUT_2)
     _connect(monkeypatch, mat)
     pair, forget, _stale = _stale_key(mat)
-    events = _local_adapter(monkeypatch, mat, pair=pair, on_forget=forget)
+    events = _local_adapter(monkeypatch, mat, pair=pair, on_forget=forget, key_before=True)
     monkeypatch.setattr(ble_mod, "START_NOTIFY_TIMEOUT_S", 0.05)
 
     _client, _stream, _adv, probe = asyncio.run(
@@ -394,23 +401,79 @@ def test_outside_the_first_check_a_bond_is_never_removed(monkeypatch: pytest.Mon
     mat = _BondOnlyMat(*LAYOUT_2)
     _connect(monkeypatch, mat)
     pair, forget, _stale = _stale_key(mat)
-    events = _local_adapter(monkeypatch, mat, pair=pair, on_forget=forget)
+    events = _local_adapter(monkeypatch, mat, pair=pair, on_forget=forget, key_before=True)
     monkeypatch.setattr(ble_mod, "START_NOTIFY_TIMEOUT_S", 0.05)
 
     with pytest.raises(BleStepTimeoutError):
         asyncio.run(ble_mod._connect_and_auth(None, ADDRESS, allow_noauth=True))
-    assert not any(e.startswith("forget") for e in events)
+    assert not any(e.startswith("forget") for e in events) and "keys" not in events
 
 
-def test_a_fresh_pairing_that_still_stalls_keeps_its_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_key_made_during_this_check_is_kept_even_if_the_mat_stays_silent(monkeypatch: pytest.MonkeyPatch) -> None:
+    # No key before connecting; the mat paired itself at connect, so BlueZ now says "already paired".
     mat = _BondOnlyMat(*LAYOUT_2)
     _connect(monkeypatch, mat)
-    events = _local_adapter(monkeypatch, mat, pair=lambda: "paired")  # paired, yet the mat stays silent
+    events = _local_adapter(monkeypatch, mat, pair=lambda: "already paired")
     monkeypatch.setattr(ble_mod, "START_NOTIFY_TIMEOUT_S", 0.05)
 
     with pytest.raises(BleStepTimeoutError):
         asyncio.run(ble_mod._connect_and_auth(None, ADDRESS, allow_noauth=True, forget_old_bond=True))
-    assert not any(e.startswith("forget") for e in events)
+    assert "keys" in events and not any(e.startswith("forget") for e in events)
+
+
+class _LaterFailureMat(_BondOnlyMat):
+    """Bonded and working: notifications turn on, then a write fails in the Bluetooth stack."""
+
+    async def write_gatt_char(self, uuid: str, data: bytes, response: bool = False) -> None:
+        class BleakError(Exception):
+            __module__ = "bleak.exc"
+
+        raise BleakError("Not connected")
+
+
+def test_a_valid_key_is_kept_when_a_later_step_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    mat = _LaterFailureMat(*LAYOUT_2, properties=("notify", "write"))
+    mat.paired = True
+    _connect(monkeypatch, mat)
+    events = _local_adapter(monkeypatch, mat, pair=lambda: "already paired", on_forget=lambda: True, key_before=True)
+
+    with pytest.raises(Exception):  # noqa: B017 - the connector's error, whatever its type
+        asyncio.run(ble_mod._connect_and_auth(None, ADDRESS, allow_noauth=True, forget_old_bond=True))
+    assert not any(e.startswith("forget") for e in events), "notifications were on: the key worked"
+
+
+class _SecurityErrorMat(_BondOnlyMat):
+    """Pairing first fails; the first write then asks for security, as an unpaired link does."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.paired = True  # notifications work; the write is what needs the bond
+        self.bonded = False
+
+    async def write_gatt_char(self, uuid: str, data: bytes, response: bool = False) -> None:
+        if not self.bonded:
+            raise RuntimeError("[org.bluez.Error.NotPermitted] Insufficient authentication")
+        await super().write_gatt_char(uuid, data, response)
+
+    async def pair(self) -> None:
+        raise AssertionError("bleak's pair() marks the mat trusted; BlueZ pairing must go through pair_device")
+
+
+def test_the_pairing_after_a_security_error_also_stays_off_bleak_on_bluez(monkeypatch: pytest.MonkeyPatch) -> None:
+    mat = _SecurityErrorMat(*LAYOUT_2)
+    _connect(monkeypatch, mat)
+    calls: list[str] = []
+
+    def pair() -> str:
+        calls.append("pair_device")
+        if len(calls) == 1:
+            raise bp.BluezCallError("Pair", "org.bluez.Error.AuthenticationCanceled")
+        mat.bonded = True
+        return "paired"
+
+    _local_adapter(monkeypatch, mat, pair=pair)
+    _client, _stream, _adv, probe = asyncio.run(ble_mod._connect_and_auth(None, ADDRESS, allow_noauth=True))
+    assert probe["firmware_version"] == 6201 and calls == ["pair_device", "pair_device"]
 
 
 def test_when_bluez_refuses_the_agent_the_answer_says_what_to_fix(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -431,7 +494,7 @@ def test_when_bluez_refuses_the_agent_the_answer_says_what_to_fix(monkeypatch: p
     assert events.count("enter") == events.count("exit") == 2, "one window per attempt, always closed"
     code, message, advice = classify_onboarding_error(caught.value, "preflight")
     assert code == "ble_pairing_off" and "could not switch on Bluetooth pairing" in message
-    assert "AccessDenied" in advice and "root" in advice and "AlwaysPairable" not in advice
+    assert "AccessDenied" in advice and "D-Bus system bus" in advice and "AlwaysPairable" not in advice
 
 
 def test_a_cancel_during_cleanup_still_closes_the_pairing_window(monkeypatch: pytest.MonkeyPatch) -> None:

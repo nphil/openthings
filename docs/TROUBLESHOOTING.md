@@ -22,7 +22,7 @@ The mat was seen, but the Bluetooth adapter of the computer did not finish a ste
 
 - This is not a problem with the mat or its key. Resetting the mat does not help.
 - The mat turns on its setup channel only on a paired (bonded) Bluetooth link. Through an adapter of the Home Assistant computer (BlueZ), OpenThings handles that pairing itself: it registers a pairing agent with BlueZ while it talks to the mat, pairs first, and on the first check removes a pairing key the computer kept from before the mat was reset. The report's step list shows `connected through local adapter hci0; pairing agent on (adapter allows bonding: yes)` and then `paired` when that worked.
-- `ble_pairing_off` means BlueZ refused to register the agent (the report names its error). Home Assistant needs to run as root with the host's D-Bus system bus, as the official container does; fix that, restart Home Assistant, then **Retry**.
+- `ble_pairing_off` means OpenThings could not register the agent with BlueZ (the report names the error). Check that Home Assistant can reach the host's D-Bus system bus and may register a Bluetooth agent there, as the official container can; then restart Home Assistant and **Retry**.
 - An **ESPHome Bluetooth proxy** (`bluetooth_proxy: { active: true }`) within a few metres of the mat needs none of this; it is the path the project tests on its own mats.
 - To keep the adapter: use a USB 2 port with an extension cable away from USB 3 devices and Wi-Fi dongles, restart Bluetooth on the host, then **Retry**.
 - Click **Copy report for GitHub**. The report lists every Bluetooth step with its time (also for a check that is still running), the adapter type, the bleak, bleak-retry-connector and habluetooth versions and the BlueZ version when it can be read.
