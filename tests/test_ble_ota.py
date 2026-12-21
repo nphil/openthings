@@ -388,6 +388,40 @@ def test_owner_address_and_wifi_join_work_when_every_notification_arrives_twice(
     asyncio.run(_run())
 
 
+def test_owner_address_save_skips_a_late_copy_of_the_previous_reply() -> None:
+    """A copy of the "start" reply that arrives while the first chunk is being written comes
+    after the pre-send purge; only the reply that echoes the chunk command may answer it."""
+
+    async def _run() -> None:
+        stream = WppStream(None, WPP_CHAR_UUIDS[0], use_response=True)
+        client = _FakeWifiClient(stream)
+        stream.client = client
+        deliver = stream.on_notify
+        prev: list[bytes] = []
+
+        def _late_copy(sender: object, data: bytearray) -> None:
+            if bytes(data[1:3]) == b"\x01\x70":  # an owner reply; byte 10 is the echoed operation
+                if prev and prev[0][10] == 2 and data[10] == 3:
+                    deliver(sender, bytearray(prev[0]))
+                prev[:] = [bytes(data)]
+            deliver(sender, data)
+
+        stream.on_notify = _late_copy  # type: ignore[method-assign]
+        res = await configure_wifi_on_stream(
+            stream,
+            "HomeNet",
+            "goodpass",
+            owner_host="192.0.2.10:8445",
+            owner_transport="https",
+            reboot_after=False,
+            client=client,
+        )
+        assert res["owner_updated"] is True
+        assert client.owner_host == "192.0.2.10:8445"
+
+    asyncio.run(_run())
+
+
 def test_cleanup_still_disconnects_a_client_whose_link_already_dropped() -> None:
     """With a local adapter, disconnect() is what closes bleak's D-Bus connection; skipping it
     once the mat rebooted left a notification subscription that doubled the next session."""

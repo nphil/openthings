@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.2
 
 ### Fixed
 - **Setup through a Bluetooth adapter of the Home Assistant computer: the Wi-Fi step failed with "Owner write op=3 rejected"** (GitHub issue 3). After the mat rebooted (for example after its firmware update), OpenThings skipped closing the old connection because the link was already down. With a local adapter that left bleak's D-Bus connection open, and BlueZ kept its notification subscription; since the mat is now paired, BlueZ turned that subscription back on at the next connection, so every reply arrived twice and the second "start saving the address" reply was read as the answer to the next command. Cleanup now always closes the connection, even after the mat dropped the link. A request also ignores replies that were queued before it was sent, and the address save accepts only the reply to the command it sent. Restart Home Assistant after updating, so a connection left open by 0.11.1 goes away.
