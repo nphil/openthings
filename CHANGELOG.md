@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Setup through a Bluetooth adapter of the Home Assistant computer no longer stalls at "Turning on notifications"** (GitHub issue 3). The mat turns on its setup channel only on a paired link, and BlueZ allows pairing only while a pairing agent is registered or `AlwaysPairable` is set, which a Home Assistant Container host usually lacks. OpenThings now registers its own agent (Just Works, confirming only the mat being set up) for the length of each connection through a local adapter, pairs before turning on notifications, and removes a pairing key the computer kept from before the mat was reset. If BlueZ refuses the agent and pairing stays off, the wizard says so (`ble_pairing_off`) and names the one setting to change. Proxies are unaffected.
+
 ## 0.11.0
 
 ### Before you update
