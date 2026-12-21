@@ -1893,8 +1893,8 @@ async def _owner_cmd(stream: WppStream, val: bytes) -> bytes:
     Every owner command shares one frame type and the mat echoes the operation it ran, so
     a repeated reply to the previous operation is skipped instead of read as this one's.
     """
-    deadline = time.monotonic() + 8.0
     fr = await stream.request(0x0170, tlv_encode(0x0170, val), timeout=8.0)
+    deadline = time.monotonic() + 8.0  # skipping stale replies gets its own window after the write
     while True:
         rep = next((bytes.fromhex(t["hex"]) for t in fr["tlvs"] if t["type"] == 0x0170), None)
         if rep is None:
