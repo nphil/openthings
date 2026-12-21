@@ -527,3 +527,18 @@ def test_the_wizard_first_check_asks_for_old_keys_to_be_checked(monkeypatch: pyt
     with pytest.raises(RuntimeError):
         asyncio.run(ble_mod.async_probe_for_onboarding(None, ADDRESS))
     assert seen == [True, False]
+
+
+def test_a_key_that_got_notifications_going_is_kept_when_the_later_pairing_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Notifications turn on with the old key, the first write asks for more security, and the
+    # pairing that follows fails: the key did work, so it stays.
+    mat = _SecurityErrorMat(*LAYOUT_2)
+    _connect(monkeypatch, mat)
+
+    def pair() -> str:
+        raise bp.BluezCallError("Pair", "org.bluez.Error.AuthenticationFailed")
+
+    events = _local_adapter(monkeypatch, mat, pair=pair, on_forget=lambda: True, key_before=True)
+    with pytest.raises(Exception):  # noqa: B017 - the adapter's refusal, whatever its type
+        asyncio.run(ble_mod._connect_and_auth(None, ADDRESS, allow_noauth=True, forget_old_bond=True))
+    assert not any(e.startswith("forget") for e in events)
