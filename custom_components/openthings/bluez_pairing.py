@@ -1,19 +1,19 @@
 """Pairing a mat through a Bluetooth adapter of this computer (BlueZ), not through a proxy.
 
 The mat only turns on notifications of its setup channel on an encrypted, bonded link. An ESPHome
-proxy accepts the mat's request for that by itself. BlueZ does not, unless the computer has a
-pairing agent: the kernel starts every adapter it manages with bonding off, and bluetoothd turns
-it on only when a default agent is registered or `AlwaysPairable = true` is set in its config. A
-Home Assistant Container host usually has neither, so the kernel answers the mat's request with
-"pairing not supported", the mat never answers the notification step, and the setup stalls there.
+proxy accepts the mat's request for that by itself. BlueZ needs a pairing agent: the kernel starts
+every adapter it manages with bonding off, bluetoothd turns it on when an agent becomes the
+default one, and newer kernels also ask bluetoothd to confirm every Just Works pairing, which it
+refuses when no agent exists. A Home Assistant Container host usually has no agent, so the mat's
+request to pair is turned down, the mat never answers the notification step, and setup stalls.
 
 For the time a Bluetooth task talks to a mat through a local adapter, OpenThings therefore
 registers its own agent with BlueZ, capability `NoInputNoOutput` (Just Works, the method the mat
-uses), and makes it the default agent: that is what makes the adapter allow bonding. The agent
-confirms requests only for the mats being worked on and refuses every other device. When the last
-task ends it is removed again and BlueZ is back to how it was (bluetoothd also drops it by itself
-if Home Assistant stops). A bond this computer kept from before a mat was reset is removed before
-a mat in setup is checked: the reset mat no longer has that key, so encrypting with it can only fail.
+uses). BlueZ makes the first registered agent the default one; an agent the host already has
+stays the default. The agent confirms requests only for the mats being worked on and refuses
+every other device. The pairing itself is started over the agent's own connection, so BlueZ uses
+this agent for it and the mat is not marked as trusted. When the last task ends the agent is
+removed again (bluetoothd also drops it by itself if Home Assistant stops).
 
 Nothing here runs for proxies, on systems without BlueZ, or when the system bus is unreachable;
 then the task continues as before and the step trail says why.
@@ -26,6 +26,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import logging
+import time
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ AGENT_PATH = "/org/openthings/pairing_agent"
 AGENT_CAPABILITY = "NoInputNoOutput"
 DBUS_TIMEOUT_S = 3.0  # one D-Bus call to bluetoothd; it answers in milliseconds when it is healthy
 
-try:  # dbus-fast comes with bleak on Linux; elsewhere (and in some test setups) it is absent
+try:  # dbus-fast comes with bleak on Linux; elsewhere it is absent
     from dbus_fast import BusType, DBusError, Message, MessageType
     from dbus_fast.aio import MessageBus
     from dbus_fast.service import ServiceInterface, method
@@ -50,6 +51,12 @@ except ImportError:  # pragma: no cover - not Linux
 def device_path(adapter: str, address: str) -> str:
     """BlueZ's object path of a device on an adapter (`hci0`)."""
     return f"/org/bluez/{adapter}/dev_{address.strip().upper().replace(':', '_')}"
+
+
+def adapter_of_path(path: str) -> str:
+    """`hci0` for `/org/bluez/hci0/dev_...`, else ""."""
+    parts = str(path or "").split("/")
+    return parts[3] if len(parts) > 4 and parts[1:3] == ["org", "bluez"] and parts[3].startswith("hci") else ""
 
 
 def _device_address(path: str) -> str:
@@ -110,7 +117,7 @@ class BluezCallError(RuntimeError):
     """bluetoothd answered a call with an error (its D-Bus error name is kept, nothing secret)."""
 
     def __init__(self, member: str, name: str, text: str = "") -> None:
-        super().__init__(f"{member}: {name}" + (f" ({text[:120]})" if text else ""))
+        super().__init__(f"[{name}] {member}" + (f": {text[:120]}" if text else ""))
         self.name = name
 
 
@@ -120,12 +127,20 @@ async def _connect_bus() -> Any:
     return await asyncio.wait_for(MessageBus(bus_type=BusType.SYSTEM).connect(), timeout=DBUS_TIMEOUT_S)
 
 
-async def _call(bus: Any, path: str, interface: str, member: str, signature: str = "", body: list[Any] | None = None) -> list[Any]:
+async def _call(
+    bus: Any,
+    path: str,
+    interface: str,
+    member: str,
+    signature: str = "",
+    body: list[Any] | None = None,
+    timeout: float = DBUS_TIMEOUT_S,
+) -> list[Any]:
     reply = await asyncio.wait_for(
         bus.call(
             Message(destination=BLUEZ, path=path, interface=interface, member=member, signature=signature, body=body or [])
         ),
-        timeout=DBUS_TIMEOUT_S,
+        timeout=timeout,
     )
     if reply.message_type == MessageType.ERROR:
         text = str(reply.body[0]) if reply.body else ""
@@ -139,11 +154,24 @@ async def _get_property(bus: Any, path: str, interface: str, name: str) -> Any:
     return getattr(value, "value", value)
 
 
-async def _adapter_bondable(bus: Any, adapter: str) -> bool | None:
+def _disconnect(bus: Any) -> None:
     try:
-        return bool(await _get_property(bus, f"/org/bluez/{adapter}", "org.bluez.Adapter1", "Pairable"))
-    except Exception:  # noqa: BLE001 - only for the step trail
-        return None
+        bus.disconnect()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@asynccontextmanager
+async def _bus() -> AsyncIterator[Any]:
+    """The agent's connection while it is registered, otherwise a short-lived one."""
+    if _REGISTRATION.bus is not None:
+        yield _REGISTRATION.bus
+        return
+    bus = await _connect_bus()
+    try:
+        yield bus
+    finally:
+        _disconnect(bus)
 
 
 class _AgentRegistration:
@@ -154,7 +182,6 @@ class _AgentRegistration:
         self.bus: Any = None
         self.agent: _PairingAgent | None = None
         self.users = 0
-        self.problem = ""
 
     async def acquire(self, address: str) -> str:
         """Register (or reuse) the agent for this mat; returns "" or why it is not available."""
@@ -166,23 +193,18 @@ class _AgentRegistration:
                     bus = await _connect_bus()
                     bus.export(AGENT_PATH, agent)
                     await _call(bus, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", "os", [AGENT_PATH, AGENT_CAPABILITY])
-                    try:
-                        await _call(bus, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", "o", [AGENT_PATH])
-                    except Exception:
-                        await _call(bus, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", "o", [AGENT_PATH])
-                        raise
                 except Exception as err:  # noqa: BLE001 - the task goes on without it and says why
                     if bus is not None:
                         _disconnect(bus)
-                    self.problem = f"{type(err).__name__}: {str(err)[:160]}"
-                    _LOGGER.warning("Bluetooth pairing agent could not be registered with BlueZ: %s", self.problem)
-                    return self.problem
+                    problem = f"{type(err).__name__}: {str(err)[:160]}"
+                    _LOGGER.warning("Bluetooth pairing agent could not be registered with BlueZ: %s", problem)
+                    return problem
                 except BaseException:
                     # Cancelled halfway: closing our bus connection makes bluetoothd drop the agent.
                     if bus is not None:
                         _disconnect(bus)
                     raise
-                self.bus, self.agent, self.problem = bus, agent, ""
+                self.bus, self.agent = bus, agent
                 _LOGGER.info("Bluetooth pairing agent registered with BlueZ for mat setup")
             key = address.strip().upper()
             self.agent.allowed[key] = self.agent.allowed.get(key, 0) + 1
@@ -212,66 +234,69 @@ class _AgentRegistration:
             _LOGGER.info("Bluetooth pairing agent removed from BlueZ")
 
 
-def _disconnect(bus: Any) -> None:
-    try:
-        bus.disconnect()
-    except Exception:  # noqa: BLE001
-        pass
-
-
 _REGISTRATION = _AgentRegistration()
 
 
 @asynccontextmanager
-async def pairing_window(address: str, adapter: str = "") -> AsyncIterator[dict[str, Any]]:
-    """While inside, BlueZ may bond with this mat (Just Works) through a local adapter.
+async def pairing_window(address: str) -> AsyncIterator[str]:
+    """While inside, BlueZ can pair with this mat (Just Works). Yields "on" or why the agent is missing.
 
-    Yields what the step trail needs: `agent` ("on" or why not) and `bondable`, whether the
-    adapter now allows bonding (None when unknown). Leaving it, also by cancellation, removes the
-    agent once no other task needs it.
+    Leaving it, also by cancellation, removes the agent once no other task needs it.
     """
     problem = await _REGISTRATION.acquire(address)
-    state: dict[str, Any] = {"agent": problem or "on", "bondable": None}
     try:
-        if adapter:
-            if problem:
-                state["bondable"] = await _read_bondable(adapter)
-            else:
-                state["bondable"] = await _adapter_bondable(_REGISTRATION.bus, adapter)
-        yield state
+        yield problem or "on"
     finally:
         if not problem:
             await asyncio.shield(_REGISTRATION.release(address))
 
 
-async def _read_bondable(adapter: str) -> bool | None:
+async def adapter_bondable(adapter: str) -> bool | None:
+    """Whether the adapter allows bonding now (BlueZ's `Pairable`); None when it cannot be read."""
     try:
-        bus = await _connect_bus()
+        async with _bus() as bus:
+            return bool(await _get_property(bus, f"/org/bluez/{adapter}", "org.bluez.Adapter1", "Pairable"))
     except Exception:  # noqa: BLE001 - only for the step trail
         return None
-    try:
-        return await _adapter_bondable(bus, adapter)
-    finally:
-        _disconnect(bus)
 
 
-async def forget_stale_bond(adapters: list[str], address: str) -> list[str]:
-    """Remove this computer's old pairing key for a mat that is about to be checked in setup mode.
+async def pair_device(adapter: str, address: str, timeout: float) -> str:
+    """Pair (bond) with the connected mat over the agent's connection: "paired" or "already paired".
 
-    Only on the given local adapters, only when BlueZ says the mat is paired or bonded there and
-    not connected. Returns the adapters it was removed from. Errors are logged, never raised.
+    Raises BluezCallError when BlueZ refuses and TimeoutError when pairing does not finish in time.
     """
-    removed: list[str] = []
-    if not adapters or MessageBus is None:
-        return removed
+    path = device_path(adapter, address)
+    deadline = time.monotonic() + timeout
+    async with _bus() as bus:
+        if await _get_property(bus, path, "org.bluez.Device1", "Paired"):
+            return "already paired"
+        try:
+            await _call(bus, path, "org.bluez.Device1", "Pair", timeout=max(0.1, deadline - time.monotonic()))
+        except BluezCallError as err:
+            if err.name.endswith(".AlreadyExists"):
+                return "already paired"
+            if not err.name.endswith(".InProgress"):
+                raise
+            # The mat asked first and that pairing is running: wait for it to finish.
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.5)
+                if await _get_property(bus, path, "org.bluez.Device1", "Paired"):
+                    return "paired"
+            raise TimeoutError from err
+        return "paired"
+
+
+async def forget_stale_bond(adapter: str, address: str) -> bool:
+    """Remove this computer's pairing key for a mat that cannot be using it any more.
+
+    Only on that adapter, only when BlueZ says the mat is paired or bonded there and not
+    connected. Returns whether it was removed. Errors and timeouts are logged, never raised.
+    """
+    if not adapter or MessageBus is None:
+        return False
+    path = device_path(adapter, address)
     try:
-        bus = await _connect_bus()
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("No D-Bus for checking old Bluetooth pairing keys: %s", err)
-        return removed
-    try:
-        for adapter in adapters:
-            path = device_path(adapter, address)
+        async with _bus() as bus:
             try:
                 paired = bool(await _get_property(bus, path, "org.bluez.Device1", "Paired"))
                 try:
@@ -280,16 +305,12 @@ async def forget_stale_bond(adapters: list[str], address: str) -> list[str]:
                     bonded = False  # BlueZ before 5.67 has no Bonded property
                 connected = bool(await _get_property(bus, path, "org.bluez.Device1", "Connected"))
             except BluezCallError:
-                continue  # BlueZ does not know the mat on this adapter: nothing to remove
+                return False  # BlueZ does not know the mat on this adapter: nothing to remove
             if not (paired or bonded) or connected:
-                continue
-            try:
-                await _call(bus, f"/org/bluez/{adapter}", "org.bluez.Adapter1", "RemoveDevice", "o", [path])
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("Could not remove the old Bluetooth pairing key of a mat on %s: %s", adapter, err)
-                continue
-            removed.append(adapter)
-            _LOGGER.info("Removed an old Bluetooth pairing key of a mat in setup on %s", adapter)
-    finally:
-        _disconnect(bus)
-    return removed
+                return False
+            await _call(bus, f"/org/bluez/{adapter}", "org.bluez.Adapter1", "RemoveDevice", "o", [path])
+    except Exception as err:  # noqa: BLE001 - checking for an old key must never stop a setup
+        _LOGGER.warning("Could not check or remove the Bluetooth pairing key of a mat on %s: %s", adapter, err)
+        return False
+    _LOGGER.info("Removed a Bluetooth pairing key the mat no longer has on %s", adapter)
+    return True

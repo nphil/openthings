@@ -277,11 +277,12 @@ def _classify_bluetooth_error(err: BaseException, stage: str) -> tuple[str, str,
         if err.pairing_blocked:
             return (
                 "ble_pairing_off",
-                f"{err.step} got no answer: this computer's Bluetooth does not allow pairing, which the mat needs.",
-                "OpenThings could not switch pairing on for the setup "
-                f"({err.pairing_blocked[:120]}). On the host, set AlwaysPairable = true in "
-                "/etc/bluetooth/main.conf, restart Bluetooth there (systemctl restart bluetooth), then click "
-                "Retry. An ESPHome Bluetooth proxy near the mat also works and needs none of this.",
+                f"{err.step} got no answer: Home Assistant could not switch on Bluetooth pairing, which the mat needs.",
+                "The mat only answers over a paired link, and pairing through this computer's adapter needs a "
+                "pairing agent that BlueZ refused to register for OpenThings "
+                f"({err.pairing_blocked[:120]}). Home Assistant has to run as root with the host's D-Bus "
+                "system bus (the official container does); fix that, restart Home Assistant and click Retry. "
+                "An ESPHome Bluetooth proxy near the mat works without any of this.",
             )
         return (
             "ble_stalled",
