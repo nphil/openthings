@@ -1435,6 +1435,7 @@ async def _connect_and_auth(
         agent = ""  # "on", why the agent is missing, or "" when no local adapter is involved
         bluez_adapter = ""
         keys_before: set[str] = set()  # local adapters that held a key for the mat before connecting
+        notified = False  # notifications turned on at some point in this attempt: the link was secured
         try:
             if has_local_adapter(hass):
                 if forget_old_bond and attempt == 1:
@@ -1478,7 +1479,7 @@ async def _connect_and_auth(
                 await _pair_through_local_adapter(client, addr, bluez_adapter, agent)
 
             async def _start_and_probe() -> dict[str, Any]:
-                nonlocal subscribed
+                nonlocal subscribed, notified
                 t_p0 = time.monotonic()
                 trail_note(addr, "turning notifications on")
                 try:
@@ -1487,7 +1488,7 @@ async def _connect_and_auth(
                     )
                 except TimeoutError as err:
                     raise BleStepTimeoutError("Turning on notifications", START_NOTIFY_TIMEOUT_S) from err
-                subscribed = True
+                subscribed = notified = True
                 _LOGGER.info(
                     "BLE start_notify OK %s (%.1fs)", addr, time.monotonic() - t_p0
                 )
@@ -1672,7 +1673,7 @@ async def _connect_and_auth(
                 )
             finally:
                 await pairing.aclose()
-            if bluez_adapter in keys_before and not subscribed and is_bt_layer_error(err):
+            if bluez_adapter in keys_before and not notified and is_bt_layer_error(err):
                 # Setup follows a reset, and securing the link with a key BlueZ kept from before failed:
                 # the mat no longer has that key. The second attempt pairs from scratch.
                 if await bluez_pairing.forget_stale_bond(bluez_adapter, addr):
