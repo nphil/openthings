@@ -134,13 +134,13 @@ async def _call(
     member: str,
     signature: str = "",
     body: list[Any] | None = None,
-    timeout: float = DBUS_TIMEOUT_S,
+    timeout: float | None = None,
 ) -> list[Any]:
     reply = await asyncio.wait_for(
         bus.call(
             Message(destination=BLUEZ, path=path, interface=interface, member=member, signature=signature, body=body or [])
         ),
-        timeout=timeout,
+        timeout=timeout or DBUS_TIMEOUT_S,
     )
     if reply.message_type == MessageType.ERROR:
         text = str(reply.body[0]) if reply.body else ""
@@ -286,6 +286,33 @@ async def pair_device(adapter: str, address: str, timeout: float) -> str:
         return "paired"
 
 
+async def _has_key(bus: Any, path: str) -> bool:
+    paired = bool(await _get_property(bus, path, "org.bluez.Device1", "Paired"))
+    try:
+        bonded = bool(await _get_property(bus, path, "org.bluez.Device1", "Bonded"))
+    except BluezCallError:
+        bonded = False  # BlueZ before 5.67 has no Bonded property
+    return paired or bonded
+
+
+async def adapters_with_key(adapters: list[str], address: str) -> set[str]:
+    """The adapters on which BlueZ holds a pairing key for the mat right now. Errors count as none."""
+    found: set[str] = set()
+    if not adapters or MessageBus is None:
+        return found
+    try:
+        async with _bus() as bus:
+            for adapter in adapters:
+                try:
+                    if await _has_key(bus, device_path(adapter, address)):
+                        found.add(adapter)
+                except BluezCallError:
+                    continue  # BlueZ does not know the mat on this adapter
+    except Exception as err:  # noqa: BLE001 - only decides whether an old key may be removed later
+        _LOGGER.debug("Could not read the Bluetooth pairing keys of a mat: %s", err)
+    return found
+
+
 async def forget_stale_bond(adapter: str, address: str) -> bool:
     """Remove this computer's pairing key for a mat that cannot be using it any more.
 
@@ -298,15 +325,11 @@ async def forget_stale_bond(adapter: str, address: str) -> bool:
     try:
         async with _bus() as bus:
             try:
-                paired = bool(await _get_property(bus, path, "org.bluez.Device1", "Paired"))
-                try:
-                    bonded = bool(await _get_property(bus, path, "org.bluez.Device1", "Bonded"))
-                except BluezCallError:
-                    bonded = False  # BlueZ before 5.67 has no Bonded property
+                has_key = await _has_key(bus, path)
                 connected = bool(await _get_property(bus, path, "org.bluez.Device1", "Connected"))
             except BluezCallError:
                 return False  # BlueZ does not know the mat on this adapter: nothing to remove
-            if not (paired or bonded) or connected:
+            if not has_key or connected:
                 return False
             await _call(bus, f"/org/bluez/{adapter}", "org.bluez.Adapter1", "RemoveDevice", "o", [path])
     except Exception as err:  # noqa: BLE001 - checking for an old key must never stop a setup
