@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import hashlib
 from importlib import metadata
 import logging
@@ -25,6 +25,7 @@ from .const import (
     WPP_CHAR_UUIDS,
     normalize_mac,
 )
+from . import bluez_pairing
 from .rekey import note_auth_rejected
 
 try:
@@ -41,7 +42,7 @@ _BLE_LOCKS: dict[str, asyncio.Lock] = {}
 
 # Time limits of the Bluetooth steps that can hang inside the adapter or BlueZ.
 START_NOTIFY_TIMEOUT_S = 15.0  # turning on notifications
-PAIR_TIMEOUT_S = 30.0  # pairing, which may wait for an answer nobody gives
+PAIR_TIMEOUT_S = 20.0  # pairing; Just Works with the mat takes a few seconds
 CONNECT_BUDGET_S = 55.0  # connect, notifications, probe, login and Wi-Fi scan, after the advert wait
 FIRST_CHECK_WAIT_S = 35  # how long the first check waits for the mat's advertisement
 FIRST_CHECK_DEADLINE_S = 85.0  # the whole first check, from the user's click (waits, lock, scan and cleanup included)
@@ -100,10 +101,15 @@ def is_wpp_auth_rejected(err: BaseException) -> bool:
 
 
 class BleStepTimeoutError(TimeoutError):
-    """One Bluetooth step (notifications, pairing) got no answer from the adapter in time."""
+    """One Bluetooth step (notifications, pairing) got no answer from the adapter in time.
+
+    `pairing_blocked` is set when the step ran on a local adapter that did not allow bonding and
+    OpenThings could not register its pairing agent (the reason is kept for the advice).
+    """
 
     def __init__(self, step: str, seconds: float) -> None:
         self.step = step
+        self.pairing_blocked = ""
         super().__init__(f"{step} got no answer from the Bluetooth adapter within {seconds:.0f} s")
 
 
@@ -316,6 +322,26 @@ def _scanner_kind(scanner: Any) -> str:
     if kind in ("usb", "uart") or str(getattr(scanner, "adapter", "") or "").startswith("hci"):
         return "local adapter"
     return "unknown"
+
+
+def local_adapter_name(hass: HomeAssistant | None, source: str = "") -> list[str]:
+    """BlueZ names (`hci0`) of the local adapters, or only of the one with this source address."""
+    if hass is None or bluetooth is None:
+        return []
+    try:
+        scanners = list(bluetooth.async_current_scanners(hass))
+    except Exception:  # noqa: BLE001
+        return []
+    names: list[str] = []
+    for scanner in scanners:
+        if _scanner_kind(scanner) != "local adapter":
+            continue
+        if source and str(getattr(scanner, "source", "") or "").upper() != source.upper():
+            continue
+        name = str(getattr(scanner, "adapter", "") or "")
+        if name.startswith("hci") and name not in names:
+            names.append(name)
+    return names
 
 
 def adapter_kind(hass: HomeAssistant | None, source: str) -> str:
@@ -1386,7 +1412,24 @@ async def _connect_and_auth(
         client = None
         subscribed = False
         char_uuid = ""
+        pairing = AsyncExitStack()
+        window: dict[str, Any] | None = None
         try:
+            if kind == "local adapter":
+                # BlueZ bonds only while a default agent exists; ours confirms Just Works for this mat.
+                adapters = local_adapter_name(hass, str(adv_dict.get("source") or ""))
+                window = await pairing.enter_async_context(
+                    bluez_pairing.pairing_window(addr, adapters[0] if adapters else "")
+                )
+                bondable = {True: "yes", False: "no"}.get(window["bondable"], "unknown")
+                if window["agent"] == "on":
+                    trail_note(addr, f"pairing agent on (adapter allows bonding: {bondable})")
+                else:
+                    trail_note(
+                        addr,
+                        f"pairing agent not available ({window['agent'][:120]}; adapter allows bonding: {bondable})",
+                        active=False,
+                    )
             client = await establish_connection(
                 BleakClientWithServiceCache,
                 ble_dev,
@@ -1413,6 +1456,9 @@ async def _connect_and_auth(
                     "(its properties offer neither write nor write-without-response)"
                 )
             first_response = stream.can_write_response
+            if window is not None:
+                # The mat turns on notifications only on a bonded link; pair first, as phones do.
+                await _pair_through_local_adapter(client, addr)
 
             async def _start_and_probe() -> dict[str, Any]:
                 nonlocal subscribed
@@ -1569,15 +1615,19 @@ async def _connect_and_auth(
                 probe_reply.get("firmware_version"),
                 auth_mode,
             )
+            await pairing.aclose()  # bonded now: later connections encrypt with the stored key
             return client, stream, adv_dict, probe_reply
         except asyncio.CancelledError:
             # Cancel, timeout of a wider deadline or Home Assistant stopping: never leave the mat linked.
             trail_note(addr, "cancelled, releasing the Bluetooth link", active=False)
             await _teardown_client(addr, client, char_uuid, subscribed)
+            await pairing.aclose()
             raise
         except Exception as err:  # noqa: BLE001
             if is_wpp_auth_rejected(err):
                 err = BleAuthRejectedError(addr, str(err))
+            if isinstance(err, BleStepTimeoutError) and window is not None and window["agent"] != "on":
+                err.pairing_blocked = window["agent"] if window["bondable"] is not True else ""
             last_err = err
             src = adv_dict.get("source")
             _LOGGER.warning(
@@ -1594,6 +1644,13 @@ async def _connect_and_auth(
             await _teardown_client(
                 addr, client, char_uuid, subscribed, clear_cache=isinstance(err, BleChannelNotFoundError)
             )
+            await pairing.aclose()
+            if attempt == 1 and window is not None and is_bt_layer_error(err):
+                # A key the mat no longer has (it restarted or was reset) makes every secure step fail:
+                # the second attempt pairs from scratch.
+                if await bluez_pairing.forget_stale_bond(local_adapter_name(hass, str(src or "")), addr):
+                    trail_note(addr, "removed this computer's pairing key for the mat; pairing again", active=False)
+                    min_seen = max(min_seen, time.monotonic())
             if isinstance(err, BleAuthRejectedError):
                 # Eligible mats can take a new key over their encrypted check-in.
                 note_auth_rejected(hass, addr, clean_secret)
@@ -1605,6 +1662,21 @@ async def _connect_and_auth(
     if isinstance(last_err, (BleChannelNotFoundError, BleStepTimeoutError, BleAdapterRefusedError)):
         raise last_err
     raise RuntimeError(f"Bluetooth connection to {addr} failed: {last_err}") from last_err
+
+
+async def _pair_through_local_adapter(client: Any, addr: str) -> None:
+    """Pair (Just Works, bonded) before the first secured step; a mat already bonded here returns at once."""
+    trail_note(addr, "pairing through the local adapter")
+    try:
+        await asyncio.wait_for(client.pair(), timeout=PAIR_TIMEOUT_S)
+    except TimeoutError as err:
+        raise BleStepTimeoutError("Pairing", PAIR_TIMEOUT_S) from err
+    except Exception as err:  # noqa: BLE001 - a mat that does not ask for security may still answer
+        name = bluez_error_name(err) or type(err).__name__
+        _LOGGER.warning("BLE pairing of %s through the local adapter failed (%s); trying without", addr, name)
+        trail_note(addr, f"pairing failed ({name}), trying without it", active=False)
+        return
+    trail_note(addr, "paired")
 
 
 async def async_wait_device_disconnect(
@@ -1680,8 +1752,13 @@ async def async_probe_for_onboarding(
     preferred_source: str = "",
     scan_wifi: bool = True,
     deadline_at: float | None = None,
+    forget_old_bond: bool = False,
 ) -> dict[str, Any]:
     """Server-side probe capturing factory secret + optional Wi-Fi scan for onboarding.
+
+    `forget_old_bond` (the wizard's first check, which follows the mat reset): a pairing key this
+    computer kept for the mat on a local adapter is removed first, since the reset mat no longer
+    has it; the connection then waits for a new advertisement.
 
     The whole check has one absolute deadline (`deadline_at`, a `time.monotonic()` value; default:
     `FIRST_CHECK_DEADLINE_S` from now) that covers the wait for the mat's lock, the advertisement
@@ -1699,6 +1776,12 @@ async def async_probe_for_onboarding(
         limit = max(0.1, deadline_at - time.monotonic() - TEARDOWN_RESERVE_S)
         try:
             async with _overall_deadline(addr, limit):
+                adapters = local_adapter_name(hass) if forget_old_bond else []
+                if adapters:
+                    trail_note(addr, "checking this computer's adapter for an old pairing key")
+                    if await bluez_pairing.forget_stale_bond(adapters, addr):
+                        trail_note(addr, "removed an old pairing key from before the mat was reset", active=False)
+                        min_seen_time = max(min_seen_time, time.monotonic())
                 client, stream, adv, probe = await _connect_and_auth(
                     hass,
                     addr,

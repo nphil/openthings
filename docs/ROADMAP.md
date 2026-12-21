@@ -14,6 +14,9 @@ The short list: what is happening, what waits on the owner, what needs nights an
 - `119` installed through the update entity with the bed empty: right mat 17:14 to 17:15 (offer, 923,576 bytes in 10 s, verified and back over TLS at 17:15:06), left mat 17:16 to 17:18 (back 17:17:59). The left mat's type 5 debug upload after that reboot was kept (B2 closed).
 - Right mat on the main Wi-Fi since the encrypted move (2026-12-20 15:36); left mat already there. The live heart and breathing view streamed on both within about a second (bed empty, before `119`).
 
+**Waiting on an outside tester**
+- GitHub issue 3 (setup through a USB adapter on Home Assistant Container stalled at turning on notifications): the report and the BlueZ and kernel sources point to pairing being off on a host without a pairing agent (the kernel then refuses the mat's request to pair, and the mat never answers); the fix (own pairing agent, pair first, stale key removal) is in Unreleased, tested against a stand-in bluetoothd over real D-Bus, not yet on a real local adapter. The project has no local adapter; the reporter's next report confirms it.
+
 **Waiting on the owner**
 1. The first night on `119` (both mats).
 2. The 2-minute daytime test of the live heart and breathing view with a pulse reading (reminder set for 2026-12-21 13:00).

@@ -72,7 +72,7 @@ All screenshots come from the built-in demo with made-up sleepers, never from a 
 
 Which firmware builds are proven on a real mat: [Firmware Status](docs/ONBOARDING.md#firmware-status).
 
-**Bluetooth for setup.** An ESPHome Bluetooth proxy near the mat is the tested path. A Bluetooth adapter plugged into the Home Assistant host is detected and has time limits and a report, but it is not independently confirmed to complete a setup on every layout; if setup stalls, use **Copy report for GitHub** and open an issue.
+**Bluetooth for setup.** An ESPHome Bluetooth proxy near the mat is the tested path. A Bluetooth adapter plugged into the Home Assistant host also works in principle: OpenThings switches on the pairing the mat needs for the length of the setup. That path is not yet confirmed on a real mat; if setup stalls, use **Copy report for GitHub** and open an issue.
 
 ## Requirements
 

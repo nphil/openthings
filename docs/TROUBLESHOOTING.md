@@ -16,12 +16,14 @@ Private details are replaced before the text is shown: device and network addres
 2. **Distance & RSSI**: Values weaker than `-85 dBm` frequently stall during large BLE OTA transfers. Move the adapter or mat within the same room during initial flashing.
 3. **Clear Busy Connection Slots**: Bluetooth stacks only allow a few simultaneous active GATT links. If a connection stalls or reports slots full after an interrupted flash, wait 30 seconds for the GATT timeout to clear (or power-cycle the mat / Bluetooth dongle / ESPHome proxy), then click **Retry**.
 
-## Setup Stops at "Checking the Mat" or Says the Bluetooth Adapter Stalled (`ble_stalled`, `ble_adapter_refused`, `ble_adapter_error`)
+## Setup Stops at "Checking the Mat" or Says the Bluetooth Adapter Stalled (`ble_stalled`, `ble_pairing_off`, `ble_adapter_refused`, `ble_adapter_error`)
 
 The mat was seen, but the Bluetooth adapter of the computer did not finish a step: turning on notifications, pairing, or reading the packet size. The wizard gives up after about 85 seconds from the click (the wait for the mat, connecting, the Wi-Fi scan and the cleanup all come out of that), names the step that stalled, and drops the link; **Cancel** does the same sooner.
 
 - This is not a problem with the mat or its key. Resetting the mat does not help.
-- A plain USB adapter used by Home Assistant Container (local BlueZ) may not support the pairing this mat asks for. The tested way is an **ESPHome Bluetooth proxy** (`bluetooth_proxy: { active: true }`) within a few metres of the mat.
+- The mat turns on its setup channel only on a paired (bonded) Bluetooth link. Through an adapter of the Home Assistant computer (BlueZ), OpenThings switches pairing on for the setup itself: it registers a pairing agent with BlueZ while it talks to the mat, pairs first, and removes a pairing key the computer kept from before the mat was reset. The report's step list shows `pairing agent on (adapter allows bonding: yes)` and `paired` when that worked.
+- `ble_pairing_off` means BlueZ refused the agent (for example Home Assistant runs without permission to register one) and the adapter does not allow bonding. On the host, set `AlwaysPairable = true` in `/etc/bluetooth/main.conf`, run `systemctl restart bluetooth`, then **Retry**.
+- An **ESPHome Bluetooth proxy** (`bluetooth_proxy: { active: true }`) within a few metres of the mat needs none of this; it is the path the project tests on its own mats.
 - To keep the adapter: use a USB 2 port with an extension cable away from USB 3 devices and Wi-Fi dongles, restart Bluetooth on the host, then **Retry**.
 - Click **Copy report for GitHub**. The report lists every Bluetooth step with its time (also for a check that is still running), the adapter type, the bleak, bleak-retry-connector and habluetooth versions and the BlueZ version when it can be read.
 - `ble_busy` means an earlier task for the same mat is still running; wait a minute.

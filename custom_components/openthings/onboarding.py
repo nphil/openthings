@@ -274,11 +274,19 @@ def _classify_bluetooth_error(err: BaseException, stage: str) -> tuple[str, str,
             + " If it repeats, use Copy report for GitHub: it lists every step with its time.",
         )
     if isinstance(err, BleStepTimeoutError):
+        if err.pairing_blocked:
+            return (
+                "ble_pairing_off",
+                f"{err.step} got no answer: this computer's Bluetooth does not allow pairing, which the mat needs.",
+                "OpenThings could not switch pairing on for the setup "
+                f"({err.pairing_blocked[:120]}). On the host, set AlwaysPairable = true in "
+                "/etc/bluetooth/main.conf, restart Bluetooth there (systemctl restart bluetooth), then click "
+                "Retry. An ESPHome Bluetooth proxy near the mat also works and needs none of this.",
+            )
         return (
             "ble_stalled",
             f"{err.step} got no answer from the Bluetooth adapter.",
-            "The mat is in range, but the adapter did not finish this step (it is usually waiting for a pairing "
-            "that nobody can confirm). " + _ADAPTER_ADVICE
+            "The mat is in range, but the adapter did not finish this step. " + _ADAPTER_ADVICE
             + " If it repeats, use Copy report for GitHub: it lists every step with its time.",
         )
     if isinstance(err, BleAdapterRefusedError) or is_bt_security_error(err):
@@ -708,6 +716,7 @@ class OpenThingsOnboardingManager:
                 wait_seconds=FIRST_CHECK_WAIT_S,
                 scan_wifi=scan_wifi,
                 deadline_at=deadline_at,
+                forget_old_bond=True,
             )
         except Exception as exc:  # noqa: BLE001
             code, msg, hint = classify_onboarding_error(exc, "preflight")
