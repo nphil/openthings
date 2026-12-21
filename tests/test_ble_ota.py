@@ -141,9 +141,10 @@ def test_pipelined_ota_and_post_0403_self_disconnect_wait() -> None:
         assert client.writes[0][1] is False
         assert client.writes[14][1] is True
         assert client.writes[-1][1] is True
-        # Because device dropped BLE itself during 0x0403 wait, host never called teardown!
+        # The device dropped BLE itself during the 0x0403 wait: notifications are not stopped on
+        # the dead link, but disconnect() still runs to release the client (GitHub issue 3).
         assert client.stop_notify_called is False
-        assert client.disconnect_called is False
+        assert client.disconnect_called is True
 
     asyncio.run(_run())
 
@@ -354,6 +355,56 @@ def test_wifi_scan_and_configure_on_stream() -> None:
         assert res["device_disconnected"] is True
 
     asyncio.run(_run())
+
+
+def test_owner_address_and_wifi_join_work_when_every_notification_arrives_twice() -> None:
+    """GitHub issue 3: a paired mat behind a local adapter got each reply twice, and the
+    second "start" reply of the address save was read as the answer to the next command."""
+
+    async def _run() -> None:
+        stream = WppStream(None, WPP_CHAR_UUIDS[0], use_response=True)
+        client = _FakeWifiClient(stream)
+        stream.client = client
+        deliver = stream.on_notify
+
+        def _twice(sender: object, data: bytearray) -> None:
+            deliver(sender, data)
+            deliver(sender, bytearray(data))
+
+        stream.on_notify = _twice  # type: ignore[method-assign]
+        res = await configure_wifi_on_stream(
+            stream,
+            "HomeNet",
+            "goodpass",
+            owner_host="192.0.2.10:8445",
+            owner_transport="https",
+            reboot_after=False,
+            client=client,
+        )
+        assert res["saved"] is True
+        assert res["owner_updated"] is True
+        assert client.owner_host == "192.0.2.10:8445"
+
+    asyncio.run(_run())
+
+
+def test_cleanup_still_disconnects_a_client_whose_link_already_dropped() -> None:
+    """With a local adapter, disconnect() is what closes bleak's D-Bus connection; skipping it
+    once the mat rebooted left a notification subscription that doubled the next session."""
+
+    class _DroppedClient:
+        is_connected = False
+        services = None
+
+        def __init__(self) -> None:
+            self.disconnects = 0
+
+        async def disconnect(self) -> None:
+            self.disconnects += 1
+
+    client = _DroppedClient()
+    asyncio.run(async_safe_teardown(client, "AA:BB:CC:DD:EE:FF"))
+    assert client.disconnects == 1
 
 
 def test_ble_adv_freshness_and_preferred_fallback() -> None:

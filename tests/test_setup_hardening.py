@@ -399,8 +399,9 @@ def test_a_characteristic_without_write_without_response_is_never_written_that_w
         is_connected = True
 
         async def write_gatt_char(self, _uuid: str, data: bytes, response: bool = False) -> None:
-            if data[1:3] == b"\x04\x01":
-                return  # the start request, not a chunk
+            if data[1:3] == b"\x04\x01":  # the start request, not a chunk: accepted, 20-byte chunks
+                stream_box[0].on_notify(None, bytearray(wpp_encode(0x0401, bytes([0, 0, 20, batch]))))
+                return
             writes.append((len(data), response))
             sent = sum(n for n, _r in writes)
             if sent >= len(image):
@@ -413,7 +414,6 @@ def test_a_characteristic_without_write_without_response_is_never_written_that_w
     stream = WppStream(client, "char", use_response=True)
     stream_box.append(stream)
     stream.can_write_no_response = False
-    stream.on_notify(None, bytearray(wpp_encode(0x0401, bytes([0, 0, 20, batch]))))  # start accepted: 20-byte chunks
 
     res = asyncio.run(ble_mod.stream_ota_image(client, stream, image, packet_delay_ms=0))
     assert res["ok"] is True and res["stage"] == "completed_0403" and res["sent"] == len(image)
@@ -434,6 +434,7 @@ def test_a_pipelined_transfer_uses_unacknowledged_writes_between_batch_ends() ->
 
         async def write_gatt_char(self, _uuid: str, data: bytes, response: bool = False) -> None:
             if data[1:3] == b"\x04\x01":
+                stream_box[0].on_notify(None, bytearray(wpp_encode(0x0401, bytes([0, 0, 20, batch]))))
                 return
             writes.append(response)
             if len(writes) == -(-len(image) // 20):
@@ -445,7 +446,6 @@ def test_a_pipelined_transfer_uses_unacknowledged_writes_between_batch_ends() ->
     client = _Client()
     stream = WppStream(client, "char", use_response=True)
     stream_box.append(stream)
-    stream.on_notify(None, bytearray(wpp_encode(0x0401, bytes([0, 0, 20, batch]))))
     res = asyncio.run(ble_mod.stream_ota_image(client, stream, image, packet_delay_ms=0))
     assert res["ok"] is True
     expected = [((i + 1) % batch == 0) or i == len(writes) - 1 for i in range(len(writes))]
