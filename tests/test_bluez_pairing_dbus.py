@@ -48,7 +48,7 @@ CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configurat
 
 
 class _AgentManager(ServiceInterface):
-    def __init__(self, adapter: _Adapter) -> None:
+    def __init__(self, adapter: "_Adapter") -> None:
         super().__init__("org.bluez.AgentManager1")
         self.adapter = adapter
         self.agents: dict[str, str] = {}
@@ -57,11 +57,9 @@ class _AgentManager(ServiceInterface):
     @method()
     def RegisterAgent(self, agent: "o", capability: "s") -> None:  # noqa: N802, F821, UP037
         self.agents[agent] = capability
-
-    @method()
-    def RequestDefaultAgent(self, agent: "o") -> None:  # noqa: N802, F821, UP037
-        self.default = agent
-        self.adapter.bondable = True  # what bluetoothd does through set_io_cap
+        if not self.default:  # bluetoothd: the first agent becomes the default and turns bonding on
+            self.default = agent
+            self.adapter.bondable = True
 
     @method()
     def UnregisterAgent(self, agent: "o") -> None:  # noqa: N802, F821, UP037
@@ -89,10 +87,15 @@ class _Adapter(ServiceInterface):
 class _Device(ServiceInterface):
     def __init__(self) -> None:
         super().__init__("org.bluez.Device1")
+        self.paired = True
 
     @dbus_property(access=PropertyAccess.READ)
     def Paired(self) -> "b":  # noqa: N802, F821, UP037
-        return True
+        return self.paired
+
+    @method()
+    def Pair(self) -> None:  # noqa: N802
+        self.paired = True
 
     @dbus_property(access=PropertyAccess.READ)
     def Bonded(self) -> "b":  # noqa: N802, F821, UP037
@@ -129,15 +132,16 @@ def bus_address(monkeypatch: pytest.MonkeyPatch) -> Any:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-async def _bluetoothd(address: str) -> tuple[Any, _AgentManager, _Adapter]:
+async def _bluetoothd(address: str) -> tuple[Any, _AgentManager, _Adapter, _Device]:
     bus = await MessageBus(bus_address=address).connect()
     adapter = _Adapter()
     manager = _AgentManager(adapter)
+    device = _Device()
     bus.export("/org/bluez", manager)
     bus.export("/org/bluez/hci0", adapter)
-    bus.export(bp.device_path("hci0", MAT), _Device())
+    bus.export(bp.device_path("hci0", MAT), device)
     await bus.request_name("org.bluez")
-    return bus, manager, adapter
+    return bus, manager, adapter, device
 
 
 async def _ask_agent(bus: Any, owner: str, member: str, signature: str, body: list[Any]) -> Any:
@@ -148,11 +152,13 @@ async def _ask_agent(bus: Any, owner: str, member: str, signature: str, body: li
 
 def test_bluetoothd_gets_a_default_agent_that_confirms_only_the_mat(bus_address: str) -> None:
     async def run() -> None:
-        bluez, manager, adapter = await _bluetoothd(bus_address)
+        bluez, manager, adapter, device = await _bluetoothd(bus_address)
         try:
-            async with bp.pairing_window(MAT, "hci0") as state:
-                assert state == {"agent": "on", "bondable": True}
+            async with bp.pairing_window(MAT) as agent:
+                assert agent == "on" and await bp.adapter_bondable("hci0") is True
                 assert manager.agents == {bp.AGENT_PATH: "NoInputNoOutput"} and manager.default == bp.AGENT_PATH
+                device.paired = False
+                assert await bp.pair_device("hci0", MAT, 5) == "paired" and device.paired
                 owner = bp._REGISTRATION.bus.unique_name
                 ok = await _ask_agent(bluez, owner, "RequestConfirmation", "ou", [bp.device_path("hci0", MAT), 123456])
                 assert ok.message_type == MessageType.METHOD_RETURN
@@ -171,11 +177,11 @@ def test_bluetoothd_gets_a_default_agent_that_confirms_only_the_mat(bus_address:
 
 def test_an_old_key_is_removed_over_dbus(bus_address: str) -> None:
     async def run() -> None:
-        bluez, _manager, adapter = await _bluetoothd(bus_address)
+        bluez, _manager, adapter, _device = await _bluetoothd(bus_address)
         try:
-            assert await bp.forget_stale_bond(["hci0"], MAT) == ["hci0"]
+            assert await bp.forget_stale_bond("hci0", MAT) is True
             assert adapter.removed == [bp.device_path("hci0", MAT)]
-            assert await bp.forget_stale_bond(["hci0"], OTHER) == [], "an unknown device is left alone"
+            assert await bp.forget_stale_bond("hci0", OTHER) is False, "an unknown device is left alone"
         finally:
             bluez.disconnect()
 
@@ -183,10 +189,10 @@ def test_an_old_key_is_removed_over_dbus(bus_address: str) -> None:
 
 
 def test_without_bluetoothd_the_task_goes_on_and_says_why(bus_address: str) -> None:
-    async def run() -> dict[str, Any]:
-        async with bp.pairing_window(MAT, "hci0") as state:
-            return state
+    async def run() -> tuple[str, bool | None]:
+        async with bp.pairing_window(MAT) as agent:
+            return agent, await bp.adapter_bondable("hci0")
 
-    state = asyncio.run(run())
-    assert state["agent"] != "on" and "ServiceUnknown" in state["agent"]
-    assert state["bondable"] is None
+    agent, bondable = asyncio.run(run())
+    assert agent != "on" and "ServiceUnknown" in agent
+    assert bondable is None
