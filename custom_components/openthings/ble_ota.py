@@ -952,8 +952,12 @@ class WppStream:
         timeout: float = 8.0,
         ignore: set[int] | None = None,
     ) -> dict[str, Any]:
+        wanted = expected or {cmd}
+        # A frame of the awaited kind that is already queued arrived before this request was
+        # sent, so it cannot be its answer (a late or repeated reply to an earlier request).
+        self._frames = [f for f in self._frames if f["command"] not in wanted]
         await self.send(cmd, payload)
-        return await self.wait_frame(expected or {cmd}, timeout=timeout, ignore=ignore)
+        return await self.wait_frame(wanted, timeout=timeout, ignore=ignore)
 
 
 def _select_ble_device(
@@ -1232,7 +1236,14 @@ _TEARDOWNS: dict[str, dict[int, asyncio.Task[None]]] = {}
 
 
 async def _release_client(client: Any, char_uuid: str, subscribed: bool, *, clear_cache: bool = False) -> None:
-    """Turn notifications off and drop the link; every step is time-limited and never raises."""
+    """Turn notifications off and drop the link; every step is time-limited and never raises.
+
+    `disconnect()` runs even when the mat already dropped the link (it rebooted after a flash
+    or a Wi-Fi join): with a local BlueZ adapter it is what closes bleak's own D-Bus
+    connection. While that connection stays open, BlueZ keeps its StartNotify subscription,
+    and for a paired mat it turns that subscription back on at the next connection, so every
+    notification of the next session would arrive twice (GitHub issue 3).
+    """
     if client is None:
         return
     if subscribed and char_uuid:
@@ -1240,24 +1251,26 @@ async def _release_client(client: Any, char_uuid: str, subscribed: bool, *, clea
             await asyncio.wait_for(client.stop_notify(char_uuid), timeout=TEARDOWN_STOP_NOTIFY_S)
         except Exception:  # noqa: BLE001
             pass
-    if getattr(client, "is_connected", False):
-        if clear_cache:
-            # A proxy can hand back an old service list: forget it, so the next
-            # attempt reads the mat's services again.
-            try:
-                await asyncio.wait_for(client.clear_cache(), timeout=TEARDOWN_CLEAR_CACHE_S)
-            except Exception:  # noqa: BLE001
-                pass
+    if clear_cache and getattr(client, "is_connected", False):
+        # A proxy can hand back an old service list: forget it, so the next
+        # attempt reads the mat's services again.
         try:
-            await asyncio.wait_for(client.disconnect(), timeout=TEARDOWN_DISCONNECT_S)
+            await asyncio.wait_for(client.clear_cache(), timeout=TEARDOWN_CLEAR_CACHE_S)
         except Exception:  # noqa: BLE001
             pass
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=TEARDOWN_DISCONNECT_S)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def _teardown_client(
     address: str, client: Any, char_uuid: str, subscribed: bool, *, clear_cache: bool = False
 ) -> None:
-    """The one cleanup of a connected client: bounded, and finished even if the caller is cancelled again.
+    """The one cleanup of a client: bounded, and finished even if the caller is cancelled again.
+
+    It also runs for a client whose link already dropped, to release what the Bluetooth
+    stack still holds for it (see `_release_client`).
 
     The first caller starts the cleanup as its own task; any later caller (a retry, shutdown,
     the `finally` of the same operation) joins that task instead of starting or interrupting
@@ -1270,8 +1283,6 @@ async def _teardown_client(
     tasks = _TEARDOWNS.setdefault(key, {})
     task = tasks.get(id(client))
     if task is None:
-        if not getattr(client, "is_connected", False) and not subscribed:
-            return
         task = asyncio.ensure_future(_release_client(client, char_uuid, subscribed, clear_cache=clear_cache))
         tasks[id(client)] = task
 
@@ -1877,11 +1888,24 @@ async def async_probe_for_onboarding(
 
 
 async def _owner_cmd(stream: WppStream, val: bytes) -> bytes:
+    """Send one owner command and return the reply that echoes its operation byte.
+
+    Every owner command shares one frame type and the mat echoes the operation it ran, so
+    a repeated reply to the previous operation is skipped instead of read as this one's.
+    """
+    deadline = time.monotonic() + 8.0
     fr = await stream.request(0x0170, tlv_encode(0x0170, val), timeout=8.0)
-    for t in fr["tlvs"]:
-        if t["type"] == 0x0170:
-            return bytes.fromhex(t["hex"])
-    raise RuntimeError("Missing 0x0170 TLV in reply")
+    while True:
+        rep = next((bytes.fromhex(t["hex"]) for t in fr["tlvs"] if t["type"] == 0x0170), None)
+        if rep is None:
+            raise RuntimeError("Missing 0x0170 TLV in reply")
+        if rep[:2] == val[:2]:
+            return rep
+        _LOGGER.debug("Skipping an owner reply for another operation: %s", rep[:2].hex())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for the owner reply")
+        fr = await stream.wait_frame({0x0170}, timeout=remaining)
 
 
 async def _read_owner_target(stream: WppStream) -> dict[str, Any]:
