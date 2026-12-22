@@ -17,7 +17,7 @@ The short list: what is happening, what waits on the owner, what needs nights an
 - **Second night on `119` (2026-12-22, in bed about 02:12 to 10:55): firmware clean on both mats, two hub bugs found.** No restart, no pump-up, no gap in the rows, sessions over TLS, one night per mat, detail upload at 05:19. Hub: heart rate dropped at the lowest amplifier step (B11, fixed) and the right sleeper shown away from 10:29 to 10:55 while in bed (B33, fixed). One snoring clip on the right mat (B9).
 
 **Waiting on the owner**
-1. The rest of the `119` field gate: one encrypted Wi-Fi change on `119` (owner's OK; bed empty).
+1. Whether `119` becomes the recommended firmware for everyone (now `105`). Its field gate is complete: two clean nights on both mats, and on 2026-12-22 the right mat moved to another network and back over the encrypted check-in (6 min 22 s and 4 min 49 s, one offer each, signed reports, normal check-ins from both networks). Not seen on a real mat: the fallback after a failed move.
 2. The 2-minute daytime test of the live heart and breathing view with a pulse reading.
 3. Score formula review on 2026-12-27 (B14, including Recovery treating missing breathing data as perfect).
 
