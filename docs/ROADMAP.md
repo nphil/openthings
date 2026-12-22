@@ -17,7 +17,7 @@ The short list: what is happening, what waits on the owner, what needs nights an
 - **Second night on `119` (2026-12-22, in bed about 02:12 to 10:55): firmware clean on both mats, two hub bugs found.** No restart, no pump-up, no gap in the rows, sessions over TLS, one night per mat, detail upload at 05:19. Hub: heart rate dropped at the lowest amplifier step (B11, fixed) and the right sleeper shown away from 10:29 to 10:55 while in bed (B33, fixed). One snoring clip on the right mat (B9).
 
 **Waiting on the owner**
-1. The bed-entry timing of `121` on the right mat (three times in and out).
+1. The bed-entry timing of `121` on the right mat (three times in and out), then back to `119` for the night: `121` has a fault (next item).
 2. The 2-minute daytime test of the live heart and breathing view with a pulse reading.
 3. Score formula review on 2026-12-27 (B14, including Recovery treating missing breathing data as perfect).
 
@@ -140,7 +140,7 @@ Other open items:
 
 ## Planned Next (in this order; one firmware change on a mat at a time)
 
-1. **Firmware `121` (built, 725 emulator tests, review: safe for one supervised mat): let the Wi-Fi radio nap while the bed is empty** (owner's choice, 2026-12-21). `119` stays associated on an empty bed with power save apparently off (a mat answers in 8 to 10 ms even after 10 s of silence) and runs at 95 to 101 °F, against 78 to 84 °F with someone asleep and the radio mostly off. The mat stays connected, so bed entry must still arrive within about 4 s; if it gets slower, it does not ship. Right mat first. `120` was the first build: its review found two waits on the radio, one of them before the bed-entry sync, so it was never released; `121` leaves the bed-entry path untouched. Trial on the right mat, the left one stays on `119` for comparison. Back to `119` on any missed bed entry or one repeatedly later than about 4 s, no useful cooling, repeated stalls of live view or check-ins, or a reboot or lost connection overnight.
+1. **Firmware `121` (built, 725 emulator tests, review: safe for one supervised mat): let the Wi-Fi radio nap while the bed is empty** (owner's choice, 2026-12-21). `119` stays associated on an empty bed with power save apparently off (a mat answers in 8 to 10 ms even after 10 s of silence) and runs at 95 to 101 °F, against 78 to 84 °F with someone asleep and the radio mostly off. The mat stays connected, so bed entry must still arrive within about 4 s; if it gets slower, it does not ship. Right mat first. `120` was the first build: its review found two waits on the radio, one of them before the bed-entry sync, so it was never released; `121` leaves the bed-entry path untouched. Trial on the right mat, the left one stays on `119` for comparison. Back to `119` on any missed bed entry or one repeatedly later than about 4 s, no useful cooling, repeated stalls of live view or check-ins, or a reboot or lost connection overnight. **Field result 2026-12-22:** it naps and all direct traffic works, but it answers no broadcast (0 of 60 ARP requests, `119` 60 of 60). If Home Assistant ever loses the address of a napping mat, its answer to a bed-entry connection waits for a broadcast the mat does not hear. Not shippable until that is solved.
 2. **Nights on the baseline:** morning reviews in the order of the review steps above; the items under "Needs nights".
 3. **Position test with live readings** (Bed state in automations reviewed: no change needed).
 4. **Score formula review** with the owner on 2026-12-27 (B14).
