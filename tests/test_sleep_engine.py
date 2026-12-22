@@ -429,10 +429,12 @@ def test_empty_rows_do_not_end_a_stay_the_mat_still_holds() -> None:
     eng, last = _light_sleeper()
     _feed_rows(eng, [(last + 60 * i, 15) for i in range(1, 28)])
     assert eng.in_bed is True
-    restored = SleepEngine.from_storage_dict(eng.to_storage_dict())
-    assert restored.in_bed is True  # a restart in the middle of it changes nothing
-    eng.ingest_event(75, last + 28 * 60)
-    assert eng.in_bed is False
+    restored = SleepEngine.from_storage_dict(eng.to_storage_dict())  # a restart changes nothing
+    _feed_rows(restored, [(last + 28 * 60, 15)])
+    assert restored.in_bed is True
+    for engine in (eng, restored):
+        engine.ingest_event(75, last + 29 * 60)
+        assert engine.in_bed is False
 
 
 def test_empty_rows_end_the_stay_after_an_hour_when_the_exit_event_was_lost() -> None:
@@ -445,11 +447,30 @@ def test_empty_rows_end_the_stay_after_an_hour_when_the_exit_event_was_lost() ->
 
 def test_late_occupied_rows_after_the_exit_event_do_not_hold_the_bed() -> None:
     """The stock rows lag the mat's exit by a minute or two; the next empty row must clear that."""
+    exit_event = lambda e, last: e.ingest_event(75, last + 30)  # noqa: E731
+    late_rows = lambda e, last: _feed_rows(e, [(last + 60, 1), (last + 120, 1)])  # noqa: E731
+    for order in ((exit_event, late_rows), (late_rows, exit_event)):
+        eng, last = _light_sleeper()
+        for step in order:
+            step(eng, last)
+        _feed_rows(eng, [(last + 180, 15)])
+        assert eng.in_bed is False
+
+
+def test_a_new_entry_after_a_lost_exit_starts_awake() -> None:
+    """The exit event is lost, the sleeper is back 20 min later: last stay's sleep does not carry over."""
     eng, last = _light_sleeper()
-    eng.ingest_event(75, last + 30)
-    _feed_rows(eng, [(last + 60, 1), (last + 120, 1)])
-    _feed_rows(eng, [(last + 180, 15)])
-    assert eng.in_bed is False
+    eng.set_sleep_push_supported(True)
+    eng.ingest_event(76, last - 1200)
+    eng.tick(last)
+    assert eng.current_snapshot()["asleep"] is True
+    _feed_rows(eng, [(last + 60 * i, 15) for i in range(1, 20)])
+    back = last + 1200
+    eng.ingest_event(74, back)
+    assert eng.in_bed is True and eng.bed_entry_ts == back
+    assert eng.current_snapshot()["asleep"] is False
+    eng.ingest_event(74, back)  # the same event delivered twice is not another entry
+    assert eng.in_bed is True and eng.bed_entry_ts == back
 
 
 def test_heart_rate_counts_at_every_amplifier_step() -> None:

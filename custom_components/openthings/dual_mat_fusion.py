@@ -154,11 +154,10 @@ def _better_coupled(sample: MinuteSample, than: MinuteSample) -> bool:
     return a is not None and b is not None and a < b
 
 
-def _snore_dominance_secondary(sample: MinuteSample) -> float:
+def _snore_dominance_secondary(sample: MinuteSample, other: MinuteSample) -> float:
     """Secondary pneumatic + breathing cue score used only when mic_rms is close."""
     bp = float(sample.breathing_prob or 0)
-    gain = _gain_step(sample)
-    gain_bonus = 20.0 if gain is not None and gain < GAIN_WEAK else 0.0
+    gain_bonus = 20.0 if _better_coupled(sample, other) else 0.0
     mvt_bonus = min(30.0, float(sample.mvt_score or 0)) * 0.5
     return bp + gain_bonus + mvt_bonus
 
@@ -178,8 +177,8 @@ def _should_reassign_snoring(self_s: MinuteSample, partner_s: MinuteSample) -> b
         if s_mic >= p_mic * SNORE_MIC_DOMINANCE_RATIO:
             return False
         # Close acoustic RMS (within 25%): apply symmetric secondary tie-breaker.
-        return _snore_dominance_secondary(partner_s) >= (
-            _snore_dominance_secondary(self_s) + SNORE_SECONDARY_MARGIN
+        return _snore_dominance_secondary(partner_s, self_s) >= (
+            _snore_dominance_secondary(self_s, partner_s) + SNORE_SECONDARY_MARGIN
         )
 
     # Fallback when mic_rms is unavailable: require strong breathing + better coupling.
@@ -212,17 +211,16 @@ def _is_ghost_bleed_candidate(self_s: MinuteSample, partner_s: MinuteSample) -> 
     if _gain_step(self_s) != GAIN_WEAK or not _better_coupled(partner_s, self_s):
         return False
 
-    s_hr = _effective_hr(self_s)
-    p_hr = _effective_hr(partner_s)
-    if s_hr is None or p_hr is None:
-        return False
-    if abs(s_hr - p_hr) > GHOST_HR_DIFF_MAX:
-        return False
-
-    s_rr = _effective_rr(self_s)
-    p_rr = _effective_rr(partner_s)
-    if s_rr is None or p_rr is None or abs(s_rr - p_rr) > GHOST_RR_DIFF_MAX:
-        return False
+    # The smoothed rates can meet the partner's by chance, so the mat's own readings must match too.
+    for rate, limit in (
+        (_effective_hr, GHOST_HR_DIFF_MAX),
+        (_raw_valid_hr, GHOST_HR_DIFF_MAX),
+        (_effective_rr, GHOST_RR_DIFF_MAX),
+        (_raw_valid_rr, GHOST_RR_DIFF_MAX),
+    ):
+        own, partner = rate(self_s), rate(partner_s)
+        if own is None or partner is None or abs(own - partner) > limit:
+            return False
     return True
 
 
