@@ -75,6 +75,7 @@ from .const import (
     SIGNAL_DEVICE_NEW,
     SLEEP_PUSH_MIN_FIRMWARE,
     SIGNAL_DEVICE_UPDATE,
+    STAY_END_EVENT_MIN_FIRMWARE,
     STORAGE_KEY,
     THERMO_MEASURE_TYPES,
     VALID_BED_SIDES,
@@ -1291,6 +1292,7 @@ class OpenThingsHub:
         dev.engine.set_sleep_push_supported(
             firmware_at_least(dev.firmware_version, SLEEP_PUSH_MIN_FIRMWARE)
         )
+        dev.engine.mat_ends_stay = firmware_at_least(dev.firmware_version, STAY_END_EVENT_MIN_FIRMWARE)
         changed = self._refresh_partner_signal(dev)
         return dev.engine.tick(int(time.time())) or changed
 
@@ -3292,7 +3294,7 @@ class OpenThingsHub:
         A non-zero status makes the mat resend the same ~150 KB window at every sync, so a
         failed parse, a disabled setting or a non-debug type (3/5/7) never changes the answer.
         Only an unknown session is refused, like every other endpoint. The body is never
-        passed to the sleep-CSV parser. The small types 3, 5 and 7 (5 follows a reboot) are
+        passed to the sleep-CSV parser. The small types 3, 5 and 7 (5 usually follows a restart) are
         kept as files, unparsed, so a crash leaves something to look at.
         """
         params = dict(request.query)
@@ -3359,7 +3361,7 @@ class OpenThingsHub:
                     )
         elif await self._keep_mat_report(dev, mtype, body):
             _LOGGER.warning(
-                "Debug upload kept mac=%s type=%s bytes=%d (a type 5 upload follows a reboot of the mat)",
+                "Debug upload kept mac=%s type=%s bytes=%d (type 5 follows a restart of the mat, but can also come without one)",
                 dev.mac,
                 mtype,
                 len(body),

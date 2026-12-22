@@ -92,7 +92,7 @@ def test_report_says_when_a_mat_left_a_debug_upload(tmp_path: Path) -> None:
         {"epoch": int(NOW) - 600, "type": 5, "size": 6440},
     ]
     text = build_support_report(hub, ha_version="2026.12.2", now=NOW)
-    assert "2 debug uploads kept, newest 10 min ago (type 5, 6440 B; type 5 follows a reboot)" in text
+    assert "2 debug uploads kept, newest 10 min ago (type 5, 6440 B; type 5 usually follows a restart)" in text
 
 
 def test_report_keeps_what_helps_and_removes_what_is_private(tmp_path: Path) -> None:

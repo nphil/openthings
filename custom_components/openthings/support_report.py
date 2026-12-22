@@ -308,7 +308,7 @@ def build_support_report(
             newest = reports[-1]
             facts.append(
                 f"{len(reports)} debug uploads kept, newest {_age(now, newest['epoch'])} "
-                f"(type {newest['type']}, {newest['size']} B; type 5 follows a reboot)"
+                f"(type {newest['type']}, {newest['size']} B; type 5 usually follows a restart)"
             )
         marker = " (this report is about this mat)" if about_mac and normalize_mac(about_mac) == dev.mac else ""
         head.append(f"  - mat {number}: {', '.join(facts)}{marker}")

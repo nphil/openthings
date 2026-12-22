@@ -210,7 +210,7 @@ def test_partner_motion_crosstalk_smooths_isolated_awake_and_vital_spike_only() 
 
 
 def test_ghost_heartbeat_bleed_requires_consecutive_weak_coupling_match() -> None:
-    """Off-axis mat (gain=255) mirroring strongly coupled partner for >=2 min is rejected; 1-min coincidence is kept."""
+    """A mat at its highest gain mirroring a strongly coupled partner for >=2 min is rejected; 1-min coincidence is kept."""
     t0 = 1770020000
     off_axis = SleepEngine()
     strong = SleepEngine()
@@ -218,31 +218,31 @@ def test_ghost_heartbeat_bleed_requires_consecutive_weak_coupling_match() -> Non
     off_axis.ingest_maint_csv(
         _csv_rows(
             [
-                # Real own HR=58 while well coupled (gain 130)
-                {"t": t0 + 0, "stage": 1, "hr": 58.0, "rr": 14.0, "hrrr_gain": 130},
-                # Single-minute coincidence at gain=255 matching partner -> NOT filtered (< 2 consecutive)
-                {"t": t0 + 60, "stage": 1, "hr": 74.0, "rr": 18.0, "hrrr_gain": 255},
+                # Real own HR=58 while well coupled
+                {"t": t0 + 0, "stage": 1, "hr": 58.0, "rr": 14.0, "hrrr_gain": 1},
+                # Single-minute coincidence matching partner -> NOT filtered (< 2 consecutive)
+                {"t": t0 + 60, "stage": 1, "hr": 74.0, "rr": 18.0, "hrrr_gain": 2},
                 # Divergent HR at +120 breaks run
-                {"t": t0 + 120, "stage": 1, "hr": 59.0, "rr": 14.5, "hrrr_gain": 140},
+                {"t": t0 + 120, "stage": 1, "hr": 59.0, "rr": 14.5, "hrrr_gain": 1},
                 # 3 consecutive ghost bleed minutes mirroring partner (74.5/18.2, 75.0/18.0, 74.0/18.5)
-                {"t": t0 + 180, "stage": 1, "hr": 74.5, "rr": 18.2, "hrrr_gain": 255},
-                {"t": t0 + 240, "stage": 1, "hr": 75.0, "rr": 18.0, "hrrr_gain": 255},
-                {"t": t0 + 300, "stage": 1, "hr": 74.0, "rr": 18.5, "hrrr_gain": 255},
+                {"t": t0 + 180, "stage": 1, "hr": 74.5, "rr": 18.2, "hrrr_gain": 2},
+                {"t": t0 + 240, "stage": 1, "hr": 75.0, "rr": 18.0, "hrrr_gain": 2},
+                {"t": t0 + 300, "stage": 1, "hr": 74.0, "rr": 18.5, "hrrr_gain": 2},
                 # Own HR returns at +360
-                {"t": t0 + 360, "stage": 2, "hr": 57.5, "rr": 14.0, "hrrr_gain": 125},
+                {"t": t0 + 360, "stage": 2, "hr": 57.5, "rr": 14.0, "hrrr_gain": 1},
             ]
         )
     )
     strong.ingest_maint_csv(
         _csv_rows(
             [
-                {"t": t0 + 0, "stage": 1, "hr": 73.0, "rr": 18.0, "hrrr_gain": 90},
-                {"t": t0 + 60, "stage": 1, "hr": 74.2, "rr": 18.1, "hrrr_gain": 95},
-                {"t": t0 + 120, "stage": 1, "hr": 74.0, "rr": 18.0, "hrrr_gain": 92},
-                {"t": t0 + 180, "stage": 1, "hr": 74.0, "rr": 18.0, "hrrr_gain": 88},
-                {"t": t0 + 240, "stage": 1, "hr": 75.2, "rr": 18.2, "hrrr_gain": 90},
-                {"t": t0 + 300, "stage": 1, "hr": 73.5, "rr": 18.0, "hrrr_gain": 91},
-                {"t": t0 + 360, "stage": 1, "hr": 74.0, "rr": 18.0, "hrrr_gain": 90},
+                {"t": t0 + 0, "stage": 1, "hr": 73.0, "rr": 18.0, "hrrr_gain": 0},
+                {"t": t0 + 60, "stage": 1, "hr": 74.2, "rr": 18.1, "hrrr_gain": 0},
+                {"t": t0 + 120, "stage": 1, "hr": 74.0, "rr": 18.0, "hrrr_gain": 0},
+                {"t": t0 + 180, "stage": 1, "hr": 74.0, "rr": 18.0, "hrrr_gain": 0},
+                {"t": t0 + 240, "stage": 1, "hr": 75.2, "rr": 18.2, "hrrr_gain": 0},
+                {"t": t0 + 300, "stage": 1, "hr": 73.5, "rr": 18.0, "hrrr_gain": 0},
+                {"t": t0 + 360, "stage": 1, "hr": 74.0, "rr": 18.0, "hrrr_gain": 0},
             ]
         )
     )
