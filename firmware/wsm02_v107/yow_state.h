@@ -6,7 +6,9 @@
 #include <stdint.h>
 
 #ifdef YOW_V119
-/* 119 carries a split response header line to the next TLS read (8 more bytes), so it has its own magic. */
+/* 119 carries a split response header line to the next TLS read (8 more bytes), so it has its own magic. 121 has
+ * the same layout and keeps it, so that its connect path is the same code as 119's; the reset handler zeroes the
+ * slot's magic at every boot, so an update still starts clean. */
 enum { Y101_MAGIC = 0x39313159u };       /* 'Y','1','1','9' */
 #elif defined(YOW_V115)
 /* 115 grows the slot again (the staged Wi-Fi change), so it has its own magic. */
@@ -164,7 +166,7 @@ typedef struct {
     uint8_t hc_len;
     uint8_t hc_st;
     uint8_t hc_fin;
-    uint8_t hc_pad;
+    uint8_t radio_naps; /* 121: 1 = the chip accepted power save on this association; unused in 119 */
     uint32_t hc_stamp;
 #endif
 } yow_state_t;

@@ -22,7 +22,7 @@ sys.path.insert(0, str(HERE.parent / "tools"))
 from shell_closure import Closure  # noqa: E402
 from unicorn.arm_const import (  # noqa: E402
     UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4,
-    UC_ARM_REG_R5, UC_ARM_REG_R8, UC_ARM_REG_SP,
+    UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R8, UC_ARM_REG_SP,
 )
 from unicorn import UC_HOOK_CODE  # noqa: E402
 
@@ -42,6 +42,7 @@ PINNED_IMAGES = {
     "115": "50cc948ea8064b53ef21ae567f3d381ead036a12c5417617a04111ac74172f8e",
     "116": "7063c4e1465db55578628da5a0facbc3479c04644837cd0d285c4086808f7c98",
     "119": "161c4c772efbd9ef0ae85f8cdf8d9a039596198e9adb249d0abf136a58ea37f0",
+    "121": "3853a998dbff6f24d4f294ebf14fb99cae1059538fc787d92a4a0037b1006fc7",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -62,7 +63,7 @@ CLIP_BYTES = CLIP_FIXED + MAX_BLOCKS * WIRE_BLOCK
 
 def magic(variant):
     """State magic of an image variant (112 has its own, see yow_state.h)."""
-    if variant == "119":
+    if variant in C.V119:
         return 0x39313159
     if variant in C.V115:
         return 0x35313159
@@ -2847,7 +2848,7 @@ class AdminV115Image(unittest.TestCase):
     def test_nothing_changes_while_somebody_is_in_bed_or_a_command_is_pending_or_the_sync_failed(self):
         am = self.machine(in_bed=1)
         self.assertFalse(self.apply(am))
-        if self.VARIANT in ("116", "119"):
+        if self.VARIANT in C.V116:
             self.assertEqual((self.writes, self.rd(am, OFF_WF_DIRTY), self.rd(am, OFF_WF_REP)), ([], b"\0", b"\x0a"))
             am.uc.mem_write(self.S + self.o_bed, b"\x00")
             self.assertFalse(self.cleanup(am))
@@ -2878,7 +2879,7 @@ class AdminV115Image(unittest.TestCase):
         am = self.machine()
         self.assertTrue(self.apply(am, ssid=b"OldNet", password=b"changedpass1"))
         self.assertEqual(self.joins, [(b"OldNet", b"changedpass1")])
-        if self.VARIANT in ("116", "119"):
+        if self.VARIANT in C.V116:
             self.assertIsNotNone(self.trial())
             self.assertEqual(self.sync(am, {b"OldNet"}), (b"OldNet", False))
         else:
@@ -3149,7 +3150,7 @@ class AdminV116Image(AdminV115Image):
         self.assertEqual(self.ble(owner=False)[4:10], bytes.fromhex("00000100ffff"))
         self.assertEqual(self.ble(probe=1)[12:14], b"\x01\xff")
         self.assertEqual((self.writes, self.nets()), ([], [(b"OldNet", 1)]))
-        self.assertEqual(self.ble(lossy=True)[12:14], b"\0\0" if self.VARIANT == "119" else b"\0\x03", "119: written but not read back is open, not failed")
+        self.assertEqual(self.ble(lossy=True)[12:14], b"\0\0" if self.VARIANT in C.V119 else b"\0\x03", "119: written but not read back is open, not failed")
         self.assertEqual(self.db[9], wifi_slot(*self.OLD))
         self.assertEqual(self.ble(fresh=True)[12:], bytes.fromhex("0000 ffffffff"))
         self.assertEqual((self.nets(), self.trial()), ([(b"NewNet", 1)], None))
@@ -3157,6 +3158,10 @@ class AdminV116Image(AdminV115Image):
 
 class RecorderImage117(RecorderImage):
     VARIANT = "119"
+
+
+class RecorderImage121(RecorderImage):
+    VARIANT = "121"
 
 
 class Recorder119(Recorder116):
@@ -3938,6 +3943,279 @@ class AdminV119Image(AdminV116Image):
         for _ in range(3):
             self.sync(am, {b"NewNet", b"OldNet"}, hub={b"OldNet"})
         self.assertEqual((self.nets(), self.rd32(am, OFF_WF_RTS)), ([(b"OldNet", 1), (b"NewNet", 2)], 0x8000007B))
+
+class Recorder121(Recorder119):
+    VARIANT = "121"
+
+
+class AdminV121Image(AdminV119Image):
+    """121: 119 plus radio power save, sent once per association after an empty-bed sync. Every 119 test runs on it too.
+
+    The stock ioctl buffer allocator (0x4D814), sender (0xC28C), send queueing (0xBEF8) and semaphore and pbuf
+    wrappers run as built. Modelled: the FreeRTOS semaphore take and give and task delay, the lwIP packet pool,
+    and the driver thread with the chip behind it (whether and what it replies)."""
+
+    VARIANT = "121"
+    NAP = 2  # WLC_SET_PM: fast power save
+    IOCTL_SEM, REPLY_SEM, QUEUE_SEM = 0x51, 0x52, 0x53  # handles held by 0x1FFF30CC, 0x1FFF30C4, 0x1FFF30C0
+    FOREVER = 0xFFFFFFFF
+    PBUF = 0x2000E000  # one request and one reply packet
+
+    def machine(self, *args, **kwargs):
+        self.sems = {self.IOCTL_SEM: 1, self.REPLY_SEM: 0, self.QUEUE_SEM: 1}
+        self.commands, self.waits, self.delays, self.allocations, self.freed = [], [], [], [], []
+        self.pool_empty, self.chip = False, "ok"  # chip: "ok", "silent" (no reply) or "error"
+        return super().machine(*args, **kwargs)
+
+    def install(self, am, epoch=EPOCH_NOW):
+        super().install(am, epoch)
+        u = am.uc
+        for va, value in ((0x1FFF30CC, self.IOCTL_SEM), (0x1FFF30C4, self.REPLY_SEM), (0x1FFF30C0, self.QUEUE_SEM),
+                          (0x1FFF30C8, 0), (0x1FFF30B8, 0), (0x1FFF30BC, 0), (0x1FFF092C, 0)):
+            u.mem_write(va, struct.pack("<I", value))
+        am.stub_return(0x57BEC, self.sem_take)  # xSemaphoreTake(handle, ticks)
+        am.stub_return(0x379F4, self.sem_give)  # xQueueGenericSend: a semaphore give
+        am.stub_return(0x57820, self.delay)  # vTaskDelay
+        am.stub_return(0x3FE20, self.pbuf_alloc)
+        am.stub_return(0x3FD74, lambda uc: (self.freed.append(uc.reg_read(UC_ARM_REG_R0)), 1)[1])
+        am.stub_return(0x2C7D8, lambda uc: (self.radio.append("conn"), uc.mem_write(WIFIM, b"\x04"), 0)[2])
+
+    def sem_take(self, uc):
+        handle, ticks = uc.reg_read(UC_ARM_REG_R0), uc.reg_read(UC_ARM_REG_R1)
+        self.waits.append((handle, ticks))
+        if handle == self.REPLY_SEM and ticks and not self.sems[handle]:
+            self.chip_turn(uc)
+        if self.sems[handle]:
+            self.sems[handle] -= 1
+            return 1
+        return 0  # not available: the task waited the whole time and gave up
+
+    def sem_give(self, uc):
+        self.sems[uc.reg_read(UC_ARM_REG_R0)] += 1
+        return 1
+
+    def delay(self, uc):
+        self.delays.append(uc.reg_read(UC_ARM_REG_R0))
+        return 0
+
+    def pbuf_alloc(self, uc):
+        size = uc.reg_read(UC_ARM_REG_R1)
+        self.allocations.append(size)
+        if self.pool_empty:
+            return 0
+        uc.mem_write(self.PBUF, struct.pack("<IIHH", 0, self.PBUF + 0x40, size, size) + bytes(0x80))
+        return self.PBUF
+
+    def chip_turn(self, uc):
+        """The driver thread took the queued request off; the chip answers it, rejects it or says nothing."""
+        packet = struct.unpack("<I", uc.mem_read(0x1FFF30B8, 4))[0]
+        self.assertEqual(packet, self.PBUF, "the sender queued its packet before waiting")
+        data = bytes(uc.mem_read(self.PBUF + 0x40, 0x28))
+        command, length, flags = struct.unpack_from("<III", data, 0x14)
+        self.commands.append((command, length, flags & 0xFFFF, struct.unpack_from("<I", data, 0x24)[0]))
+        uc.mem_write(0x1FFF30B8, bytes(4))
+        uc.mem_write(0x1FFF30BC, bytes(4))
+        if self.chip == "silent":
+            return
+        reply = self.PBUF + 0x200
+        payload = reply + 0x40
+        body = bytearray(0x40)
+        body[0xF] = 0x10  # offset of the control header behind the 8-byte frame header
+        cdc = 8 + 0x10
+        struct.pack_into("<IIII", body, cdc, command, length, (flags & ~1) | (self.chip == "error"),
+                         0xFFFFFFE9 if self.chip == "error" else 0)
+        uc.mem_write(reply, struct.pack("<IIHH", 0, payload, len(body), len(body)))
+        uc.mem_write(payload, bytes(body))
+        uc.mem_write(0x1FFF30C8, struct.pack("<I", reply))
+        self.sems[self.REPLY_SEM] += 1
+
+    def hook(self, am, va):
+        u = am.uc
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_R6, 0x1D)  # the sync flags the request wrapper passes on
+        am.stop_addrs = {va + 4}
+        u.emu_start(va | 1, va + 4, count=200000)
+        self.assertEqual((u.reg_read(UC_ARM_REG_PC), u.reg_read(UC_ARM_REG_SP)), (va + 4, B.STACK))
+        return u.reg_read(UC_ARM_REG_R0)
+
+    def start(self, am):
+        """The connection manager up to the sync itself: radio request, then connect."""
+        self.radio.clear()
+        self.commands.clear()
+        self.waits.clear()
+        self.assertEqual(self.hook(am, C.WIFIM_REQ_HOOK_VA), 0)
+        self.assertEqual(self.hook(am, C.WIFIM_CONN_HOOK_VA), 0)
+        self.assertEqual((self.commands, self.waits), ([], []), "nothing new runs before a sync")
+
+    def cycle(self, am, in_bed=0, sync_rc=0, cmd=0):
+        """One connection-manager pass through the three patched hooks. Returns (cold retry asked, radio calls,
+        power save values the chip was sent)."""
+        am.uc.mem_write(self.S + self.o_bed, bytes([in_bed]))
+        self.start(am)
+        retry = self.cleanup(am, sync_rc, cmd)
+        if "deinit" in self.radio:
+            am.uc.mem_write(WIFIM, b"\x01")  # the chip is off: the next sync has to join again
+        for command in self.commands:
+            self.assertEqual(command[:3], (86, 4, 2), "WLC_SET_PM, 4 bytes, SDPCM set on the station interface")
+        return retry, list(self.radio), [command[3] for command in self.commands]
+
+    def cold(self):
+        am = self.machine()
+        am.uc.mem_write(WIFIM, b"\x01")
+        return am
+
+    def test_the_nap_is_sent_once_per_association(self):
+        am = self.cold()
+        self.assertEqual(self.cycle(am), (False, ["req", "conn"], [self.NAP]))
+        self.assertEqual(self.allocations, [0x28])
+        self.assertEqual(self.waits, [(self.IOCTL_SEM, 0), (self.IOCTL_SEM, self.FOREVER), (self.QUEUE_SEM, self.FOREVER), (self.REPLY_SEM, 400)])
+        for _ in range(4):
+            self.assertEqual(self.cycle(am), (False, [], []), "kept Wi-Fi: the radio stays as it is")
+        self.assertEqual((self.allocations, self.sems[self.IOCTL_SEM]), ([0x28], 1))
+
+    def test_bed_entry_runs_no_command_and_the_rejoin_after_it_naps_again(self):
+        am = self.cold()
+        self.cycle(am)
+        self.assertEqual(self.cycle(am, in_bed=1), (False, ["release", "deinit"], []), "no join, no command")
+        self.assertEqual(self.cycle(am, in_bed=1), (False, ["req", "conn", "release", "deinit"], []))
+        self.assertEqual(self.cycle(am), (False, ["req", "conn"], [self.NAP]))
+        self.assertEqual(self.cycle(am), (False, [], []))
+
+    def test_a_bluetooth_start_ends_the_association_and_the_next_one_naps_again(self):
+        am = self.cold()
+        self.cycle(am)
+        am.uc.reg_write(UC_ARM_REG_SP, B.STACK)
+        am.stop_addrs = {C.BLE_START_HOOK_VA + 4}
+        am.uc.emu_start(C.BLE_START_HOOK_VA | 1, C.BLE_START_HOOK_VA + 4, count=200000)
+        self.assertIn("deinit", self.radio)
+        am.uc.mem_write(WIFIM, b"\x01")
+        self.assertEqual(self.cycle(am), (False, ["req", "conn"], [self.NAP]))
+        am.uc.reg_write(UC_ARM_REG_SP, B.STACK)
+        am.stop_addrs = {C.BLE_START_HOOK_VA + 4}
+        am.uc.emu_start(C.BLE_START_HOOK_VA | 1, C.BLE_START_HOOK_VA + 4, count=200000)
+        am.uc.mem_write(WIFIM, b"\x04")  # the session's own join test left Wi-Fi up, so the next sync reuses it
+        self.assertEqual(self.cycle(am), (False, [], [self.NAP]))
+
+    def test_no_nap_after_a_failed_sync_or_a_remote_command(self):
+        am = self.cold()
+        self.assertEqual(self.cycle(am, sync_rc=3), (False, ["req", "conn", "release", "deinit"], []))
+        self.cycle(am)
+        self.assertEqual(self.cycle(am, sync_rc=3), (True, ["release", "deinit"], []), "the standby cold retry")
+        self.assertEqual(self.cycle(am), (False, ["req", "conn"], [self.NAP]), "the retry joins and naps")
+        for cmd, ble in ((1, False), (2, True)):
+            with self.subTest(cmd=cmd):
+                am = self.cold()
+                self.start(am)
+                u = am.uc
+                u.mem_write(self.S + 35, bytes([cmd]))
+                u.reg_write(UC_ARM_REG_R4, 0)
+                u.reg_write(UC_ARM_REG_R8, 0)
+                u.reg_write(UC_ARM_REG_SP, B.STACK)
+                am.stop_addrs = {C.CM_BLE_START_VA, 0x1A688}
+                u.emu_start(C.WIFIM_CLEANUP_HOOK_VA | 1, C.CM_BLE_START_VA if ble else 0x1A688, count=200000)
+                self.assertEqual((self.radio[-2:], self.commands), (["release", "deinit"], []))
+
+    def test_a_live_stream_delays_the_nap_until_it_ends(self):
+        o_active, o_until, o_cap = field_offsets("live_active", "live_until_ms", "live_cap_ms")
+        am = self.cold()
+        self.cycle(am)
+        am.uc.mem_write(self.S + self.o_bed, b"\x01")
+        self.cycle(am, in_bed=1)  # released
+        self.assertEqual(self.cycle(am, cmd=3), (False, ["req", "conn"], []), "joined for a live request: no nap")
+        for in_bed in (0, 1):
+            am.uc.mem_write(self.S + o_active, b"\x01")
+            am.uc.mem_write(self.S + o_until, struct.pack("<I", 9000))  # the stub clock is at 5000
+            am.uc.mem_write(self.S + o_cap, struct.pack("<I", 900000))
+            self.assertEqual(self.cycle(am, in_bed=in_bed), (False, [], []), in_bed)
+        am.uc.mem_write(self.S + o_until, struct.pack("<I", 4000))  # the stream has ended
+        self.assertEqual(self.cycle(am), (False, [], [self.NAP]), "the new association has not napped yet")
+
+    def test_a_wifi_change_sends_nothing(self):
+        am = self.cold()
+        self.cycle(am)
+        self.start(am)
+        self.hdr(am)
+        joined, retry = self.sync(am, {b"NewNet", b"OldNet"})
+        self.assertEqual((joined, retry, self.commands), (b"OldNet", True, []))
+        self.assertIn("join", self.radio)
+
+    def test_an_empty_packet_pool_skips_the_nap_after_one_attempt(self):
+        am = self.cold()
+        self.pool_empty = True
+        self.assertEqual(self.cycle(am), (False, ["req", "conn"], []))
+        self.assertEqual((self.allocations, self.delays, self.sems[self.IOCTL_SEM]), ([0x28], [1], 1))
+        self.assertEqual(self.waits, [(self.IOCTL_SEM, 0)], "the sender was never entered")
+        self.pool_empty = False
+        self.assertEqual(self.cycle(am), (False, [], [self.NAP]), "tried again at the next sync")
+
+    def test_no_reply_or_a_rejection_ends_the_call_and_keeps_wifi(self):
+        for chip in ("silent", "error"):
+            with self.subTest(chip):
+                am = self.cold()
+                self.chip = chip
+                self.assertEqual(self.cycle(am), (False, ["req", "conn"], [self.NAP]))
+                self.assertEqual((self.waits[-1], self.sems[self.IOCTL_SEM]), ((self.REPLY_SEM, 400), 1))
+                self.assertEqual(self.cycle(am), (False, [], [self.NAP]), "once per sync, never a loop")
+                self.chip = "ok"
+                self.assertEqual(self.cycle(am), (False, [], [self.NAP]))
+                self.assertEqual(self.cycle(am), (False, [], []), "accepted: remembered")
+
+    def test_another_command_in_flight_is_not_waited_for(self):
+        am = self.cold()
+        self.sems[self.IOCTL_SEM] = 0
+        self.assertEqual(self.cycle(am), (False, ["req", "conn"], []))
+        self.assertEqual((self.waits, self.allocations), ([(self.IOCTL_SEM, 0)], []))
+        self.sems[self.IOCTL_SEM] = 1
+        self.assertEqual(self.cycle(am), (False, [], [self.NAP]))
+
+    def test_no_command_reaches_a_radio_that_is_not_up(self):
+        am = self.cold()
+        am.uc.mem_write(self.S + self.o_bed, b"\x00")
+        self.assertFalse(self.cleanup(am, 0))
+        self.assertEqual((self.commands, self.waits), ([], []))
+
+    def test_the_connect_path_is_byte_for_byte_that_of_119(self):
+        stock = B.read_pinned(B.STOCK_PATH)
+        (old, old_meta), (new, new_meta) = B.build(stock, "119"), B.build(stock, "121")
+
+        def code(image, va, size):
+            return image[C.app_offset(va) : C.app_offset(va) + size]
+
+        def bl_target(image, va):
+            high, low = struct.unpack("<HH", code(image, va, 4))
+            sign, j1, j2 = (high >> 10) & 1, (low >> 13) & 1, (low >> 11) & 1
+            offset = (sign << 24) | ((j1 ^ sign ^ 1) << 23) | ((j2 ^ sign ^ 1) << 22) | ((high & 0x3FF) << 12) | ((low & 0x7FF) << 1)
+            return va + 4 + offset - (sign << 25)
+
+        # connect is hooked straight into the C function; the request goes through a 12-byte trampoline that sits
+        # behind the C code (so it moves when the cleanup grows) and holds the same absolute target
+        self.assertEqual(code(old, C.WIFIM_CONN_HOOK_VA, 4), code(new, C.WIFIM_CONN_HOOK_VA, 4))
+        self.assertEqual(bl_target(new, C.WIFIM_CONN_HOOK_VA), new_meta["v101_symbols"]["yow_wifim_connect"])
+        wrappers = [code(image, bl_target(image, C.WIFIM_REQ_HOOK_VA), 12) for image in (old, new)]
+        self.assertEqual(wrappers[0], wrappers[1])
+        # the request and connect functions, and the UDP start-up callback connect queues: same place, same bytes
+        symbols = old_meta["v101_symbols"]
+        for first, following in (("yow_wifim_request", "yow_get_saved_sync_flags"), ("v104_udp_init_cb", "yow_presence_hook")):
+            names = (first, following)
+            self.assertEqual([symbols[n] for n in names], [new_meta["v101_symbols"][n] for n in names])
+            begin, end = (symbols[n] for n in names)
+            self.assertEqual(code(old, begin, end - begin), code(new, begin, end - begin), first)
+        self.assertTrue(symbols["yow_wifim_request"] < symbols["yow_wifim_connect"] < symbols["yow_get_saved_sync_flags"])
+
+    def test_the_reset_handler_clears_a_119_slot_so_the_shared_magic_is_safe(self):
+        am = self.cold()
+        am.uc.mem_write(self.S, struct.pack("<I", magic("119")) + b"\xa5" * (C.STATE_RESERVE_V119 - 4))
+        am.uc.reg_write(UC_ARM_REG_SP, B.STACK)
+        am.uc.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        am.stop_addrs = {B.STOP}
+        am.uc.emu_start(0xE2A0 | 1, B.STOP, count=2000000)  # the stock .bss clear the reset handler calls (0xDEBC)
+        o_naps = field_offsets("radio_naps")[0]
+        self.assertEqual((self.rd32(am, 0), self.rd(am, o_naps)), (0, b"\x00"))
+        self.install(am)  # the driver's own globals, which its init sets up again
+        am.uc.mem_write(WIFIM, b"\x01")
+        self.assertEqual(self.cycle(am), (False, ["req", "conn"], [self.NAP]))
+        self.assertEqual(self.rd32(am, 0), magic("121"))
+
 
 if __name__ == "__main__":
     unittest.main()

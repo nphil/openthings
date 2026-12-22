@@ -1026,4 +1026,53 @@ V112_FN int yow_v115_cleanup(int sync_rc) {
 }
 #endif /* YOW_V115 */
 
+
+#ifdef YOW_V121
+/* 121: once Wi-Fi is kept on an idle empty bed, turn 802.11 power save on (mode 2) and leave it on for as long as
+ * the association lasts: the mat stays associated and wakes itself to send. Stock never sends WLC_SET_PM, so power
+ * save is off after every chip power-up, and every Wi-Fi release powers the chip off; yow_wifim_cleanup forgets
+ * radio_naps after every new join. Nothing here runs before a sync.
+ *
+ * One command per association, called from the connection manager task only. It never waits for memory (one
+ * allocation attempt) and skips when another command holds the sender. The stock sender still takes its semaphore
+ * without a limit and waits 400 ticks (ms) for the chip's reply. Only an accepted command is remembered; otherwise
+ * the next good empty-bed sync tries once more. */
+typedef uint32_t (*v121_sem_take_fn_t)(uint32_t, uint32_t, uint32_t);
+typedef uint32_t (*v121_sem_give_fn_t)(uint32_t, uint32_t);
+typedef uint32_t (*v121_buf_alloc_fn_t)(void **, uint32_t, uint32_t, uint32_t);
+typedef uint8_t *(*v121_buf_data_fn_t)(void *);
+typedef uint32_t (*v121_ioctl_send_fn_t)(uint32_t, uint32_t, void *, void *, uint32_t);
+#define CALL_SEM_TAKE(sem, ticks) (((v121_sem_take_fn_t)0x4d921u)((sem), (ticks), 0u))
+#define CALL_SEM_GIVE(sem) (((v121_sem_give_fn_t)0x4d933u)((sem), 0u))
+#define CALL_BUF_ALLOC(buf, len, retries) (((v121_buf_alloc_fn_t)0x4d815u)((buf), 0u, (len), (retries)))
+#define CALL_BUF_DATA(buf) (((v121_buf_data_fn_t)0x4d86du)((buf)))
+#define CALL_IOCTL_SEND(type, cmd, buf, resp, itf) (((v121_ioctl_send_fn_t)0xc28du)((type), (cmd), (buf), (resp), (itf)))
+enum {
+    V121_IOCTL_SEM = 0x1fff30cc, /* held by the sender from the request to the reply */
+    V121_IOCTL_HEADER = 0x24,    /* bytes the sender needs in front of the value */
+    V121_IOCTL_SET = 2,
+    V121_STA_ITF = 0,
+    V121_WLC_SET_PM = 86,
+    V121_PM_FAST = 2,
+    V121_WIFIM_UP = 4,
+};
+
+V112_FN void yow_radio_nap(void) {
+    volatile yow_state_t *const st = YOW_STATE;
+    void *buf;
+    if (st->radio_naps != 0u || *(volatile uint8_t *)0x1fff4694u != V121_WIFIM_UP
+        || CALL_SEM_TAKE(V121_IOCTL_SEM, 0u) != 0u) {
+        return;
+    }
+    (void)CALL_SEM_GIVE(V121_IOCTL_SEM);
+    if (CALL_BUF_ALLOC(&buf, V121_IOCTL_HEADER + sizeof(uint32_t), 0u) != 0u) {
+        return;
+    }
+    *(uint32_t *)(CALL_BUF_DATA(buf) + V121_IOCTL_HEADER) = V121_PM_FAST;
+    if (CALL_IOCTL_SEND(V121_IOCTL_SET, V121_WLC_SET_PM, buf, 0, V121_STA_ITF) == 0u) {
+        st->radio_naps = 1u;
+    }
+}
+#endif
+
 #endif

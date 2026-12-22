@@ -152,6 +152,10 @@ typedef void (*sync_push_fn_t)(uint32_t, uint32_t, uint32_t);
 
 #include "v104_live.h"
 
+#ifdef YOW_V121
+extern void yow_radio_nap(void); /* admin_v112.h, linked into the holes */
+#endif
+
 #ifdef YOW_CLIP
 /* v107 recorder entry points, linked into dead UART-shell code holes (see clip.c, build.py). */
 extern void yow_clip_feed(const int32_t *samples, int32_t count);
@@ -556,6 +560,11 @@ V101_FN int yow_wifim_cleanup(int sync_rc) {
     yow_v112_apply();
 #endif
     volatile yow_state_t *const st = YOW_STATE;
+#ifdef YOW_V121
+    if (st->used_standby == 0u) {
+        st->radio_naps = 0u; /* this sync made a new join: every release powers the chip off, power save with it */
+    }
+#endif
 
     uint8_t cmd = st->pending_cmd;
     if (cmd != 0u) {
@@ -629,6 +638,11 @@ V101_FN int yow_wifim_cleanup(int sync_rc) {
         v104_request_udp_init();
         st->used_standby = 0;
         st->standby_retried = 0;
+#ifdef YOW_V121
+        if (keep_live == 0u) {
+            yow_radio_nap(); /* idle and empty: the radio may nap from here on */
+        }
+#endif
         return 0;
     }
 
@@ -652,6 +666,9 @@ V101_FN void yow_ble_prestart(int code) {
     if (YOW_STATE->magic == Y101_MAGIC) {
         YOW_STATE->live_active = 0u;
         YOW_STATE->live_until_ms = 0u;
+#ifdef YOW_V121
+        YOW_STATE->radio_naps = 0u; /* a Bluetooth session can join by itself: that association has not napped */
+#endif
     }
     if (WIFIM_STATE >= 2u) {
         CALL_WIFIM_RELEASE();

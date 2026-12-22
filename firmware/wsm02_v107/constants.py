@@ -5,9 +5,10 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119}
-V115 = ("115", "116", "119")
-V116 = ("116", "119")
+VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121}
+V119 = ("119", "121")  # 121 is 119 plus radio power save: same holes, state layout and reserve
+V115 = ("115", "116", *V119)
+V116 = ("116", *V119)
 BOOTLOADER = 6
 
 APP_FILE = 0x84
@@ -149,11 +150,11 @@ HOLE_COMMANDS_V119 = HOLE_COMMANDS_V115 + (
 
 
 def holes_for(variant):
-    return HOLES_V119 if variant == "119" else HOLES_V115 if variant in V115 else HOLES
+    return HOLES_V119 if variant in V119 else HOLES_V115 if variant in V115 else HOLES
 
 
 def hole_commands_for(variant):
-    return HOLE_COMMANDS_V119 if variant == "119" else HOLE_COMMANDS_V115 if variant in V115 else HOLE_COMMANDS
+    return HOLE_COMMANDS_V119 if variant in V119 else HOLE_COMMANDS_V115 if variant in V115 else HOLE_COMMANDS
 
 
 STUB_BYTES = bytes.fromhex("00207047")  # movs r0,#0 ; bx lr  (handler stub: does nothing, returns 0)
@@ -170,6 +171,7 @@ CLIP_SHIFTS = {"109": 8, "110": 5, **dict.fromkeys(PRESENCE_V111, 5)}  # right s
 V112 = ("112", "113", "114", *V115)
 V112_SYMBOLS = ("yow_v112_header", "yow_v112_wake", "yow_v112_apply", "v104_siphash24")
 STATE_RESERVE_V112 = 0xD8  # the 112 state slot holds the staged re-key (see yow_state.h)
+V121_SYMBOLS = ("yow_radio_nap",)  # 121: radio power save (admin_v112.h), called from yow_wifim_cleanup
 V115_SYMBOLS = ("yow_v115_cleanup",)  # 115: the staged Wi-Fi change (admin_v112.h), called from yow_wifim_cleanup
 STATE_RESERVE_V115 = 0x14C  # the 115 slot also holds the staged Wi-Fi change
 STATE_RESERVE_V119 = 0x15C  # 119 adds the carried-over header line, its connection and the pending trial outcome (16 bytes)
@@ -204,7 +206,7 @@ def patches_for(variant):
     """PATCHES with the four state-slot words sized for this variant (112 has a larger slot)."""
     patches = dict(PATCHES)
     if variant in V112:
-        end = YOW_STATE_ADDR + (STATE_RESERVE_V119 if variant == "119" else STATE_RESERVE_V115 if variant in V115 else STATE_RESERVE_V112)
+        end = YOW_STATE_ADDR + (STATE_RESERVE_V119 if variant in V119 else STATE_RESERVE_V115 if variant in V115 else STATE_RESERVE_V112)
         word = lambda value: value.to_bytes(4, "little").hex()
         patches[YOW_EBSS_PTR_VA] = (PATCHES[YOW_EBSS_PTR_VA][0], word(end - 4))
         patches[YOW_HEAP_DESC_VA] = (PATCHES[YOW_HEAP_DESC_VA][0], word(end) + word(0x20000000 - end))

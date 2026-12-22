@@ -79,7 +79,7 @@ Hardware packet and runtime testing uncovered three strict firmware expectations
 
 1. **Low-Latency Bed Entry (`yow_presence_hook` at `0x44E02`)**: Avoids the slow ~2-minute stock entry delay using calibrated pressure thresholds (`delta_p`), forest score counters, warmup guard (`sample_count >= 11250`), and BCG free-decay mattress-bounce rejection (`prev_bcg` decay check) so sitting/leaving quickly or rolling does not false-trigger.
 2. **Conservative Anti-Roll Exit & Standing Guard**: Multi-stage exit EMA + pressure confirmation prevents accidental `out_of_bed` triggers while turning over.
-3. **Wi-Fi Standby Fast-Reconnect (`yow_wifim_request` / `yow_wifim_cleanup`)**: Preserves `saved_sync_flags`, skips full re-association when `WIFIM_STATE == 4`, and automatically falls back to cold retry if standby send fails.
+3. **Wi-Fi Standby Fast-Reconnect (`yow_wifim_request` / `yow_wifim_cleanup`)**: Preserves `saved_sync_flags`, skips full re-association when `WIFIM_STATE == 4`, and automatically falls back to cold retry if standby send fails. The radio stays fully awake while kept, up to 119; 121 naps (see "v121").
 4. **Acoustic Microphone Blanking (`yow_mic_block` at `0x080AE`)**: Substitutes `last_quiet_amp` during active Wi-Fi TX bursts (`WIFIM_STATE >= 2`) plus a `20`-block cooldown tail (`mic_tail_blocks`) so Wi-Fi RF noise does not pollute snoring/ambient decibel readings.
 5. **Tightened Sync Cadence**: High-frequency telemetry period tightened from `540s` (`0x21C`) to `120s` (`0x78`) at `0x4D2E0`.
 
@@ -379,6 +379,39 @@ What 118 changed after the 117 review (kept):
 - **Space.** Extension: 9110 B used, 102 B free (118: 9186 and 26; 117: 9086 and 126; 116: 8698 and 514); the connection tag left the carried block. Holes used of size: wifi 2626/2628, spiflash 1966/1972, pressure 1620/1620, console_a 932/932, console_b 844/844, console_c 688/688, console_d 357/676. `HOLES_V119`, `HOLE_COMMANDS_V119` in `constants.py`.
 - **Not measured:** stack use of the scanner and `v119_commit` on a real sync task, and real flash timing of the extra stamp and erase writes. Check on hardware before promotion.
 
+### v121: the radio naps while Wi-Fi is kept on an empty bed
+
+119 keeps Wi-Fi associated after a good empty-bed sync, with the radio fully awake. Measured on 119 on two mats (2026-12-21): on an empty bed a TCP probe answered in 8 to 10 ms even after 10 s of silence, and the mat was at 95 to 101 F empty with Wi-Fi up against 78 to 84 F occupied with Wi-Fi mostly down. That power save was off is what the probe times show; that the radio causes the temperature difference is an inference. `--variant 121` is 119 plus one change: 802.11 power save (mode 2, "PM2") on the kept Wi-Fi. The mat stays associated, so bed entry still needs no join.
+
+120 was built, reviewed and never released or flashed: it switched power save off again in `yow_wifim_connect`, which put a radio command in front of the sync of a bed entry. 121 replaces it.
+
+**Read in the stock image** (application VAs):
+
+- `0xC28C` sends one SDPCM ioctl to the chip: `(type, command, buffer, response pointer or 0, interface on the stack)`; type 2 sets, interface 0 is the station. It takes the ioctl mutex (handle at `0x1FFF30CC`) without a time limit, queues the packet (`0xBEF8`), waits 400 ticks (`0x190`) for the answer and gives the mutex back on every path after that wait. Only this function takes that mutex.
+- `0x4D814(&buffer, direction, length, retries)` allocates an ioctl buffer. With retries 0 it tries the packet pool once and, when the pool is empty, waits one tick and returns `0x3F1`. `0x4D790`, the usual stock wrapper, passes retries -1 and never gives up. `0x4D86C` returns the buffer's data.
+- No caller of `0xC28C` passes command `0x55` (get PM) or `0x56` (set PM), and the image has no power save iovar names, so stock never sets or reads the mode. The command numbers it does pass match the public `wlioctl.h` numbering (26 SSID, 20 infrastructure mode, 268 WSEC PMK, 127 RSSI).
+- The connection manager task sends an ioctl right after every successful connect (RSSI, `0x1A69E` through `0x2C00C`), on a reused link too, through the same `0xC28C` with the never-giving-up allocation. On 119 the bed-entry path therefore already contains one command of this kind, before its sync.
+- Every Wi-Fi release and deinit powers the chip off (`0x2BECC`, through the function table at `0x5C960`, `0xDB80`, `0xBE88`, `0x4DB06`, `0x2CEB4` "wifi_chip_disable", which drives WL_REG_ON at `0x2CE88`), so the mode returns to the power-up default after every release.
+- The reset handler (`0xDE9C`) zeroes `.bss` (`0xE2A0`), which covers the state slot, at every boot.
+- Inferred: the power-up default is power save off (it fits the probe times), in mode 2 the radio goes back to sleep about 200 ms after traffic (the chip's usual default, not set here), and a tick is 1 ms.
+
+**Design** (`yow_radio_nap`, `admin_v112.h`, linked into the console holes at `0x8B7E`; its only caller is `yow_wifim_cleanup`, at `0x7FA4A`):
+
+- **Where.** Only at the end of a sync that keeps Wi-Fi: a good sync, empty bed, no pending command, no Wi-Fi change, and no live stream running. Nothing new runs between a bed event and its sync: the request and connect functions are byte for byte those of 119, and the hooks call them the same way.
+- **Once per association.** The state byte `radio_naps` is set only when the chip accepted the command. It is cleared by every sync that joined anew (a release always powers the chip off, so the next sync joins) and by every Bluetooth start. Mode 2 then stays on until the next release.
+- **Kept short, not strictly bounded.** It does nothing unless `WIFIM_STATE` (`0x1FFF4694`) is 4. It first tries the ioctl mutex without waiting and skips this sync if another command holds it. It allocates with retries 0 and skips when the pool is empty. A missing reply or an error from the chip leaves Wi-Fi and the sync result as they are; the next good empty-bed sync tries again, once per sync.
+- **Worst case for a bed event.** The sync it starts cannot begin until this call returns. Usually that is one command round trip. A reply that never comes costs 400 ms. There is no guaranteed limit: the sender then takes the mutex again, and the transmit queue lock after it, both without a time limit, so a command from another task that slips in between is waited for (up to 400 ms each). The signal-strength read that 119 sends before every sync takes the same two locks. An empty pool costs one tick. A chip that keeps failing repeats the cost at each empty-bed sync (about every 2 minutes).
+
+**What power save now also covers.** Because nothing switches it off, a sync over the kept Wi-Fi (the bed-entry one included), an update download and a live stream started by such a sync run with power save on; after a new join it is off until that sync ends. The driver wakes the radio for its own traffic (inferred); what this does to the speed of those transfers is not measured.
+
+**Space and state.** Extension 9170 B used, 42 free (119: 9110 and 102). `console_d` 496 of 676 B (119: 357). The state slot keeps 119's layout (0x15C) and magic `Y119`, so that the connect code stays the same; the reset handler clears the slot at boot, so the first start after an update is a clean one.
+
+`wsm02_yow_121.bin` SHA-256 `3853a998dbff6f24d4f294ebf14fb99cae1059538fc787d92a4a0037b1006fc7`; shipped compact recipe `wsm02_yow_121.recipe.json` SHA-256 `387185a303d739676f37ab8b7cbe95925fa60f6f1c7d26dc28f68384ac9fb5d2`. 119 and older stay byte-identical.
+
+**Evidence.** `AdminV121Image` runs every 119 test on the 121 image and drives the patched connection manager and Bluetooth hooks with the stock allocator, buffer accessors, ioctl sender, send queueing and semaphore wrappers running as built. Modelled: the FreeRTOS semaphore take and give and task delay, the lwIP packet pool, the driver thread and the chip behind it, the bus, the Wi-Fi manager state byte, and release, deinit and join. Covered: mode 2 once over several syncs, again after a bed entry and rejoin and after a Bluetooth start; an empty pool, no reply, an error reply and a held mutex; no command after a failed sync, in bed, on a reboot or Bluetooth command, after a Wi-Fi change or with a live stream; request and connect code equal to 119's; the boot-time clear of a 119 state slot.
+
+**Not measured, needs hardware** (the emulator has no radio): that the chip accepts mode 2, how much the temperature drops, how long inbound packets now wait (they are held at the access point until the next beacon the mat listens to), whether that slows the bed-entry sync, whether the access point buffers them reliably (the wake op 6 and check-in op 7 are single packets; the queued command and the next regular check-in are their fallbacks), address renewal, ARP and group key rotation with power save, and the speed of an update download and a live view.
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column only; not in the live `storewamhf` row): collected and stored since the start; shown from integration `0.5.0`. In every CSV minute of the 15 nights stored on 2026-12-14 (both mats, all stages) it is `0`. The 75-99 values seen before `0.9.1` were HRV quality from the live row under the wrong type table. Only asleep minutes are counted.
@@ -439,6 +472,9 @@ python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 116 
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 119 --output wsm02_yow_119.bin
 # Expected output SHA-256: 161c4c772efbd9ef0ae85f8cdf8d9a039596198e9adb249d0abf136a58ea37f0
 # (119 is 116 with the review fixes, see "v119" above; 117 and 118 were built and reviewed but superseded before release)
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 121 --output wsm02_yow_121.bin
+# Expected output SHA-256: 3853a998dbff6f24d4f294ebf14fb99cae1059538fc787d92a4a0037b1006fc7
+# (121 is 119 with radio power save while Wi-Fi is kept on an empty bed, see "v121" above; 120 was never released)
 # (--variant v106 rebuilds the exact v106 image)
 python3 firmware/wsm02_v107/test_v107.py
 
