@@ -1,6 +1,6 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.11.2";
-import "./openthings-onboarding-wizard.js?v=0.11.2";
-import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.11.2";
+import { OT_BRAND } from "./openthings-brand.js?v=0.11.3";
+import "./openthings-onboarding-wizard.js?v=0.11.3";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.11.3";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -1552,7 +1552,7 @@ export class OpenThingsSleepCard extends HTMLElement {
           press_mmhg: pMmhg,
           base_mmhg: bMmhg,
           delta_mmhg: bMmhg !== null ? Math.max(0, pMmhg - bMmhg) : 0,
-          bcg_amp: 0, // not known without the live stream
+          bcg_amp: null, // not known without the live stream
           ml_pct: snap.in_bed ? 85 : 5,
           in_bed: Boolean(snap.in_bed),
           stock_in_bed: Boolean(snap.in_bed),
@@ -1810,6 +1810,7 @@ export class OpenThingsSleepCard extends HTMLElement {
       effBase !== null
         ? press - effBase
         : Number(f.delta_mmhg ?? 0);
+    const bcgKnown = f.bcg_amp !== null && f.bcg_amp !== undefined;
     const bcg = Number(f.bcg_amp ?? 0);
     const ml = Math.max(0, Math.min(100, Number(f.ml_pct ?? 0)));
     const headroom = Math.max(0, 110 - press);
@@ -1827,13 +1828,13 @@ export class OpenThingsSleepCard extends HTMLElement {
       needleEl.style.left = `${pct.toFixed(1)}%`;
     }
     if (dpEl) dpEl.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(1)} mmHg`;
-    if (bcgEl) bcgEl.textContent = `${Math.round(bcg)}`;
+    if (bcgEl) bcgEl.textContent = bcgKnown ? `${Math.round(bcg)}` : "--";
     if (mlEl) mlEl.textContent = `${Math.round(ml)}% · ${f.in_bed ? "In Bed" : "Empty"}`;
 
     if (coachEl) {
       if (press > 95) {
         coachEl.textContent = "High static load near the 110 mmHg ceiling; check for a slat edge or sharp pinch under the mat.";
-      } else if (f.in_bed && (delta < 2.2 || bcg < 100)) {
+      } else if (f.in_bed && (delta < 2.2 || (bcgKnown && bcg < 100))) {
         coachEl.textContent = "Light contrast through your layers; center directly below the chest or adjust Step 3 sensitivity.";
       } else if (f.in_bed && delta >= 3.0 && bcg >= 140) {
         coachEl.textContent = "Clean load contrast and strong cardiac/respiratory BCG coupling at this bed depth.";
