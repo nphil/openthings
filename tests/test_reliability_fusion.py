@@ -165,6 +165,24 @@ def test_r2_spike_neighbours_must_be_adjacent_in_time() -> None:
     assert view.crosstalk["partner_motion_vital_filtered"] == 0
 
 
+def test_r3_smoothing_alone_does_not_make_a_ghost() -> None:
+    """The median of 70, 75, 65, 70 is 70, the partner's rate; the readings themselves differ."""
+    t0 = 1797000000
+    me = [_ms(t0 + i * 60, hr=hr, hrrr_gain=g) for i, (hr, g) in enumerate(((70.0, 1), (75.0, 2), (65.0, 2), (70.0, 1)))]
+    other = [_ms(t0 + i * 60, hr=70.0, hrrr_gain=0) for i in range(4)]
+    sn, pe = _pair(me, other)
+    assert fuse_night_session(sn, pe, MAC).crosstalk["ghost_hr_epochs"] == 0
+
+
+def test_r1_unknown_gain_does_not_decide_who_snored() -> None:
+    from custom_components.openthings.dual_mat_fusion import _should_reassign_snoring
+
+    t = 1797000000
+    me = _ms(t, snoring=60, mic_rms=2000, breathing_prob=20, hrrr_gain=255)
+    other = _ms(t, snoring=60, mic_rms=2000, breathing_prob=20, hrrr_gain=0)
+    assert _should_reassign_snoring(me, other) is False
+
+
 def test_r3_ghost_bleed_needs_comparable_breathing() -> None:
     t0 = 1797000000
     me = [_ms(t0 + i * 60, hr=60.0, rr=None, rr_filtered=None, hrrr_gain=2) for i in range(4)]

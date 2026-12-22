@@ -2515,6 +2515,7 @@ class OpenThingsHub:
                     )
                     if presence is not None:
                         dev.engine.in_bed, dev.engine.last_presence_ts = presence
+                        dev.engine.stay_event_ts = mirror_eng.stay_event_ts
                         added = True
                     for nid, mnight in mirror_eng.nights.items():
                         cur_n = dev.engine.nights.get(nid)

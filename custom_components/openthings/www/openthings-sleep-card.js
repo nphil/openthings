@@ -1552,7 +1552,7 @@ export class OpenThingsSleepCard extends HTMLElement {
           press_mmhg: pMmhg,
           base_mmhg: bMmhg,
           delta_mmhg: bMmhg !== null ? Math.max(0, pMmhg - bMmhg) : 0,
-          bcg_amp: Number(snap.hrrr_gain || 0),
+          bcg_amp: 0, // not known without the live stream
           ml_pct: snap.in_bed ? 85 : 5,
           in_bed: Boolean(snap.in_bed),
           stock_in_bed: Boolean(snap.in_bed),

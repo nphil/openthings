@@ -1147,7 +1147,7 @@ class SleepEngine:
         self.push_supported: bool = False
         # The mat ends a stay itself, with an out_of_bed event (firmware >= 111).
         self.mat_ends_stay: bool = False
-        self.stay_from_event: bool = False  # the mat announced this stay with an in_bed event
+        self.stay_event_ts: int = 0  # epoch of the in_bed event holding this stay; 0 = none
         self.push_asleep: bool | None = None  # None = no push since last bed exit
         self.push_ts: int = 0  # epoch of the newest push event (stale-order gate)
         self.push_since: int = 0  # epoch the current push state started
@@ -1383,7 +1383,21 @@ class SleepEngine:
             return
         ts = int(epoch)
         if ts < self.last_presence_ts:
+            if event_type == EVENT_OUT_OF_BED and ts >= self.stay_event_ts:
+                # The stock rows lag the mat's exit, so an occupied row stamped after the exit
+                # can arrive first. The next empty row then ends the stay.
+                self.stay_event_ts = 0
             return
+        if (
+            event_type == EVENT_IN_BED
+            and self.in_bed
+            and self.mat_ends_stay
+            and ts > self.stay_event_ts > 0
+            and self._newest_row_is_empty()
+        ):
+            # The mat announces a second entry only after an exit: that event was lost.
+            self._end_stay()
+            self.in_bed = False
         prev_in_bed = self.in_bed
         prev_ts = self.last_presence_ts
         self.last_presence_ts = ts
@@ -1392,7 +1406,7 @@ class SleepEngine:
             if not prev_in_bed:
                 self._begin_stay(ts)
             self.in_bed = True
-            self.stay_from_event = True
+            self.stay_event_ts = ts
             gap = ts - prev_ts if prev_ts > 0 else NEW_NIGHT_GAP_S + 1
             force_new = not prev_in_bed and gap >= NEW_NIGHT_GAP_S
             night = self._ensure_night_for_ts(ts, force_new=force_new)
@@ -1421,13 +1435,17 @@ class SleepEngine:
             self.push_supported = supported
             self._bump_rev()
 
+    def _newest_row_is_empty(self) -> bool:
+        night = self._latest_night()
+        return bool(night is not None and night.samples and night.samples[max(night.samples)].stage == 15)
+
     def _empty_row_ends_stay(self, ts: int, occupied_since_event: bool) -> bool:
         """Whether an empty minute row at ``ts`` is enough to say the sleeper left.
 
         A stay opened by rows keeps the short rule: the stock rows still read occupied for
         a minute or two after the mat's out_of_bed event, and no second event would end it.
         """
-        if self.in_bed and self.mat_ends_stay and self.stay_from_event:
+        if self.in_bed and self.mat_ends_stay and self.stay_event_ts:
             return ts >= self.last_presence_ts + ROW_EXIT_LOST_EVENT_S
         return occupied_since_event or ts >= self.last_presence_ts + ROW_EXIT_GRACE_S
 
@@ -1639,7 +1657,7 @@ class SleepEngine:
     def _begin_stay(self, ts: int) -> None:
         """Start of a stay, from an event, a sample row or an import: one place resets the state."""
         self._clear_push_state()
-        self.stay_from_event = False
+        self.stay_event_ts = 0
         self.bed_entry_ts = ts
         self.stay_empty_press = min(self._empty_press_recent) if self._empty_press_recent else None
         self.partner_signal = False
@@ -2538,7 +2556,7 @@ class SleepEngine:
             "active_night_id": self._active_night_id,
             "next_activity_id": self._next_activity_id,
             "mat_ends_stay": self.mat_ends_stay,
-            "stay_from_event": self.stay_from_event,
+            "stay_event_ts": self.stay_event_ts,
             "push_asleep": self.push_asleep,
             "push_ts": self.push_ts,
             "push_since": self.push_since,
@@ -2882,7 +2900,7 @@ class SleepEngine:
         eng._active_night_id = raw.get("active_night_id")
         eng._next_activity_id = int(raw.get("next_activity_id", 1000))
         eng.mat_ends_stay = bool(raw.get("mat_ends_stay", False))
-        eng.stay_from_event = bool(raw.get("stay_from_event", False))
+        eng.stay_event_ts = int(raw.get("stay_event_ts", 0) or 0)
         pa = raw.get("push_asleep")
         eng.push_asleep = None if pa is None else bool(pa)
         eng.push_ts = int(raw.get("push_ts", 0) or 0)
