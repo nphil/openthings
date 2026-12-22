@@ -8,8 +8,13 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.11.3"
-TARGET_YOW_FIRMWARE_VERSION = 105
+VERSION = "0.11.4"
+# The build the `Firmware` update entity offers to a mat that already runs OpenThings.
+TARGET_YOW_FIRMWARE_VERSION = 119
+# The build the setup wizard puts on a new mat over Bluetooth. Its Bluetooth Wi-Fi step is proven on
+# real mats; that step was changed in 116 and has not run on one since. The mat is offered the
+# target build as a normal update afterwards.
+SETUP_FIRMWARE_VERSION = 105
 
 DEFAULT_TLS_PORT = 8445
 DEFAULT_HTTP_PORT = 8085

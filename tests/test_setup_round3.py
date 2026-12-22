@@ -18,7 +18,7 @@ from test_ble_channel import ADDRESS, LAYOUT_2, _connect, _FakeMat  # noqa: E402
 
 from custom_components.openthings import ble_ota as ble_mod  # noqa: E402
 from custom_components.openthings import onboarding as onb_mod  # noqa: E402
-from custom_components.openthings.firmware_images import RECOMMENDED_FIRMWARE  # noqa: E402
+from custom_components.openthings.firmware_images import SETUP_FIRMWARE  # noqa: E402
 from custom_components.openthings.onboarding import OpenThingsOnboardingManager  # noqa: E402
 
 
@@ -241,9 +241,9 @@ def test_the_first_check_and_discovery_never_prepare_firmware(monkeypatch: pytes
 
     found, probed = asyncio.run(_run())
     assert found["firmware_ready"] is False and found["firmware"] is None
-    assert found["recommended_version"] == RECOMMENDED_FIRMWARE
+    assert found["setup_version"] == SETUP_FIRMWARE
     assert probed["ok"] is True and probed["needs_flash"] is True
-    assert probed["target_firmware_version"] == RECOMMENDED_FIRMWARE and probed["firmware_ready"] is False
+    assert probed["target_firmware_version"] == SETUP_FIRMWARE and probed["firmware_ready"] is False
 
 
 # --- which image setup uses -----------------------------------------------------------------------
@@ -256,24 +256,32 @@ def _hass(tmp_path: Path) -> Any:
     return SimpleNamespace(config=SimpleNamespace(path=lambda *p: str(tmp_path.joinpath(*p))), async_add_executor_job=_executor)
 
 
+def test_a_mat_set_up_today_is_offered_the_recommended_build_and_a_newer_mat_is_never_reflashed() -> None:
+    from custom_components.openthings.firmware_images import RECOMMENDED_FIRMWARE, recipe_versions
+
+    assert {SETUP_FIRMWARE, RECOMMENDED_FIRMWARE} <= set(recipe_versions())
+    assert SETUP_FIRMWARE <= RECOMMENDED_FIRMWARE
+    assert onb_mod.is_custom_firmware_ready(RECOMMENDED_FIRMWARE, SETUP_FIRMWARE)
+
+
 def test_a_build_cached_by_another_mats_update_is_never_picked_for_setup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     folder = tmp_path / "openthings_firmware"
     folder.mkdir()
     (folder / "wsm02_yow_116.bin").write_bytes(make_container(116))  # what an update of another mat leaves behind
-    prepared = make_container(RECOMMENDED_FIRMWARE)
+    prepared = make_container(SETUP_FIRMWARE)
     asked: list[int] = []
 
-    async def _ensure(_hass_: Any, *_a: Any, **_k: Any) -> tuple[Path, bytes]:
-        asked.append(1)
-        return folder / f"wsm02_yow_{RECOMMENDED_FIRMWARE}.bin", prepared
+    async def _ensure(_hass_: Any, version: int) -> tuple[Path, bytes]:
+        asked.append(version)
+        return folder / f"wsm02_yow_{SETUP_FIRMWARE}.bin", prepared
 
     monkeypatch.setattr(onb_mod, "async_ensure_firmware", _ensure)
     art, raw = asyncio.run(onb_mod.async_find_local_firmware(_hass(tmp_path), load_bytes=True))
-    assert asked == [1] and art is not None and art.version == RECOMMENDED_FIRMWARE and raw == prepared
-    cached, _ = asyncio.run(onb_mod.async_cached_recommended_firmware(_hass(tmp_path)))
-    assert cached is None, "a different version in the folder is not the recommended build"
+    assert asked == [SETUP_FIRMWARE] and art is not None and art.version == SETUP_FIRMWARE and raw == prepared
+    cached, _ = asyncio.run(onb_mod.async_cached_setup_firmware(_hass(tmp_path)))
+    assert cached is None, "a different version in the folder is not the setup build"
     custom, _ = asyncio.run(onb_mod.async_find_custom_firmware(_hass(tmp_path)))
     assert custom is None, "and it is not an uploaded image either"
 
@@ -283,7 +291,7 @@ def test_an_uploaded_image_is_offered_only_from_its_own_folder_and_never_replace
 ) -> None:
     custom_dir = tmp_path / "openthings_firmware" / "custom"
     onb_mod._save_validated_firmware_sync(custom_dir, make_container(212))
-    prepared = make_container(RECOMMENDED_FIRMWARE)
+    prepared = make_container(SETUP_FIRMWARE)
 
     async def _ensure(_hass_: Any, *_a: Any, **_k: Any) -> tuple[Path, bytes]:
         return tmp_path / "x.bin", prepared
@@ -292,7 +300,7 @@ def test_an_uploaded_image_is_offered_only_from_its_own_folder_and_never_replace
     custom, raw = asyncio.run(onb_mod.async_find_custom_firmware(_hass(tmp_path), load_bytes=True))
     assert custom is not None and custom.version == 212 and raw == make_container(212)
     default, _ = asyncio.run(onb_mod.async_find_local_firmware(_hass(tmp_path)))
-    assert default is not None and default.version == RECOMMENDED_FIRMWARE
+    assert default is not None and default.version == SETUP_FIRMWARE
 
 
 def test_a_lower_version_uploaded_after_a_higher_one_is_the_file_that_gets_flashed(tmp_path: Path) -> None:

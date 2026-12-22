@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.11.4
+
+### Before you update
+- **Your mats are offered new firmware: `119` instead of `105`.** Nothing installs by itself. Press **Install** on the mat's `Firmware` update when nobody is in the bed; it takes a few minutes over Wi-Fi and the mat restarts. With two mats, update one and look at a night before the other. To go back, run the action `update.install` on that entity with version `105`.
 
 ### Firmware
-- **Test build 121** (not flashed; 120 was built and reviewed but never released): 119 with one change. On an empty bed the mat keeps Wi-Fi as before, and the radio now naps between transmissions (802.11 power save) instead of staying fully awake. It stays connected, so getting into bed still needs no new connection. The nap is switched on once, after a check-in with nobody in bed, and stays on until the mat drops Wi-Fi, so later check-ins (the one when you get into bed included), update downloads and live views can run with it on. The recommended firmware is unchanged (`105`). What it does to the mat's temperature, and how quickly a napping radio answers, can only be measured on a mat.
+- **`119` is now the recommended firmware.** It ran two nights on two mats without a restart, and moved a mat to another Wi-Fi network and back. New compared with `105`: getting up is judged by weight, so sitting still in bed no longer reads as out of bed; the mat can change Wi-Fi network from the card without Bluetooth and is built to return to the old network if the new one does not work (that fallback is tested in an emulator only); optional snoring clips (off by default); Bluetooth for setup changes starts within seconds; changes of the mat's keys and network are checked against its own hardware key.
+- **New mats are still set up with `105`** and then offered `119` as an update. The step that joins Wi-Fi over Bluetooth was changed in later firmware and has not been tried on a freshly reset mat yet.
+- **Test build 121** (not flashed; 120 was built and reviewed but never released): 119 with one change. On an empty bed the mat keeps Wi-Fi as before, and the radio now naps between transmissions (802.11 power save) instead of staying fully awake. It stays connected, so getting into bed still needs no new connection. The nap is switched on once, after a check-in with nobody in bed, and stays on until the mat drops Wi-Fi, so later check-ins (the one when you get into bed included), update downloads and live views can run with it on. It is not offered; it is only installed when you name it. What it does to the mat's temperature, and how quickly a napping radio answers, can only be measured on a mat.
 
 ## 0.11.3
 

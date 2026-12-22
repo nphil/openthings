@@ -62,7 +62,7 @@ from .const import (
     MODEL_LABELS,
     MODEL_WSM02,
     CUSTOM_FIRMWARE_LIMIT,
-    TARGET_YOW_FIRMWARE_VERSION,
+    SETUP_FIRMWARE_VERSION,
     find_registry_device,
     firmware_at_least,
     normalize_mac,
@@ -70,7 +70,7 @@ from .const import (
     slugify_bed_id,
 )
 from .firmware_images import (
-    RECOMMENDED_FIRMWARE,
+    SETUP_FIRMWARE,
     FirmwareBuildError,
     _read_if_matches,
     async_ensure_firmware,
@@ -159,17 +159,17 @@ def _scan_custom_firmware_sync(folder: Path) -> tuple[FirmwareArtifact | None, b
     return best if best is not None else (None, None)
 
 
-def _recommended_cached_sync(folder: Path) -> tuple[FirmwareArtifact | None, bytes | None]:
-    """The recommended build if it is already prepared (no download, no build)."""
+def _setup_cached_sync(folder: Path) -> tuple[FirmwareArtifact | None, bytes | None]:
+    """The setup build if it is already prepared (no download, no build)."""
     try:
-        recipe = load_recipe(RECOMMENDED_FIRMWARE)
+        recipe = load_recipe(SETUP_FIRMWARE)
     except FirmwareBuildError:
         return None, None
-    path = folder / image_filename(RECOMMENDED_FIRMWARE)
+    path = folder / image_filename(SETUP_FIRMWARE)
     raw = _read_if_matches(path, recipe["outputSha256"])
     if raw is None:
         return None, None
-    return _artifact(path, raw, RECOMMENDED_FIRMWARE), raw
+    return _artifact(path, raw, SETUP_FIRMWARE), raw
 
 
 async def async_find_custom_firmware(
@@ -181,11 +181,11 @@ async def async_find_custom_firmware(
     return art, (data if load_bytes else None)
 
 
-async def async_cached_recommended_firmware(
+async def async_cached_setup_firmware(
     hass: HomeAssistant, *, load_bytes: bool = False
 ) -> tuple[FirmwareArtifact | None, bytes | None]:
-    """The recommended build when it is already on disk; never downloads."""
-    art, data = await hass.async_add_executor_job(_recommended_cached_sync, Path(hass.config.path(FIRMWARE_DIR_NAME)))
+    """The setup build when it is already on disk; never downloads."""
+    art, data = await hass.async_add_executor_job(_setup_cached_sync, Path(hass.config.path(FIRMWARE_DIR_NAME)))
     return art, (data if load_bytes else None)
 
 
@@ -194,7 +194,7 @@ async def async_find_local_firmware(
     *,
     load_bytes: bool = False,
 ) -> tuple[FirmwareArtifact | None, bytes | None]:
-    """The recommended build, prepared from the vendor's stock download when it is not on disk yet.
+    """The setup build, prepared from the vendor's stock download when it is not on disk yet.
 
     Other images in the firmware folder (a build another update cached) are never picked here, and
     neither is an uploaded image: that one is used only when chosen (`async_find_custom_firmware`).
@@ -202,9 +202,9 @@ async def async_find_local_firmware(
     when the build cannot be prepared.
     """
     try:
-        path, image = await async_ensure_firmware(hass)
+        path, image = await async_ensure_firmware(hass, SETUP_FIRMWARE)
     except FirmwareBuildError as exc:
-        _LOGGER.warning("Recommended firmware could not be prepared: %s", exc)
+        _LOGGER.warning("Setup firmware could not be prepared: %s", exc)
         return None, None
     return _artifact(path, image, int.from_bytes(image[8:12], "little")), (image if load_bytes else None)
 
@@ -439,7 +439,7 @@ class OnboardingSession:
 
     auth_mode: str = ""
     current_fw: int | None = None
-    target_fw: int = TARGET_YOW_FIRMWARE_VERSION
+    target_fw: int = SETUP_FIRMWARE_VERSION
     detected_model: int = MODEL_WSM02
     mfg_id: str = ""
     bootloader_version: int | None = None
@@ -558,8 +558,8 @@ class OpenThingsOnboardingManager:
             include_all=include_all,
         )
         discovered = scan.get("devices") or []
-        # Nothing is downloaded here: the recommended build is only reported when it is already prepared.
-        firmware, _ = await async_cached_recommended_firmware(self.hass)
+        # Nothing is downloaded here: the setup build is only reported when it is already prepared.
+        firmware, _ = await async_cached_setup_firmware(self.hass)
         custom, _ = await async_find_custom_firmware(self.hass)
 
         configured_by_mac: dict[str, Any] = {}
@@ -602,7 +602,7 @@ class OpenThingsOnboardingManager:
             "recommended_source": scan.get("recommended_source", ""),
             "beds": beds,
             "firmware_ready": firmware is not None,
-            "recommended_version": RECOMMENDED_FIRMWARE,
+            "setup_version": SETUP_FIRMWARE,
             "http_enabled": bool(getattr(hub, "enable_http", True)),
             "firmware": _artifact_info(firmware),
             "custom_firmware": _artifact_info(custom),
@@ -705,7 +705,7 @@ class OpenThingsOnboardingManager:
     ) -> dict[str, Any]:
         hub, _entry = _get_current_hub(self.hass)
         # The firmware is not prepared here (that can download for a minute): setup does it when needed.
-        firmware, _ = await async_cached_recommended_firmware(self.hass)
+        firmware, _ = await async_cached_setup_firmware(self.hass)
 
         try:
             probe = await async_probe_for_onboarding(
@@ -725,7 +725,7 @@ class OpenThingsOnboardingManager:
             return self._probe_failure(addr, code, msg, hint, firmware_ready=firmware is not None)
 
         fw_ver = probe.get("firmware_version")
-        target_ver = RECOMMENDED_FIRMWARE
+        target_ver = SETUP_FIRMWARE
         needs_flash = not is_custom_firmware_ready(fw_ver, target_ver)
         pid_raw = probe.get("pid")
         pid = int(pid_raw) if isinstance(pid_raw, int) and pid_raw > 0 else MODEL_WSM02
@@ -949,7 +949,7 @@ class OpenThingsOnboardingManager:
                         "The firmware file you chose is no longer there; upload it again or untick it"
                     )
             else:
-                session.set_check("firmware_file", "running", "Preparing the recommended firmware (it may download once)")
+                session.set_check("firmware_file", "running", "Preparing the firmware (it may download once)")
                 fw_art, fw_bytes = await async_find_local_firmware(self.hass, load_bytes=True)
             if fw_art is not None:
                 session.target_fw = fw_art.version
@@ -975,7 +975,7 @@ class OpenThingsOnboardingManager:
                 if fw_art is None or fw_bytes is None:
                     raise FirmwareBuildError(
                         "The mat needs the OpenThings firmware, but no firmware image is available: "
-                        f"none in the openthings_firmware folder and the recommended version ({RECOMMENDED_FIRMWARE}) could not be built."
+                        f"none in the openthings_firmware folder and version {SETUP_FIRMWARE} could not be built."
                     )
                 stage = "flashing"
                 session.stage = "flashing"

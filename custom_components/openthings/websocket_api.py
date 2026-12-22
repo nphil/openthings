@@ -824,7 +824,7 @@ async def ws_ble_flash_firmware(
     else:
         art, image = await async_find_local_firmware(hass, load_bytes=True)
         if art is None or image is None:
-            connection.send_error(msg["id"], "firmware_missing", "The recommended firmware could not be prepared")
+            connection.send_error(msg["id"], "firmware_missing", "The setup firmware could not be prepared")
             return
 
     try:

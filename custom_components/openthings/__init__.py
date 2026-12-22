@@ -53,6 +53,7 @@ from .importers import (
     async_import_from_export_bytes,
     async_import_from_ha_withings,
 )
+from .firmware_images import FirmwareBuildError, async_ensure_firmware
 from .onboarding import OpenThingsFirmwareUploadView, async_find_local_firmware
 from .rekey import RekeyError
 from .websocket_api import ONBOARDING_MANAGER_KEY, async_end_live_subscriptions, async_register_websocket_api
@@ -212,12 +213,10 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 )
             image = await hass.async_add_executor_job(safe_path.read_bytes)
         else:
-            art, image = await async_find_local_firmware(hass, load_bytes=True)
-            if art is None or image is None:
-                raise HomeAssistantError(
-                    "No firmware image: the recommended build could not be prepared "
-                    "(see the log) and openthings_firmware/ holds none"
-                )
+            try:
+                _path, image = await async_ensure_firmware(hass)
+            except FirmwareBuildError as exc:
+                raise HomeAssistantError(f"The recommended firmware could not be prepared: {exc}") from exc
         try:
             hub.stage_wifi_ota(
                 mac,
