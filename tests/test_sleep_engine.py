@@ -455,6 +455,15 @@ def test_late_occupied_rows_after_the_exit_event_do_not_hold_the_bed() -> None:
             step(eng, last)
         _feed_rows(eng, [(last + 180, 15)])
         assert eng.in_bed is False
+    # The empty rows came in the same batch, before the delayed event.
+    eng, last = _light_sleeper()
+    late_rows(eng, last)
+    _feed_rows(eng, [(last + 180, 15), (last + 240, 15)])
+    assert eng.in_bed is True
+    exit_event(eng, last)
+    assert eng.in_bed is False
+    _feed_rows(eng, [(last + 150, 1)])  # a row older than the empty ones does not reopen the stay
+    assert eng.in_bed is False
 
 
 def test_a_new_entry_after_a_lost_exit_starts_awake() -> None:

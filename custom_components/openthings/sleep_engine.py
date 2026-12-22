@@ -1385,15 +1385,20 @@ class SleepEngine:
         if ts < self.last_presence_ts:
             if event_type == EVENT_OUT_OF_BED and ts >= self.stay_event_ts:
                 # The stock rows lag the mat's exit, so an occupied row stamped after the exit
-                # can arrive first. The next empty row then ends the stay.
+                # can arrive first. The empty row that follows it, here already or next, ends the stay.
                 self.stay_event_ts = 0
+                if self.in_bed and (empty_ts := self._newest_row_if_empty()):
+                    self.last_presence_ts = max(self.last_presence_ts, empty_ts)
+                    self._end_stay()
+                    self.in_bed = False
+                    self._bump_rev()
             return
         if (
             event_type == EVENT_IN_BED
             and self.in_bed
             and self.mat_ends_stay
             and ts > self.stay_event_ts > 0
-            and self._newest_row_is_empty()
+            and self._newest_row_if_empty()
         ):
             # The mat announces a second entry only after an exit: that event was lost.
             self._end_stay()
@@ -1435,9 +1440,11 @@ class SleepEngine:
             self.push_supported = supported
             self._bump_rev()
 
-    def _newest_row_is_empty(self) -> bool:
+    def _newest_row_if_empty(self) -> int | None:
+        """Epoch of the newest minute row when that row reads empty."""
         night = self._latest_night()
-        return bool(night is not None and night.samples and night.samples[max(night.samples)].stage == 15)
+        ts = max(night.samples) if night is not None and night.samples else None
+        return ts if ts is not None and night.samples[ts].stage == 15 else None
 
     def _empty_row_ends_stay(self, ts: int, occupied_since_event: bool) -> bool:
         """Whether an empty minute row at ``ts`` is enough to say the sleeper left.
