@@ -633,7 +633,7 @@ class TestWsm02V101(unittest.TestCase):
     @property
     def MAGIC(self):
         """State magic of this image variant (112 has its own, see yow_state.h)."""
-        if self.VARIANT == "119":
+        if self.VARIANT in C.V119:
             return 0x39313159
         if self.VARIANT in C.V115:
             return 0x35313159
@@ -672,7 +672,7 @@ class TestWsm02V101(unittest.TestCase):
         dump2 = struct.unpack_from("<I", self.image, C.app_offset(C.YOW_DUMP_LOW2_VA))[0]
         reserve = C.YOW_STATE_RESERVE
         if self.VARIANT in C.V112:
-            reserve = C.STATE_RESERVE_V119 if self.VARIANT == "119" else C.STATE_RESERVE_V115 if self.VARIANT in C.V115 else C.STATE_RESERVE_V112
+            reserve = C.STATE_RESERVE_V119 if self.VARIANT in C.V119 else C.STATE_RESERVE_V115 if self.VARIANT in C.V115 else C.STATE_RESERVE_V112
         slot_end = C.YOW_STATE_ADDR + reserve
         self.assertEqual(ebss, slot_end - 4)
         self.assertEqual(heap_start, slot_end)

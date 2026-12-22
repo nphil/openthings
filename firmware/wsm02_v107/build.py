@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 firmware variants 106 through 119 from stock v6201."""
+"""Build WSM02 firmware variants 106 through 121 from stock v6201."""
 
 import argparse
 import hashlib
@@ -194,7 +194,10 @@ def build(source, variant="109"):
     "119": 116 with a header scanner that carries a split line over to the next TLS read, report slots that a new
     operation can take over, a Wi-Fi commit and rollback that work on the table already read and verified (never
     deleting a network, never zero-filling it), an explicit commit state, the radio request status and the last
-    admin stamps kept in flash.
+    admin stamps kept in flash;
+    "121": 119 plus radio power save (admin_v112.h, YOW_V121), switched on once per Wi-Fi association after a good
+    empty-bed sync that keeps Wi-Fi: the mat stays associated and the radio naps between its own transmissions. The
+    connect path is 119's (120 was built and reviewed but never released).
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -222,8 +225,10 @@ def build(source, variant="109"):
             v112 += ["-DYOW_V113", "-DYOW_V114", "-DYOW_V115"]
             if variant in C.V116:
                 v112.append("-DYOW_V116")
-            if variant == "119":
+            if variant in C.V119:
                 v112.append("-DYOW_V119")
+            if variant == "121":
+                v112.append("-DYOW_V121")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in holes],
@@ -236,6 +241,8 @@ def build(source, variant="109"):
             names += C.V112_SYMBOLS
             if variant in C.V115:
                 names += C.V115_SYMBOLS
+            if variant == "121":
+                names += C.V121_SYMBOLS
         require(set(names) <= clip_syms.keys(), "recorder symbols")
         clip_defs = [(n, clip_syms[n] | 1) for n in names]
         clip_cflags = ["-DYOW_CLIP", *presence, *v112]

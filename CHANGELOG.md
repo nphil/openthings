@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Firmware
+- **Test build 121** (not flashed; 120 was built and reviewed but never released): 119 with one change. On an empty bed the mat keeps Wi-Fi as before, and the radio now naps between transmissions (802.11 power save) instead of staying fully awake. It stays connected, so getting into bed still needs no new connection. The nap is switched on once, after a check-in with nobody in bed, and stays on until the mat drops Wi-Fi, so later check-ins (the one when you get into bed included), update downloads and live views can run with it on. The recommended firmware is unchanged (`105`). What it does to the mat's temperature, and how quickly a napping radio answers, can only be measured on a mat.
+
 ## 0.11.3
 
 ### Fixed
