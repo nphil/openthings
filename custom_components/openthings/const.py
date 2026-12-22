@@ -109,6 +109,11 @@ BED_ROWS = 5  # firmware without the push: this many newest minute rows in one s
 # mat's own (Withings) presence agrees about 2 min after the fast in-bed event, and
 # the minutes in between are uploaded as empty.
 ROW_EXIT_GRACE_S = 300
+# Firmware >= 111 ends a stay itself, by weight, and says so with an out_of_bed event. Its minute
+# rows come from the stock classifier, which reads "empty" for a sleeper lying lightly on the mat,
+# so there they end a stay only after this long without an occupied row: the event was lost.
+STAY_END_EVENT_MIN_FIRMWARE = 111
+ROW_EXIT_LOST_EVENT_S = 3600
 
 MAX_STORED_NIGHTS = 365
 HA_STORAGE_MIRROR_NIGHTS = 30

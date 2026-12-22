@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from custom_components.openthings.sleep_engine import SleepEngine
+from custom_components.openthings.sleep_engine import MinuteSample, NightSession, SleepEngine, vitals_coverage
 
 
 HEADER = (
@@ -402,6 +402,64 @@ def test_snapshot_temp_fallback_and_series_outlier_gating() -> None:
     hr_series = detail["series"]["hr"]
     assert all(v is None or (35.0 <= v <= 150.0) for v in hr_series), hr_series
     assert detail["series"]["hrv_rmssd"][2] is None
+
+
+def _feed_rows(eng: SleepEngine, rows: list[tuple[int, int]]) -> None:
+    """Live rows as (epoch, stage); an occupied minute carries a heart rate, an empty one 0."""
+    eng.ingest_storewamhf([{
+        "model": 63,
+        "types": [44, 11, 57, 66],
+        "dates": [t for t, _ in rows],
+        "vasistas": [[s, 0.0 if s == 15 else 76.0, 0.0 if s == 15 else 16.0, 7640] for _, s in rows],
+    }])
+
+
+def _light_sleeper() -> tuple[SleepEngine, int]:
+    """Firmware >= 111, in bed by event; returns the engine and the epoch of the last occupied row."""
+    eng = SleepEngine()
+    eng.mat_ends_stay = True
+    t0 = 1796700000
+    eng.ingest_event(74, t0)
+    _feed_rows(eng, [(t0 + 60 * i, 1) for i in range(1, 31)])
+    return eng, t0 + 1800
+
+
+def test_empty_rows_do_not_end_a_stay_the_mat_still_holds() -> None:
+    """A sleeper lying lightly reads empty in the stock rows for 27 min; only the mat's event is the exit."""
+    eng, last = _light_sleeper()
+    _feed_rows(eng, [(last + 60 * i, 15) for i in range(1, 28)])
+    assert eng.in_bed is True
+    restored = SleepEngine.from_storage_dict(eng.to_storage_dict())
+    assert restored.in_bed is True  # a restart in the middle of it changes nothing
+    eng.ingest_event(75, last + 28 * 60)
+    assert eng.in_bed is False
+
+
+def test_empty_rows_end_the_stay_after_an_hour_when_the_exit_event_was_lost() -> None:
+    eng, last = _light_sleeper()
+    _feed_rows(eng, [(last + 60 * i, 15) for i in range(1, 60)])
+    assert eng.in_bed is True
+    _feed_rows(eng, [(last + 3600, 15)])
+    assert eng.in_bed is False
+
+
+def test_late_occupied_rows_after_the_exit_event_do_not_hold_the_bed() -> None:
+    """The stock rows lag the mat's exit by a minute or two; the next empty row must clear that."""
+    eng, last = _light_sleeper()
+    eng.ingest_event(75, last + 30)
+    _feed_rows(eng, [(last + 60, 1), (last + 120, 1)])
+    _feed_rows(eng, [(last + 180, 15)])
+    assert eng.in_bed is False
+
+
+def test_heart_rate_counts_at_every_amplifier_step() -> None:
+    """Gain 0 is the strongest signal, not a missing one; only a rate of 0 means no reading."""
+    t0 = 1796700000
+    rows = [(t0, 72.0, 0), (t0 + 60, 74.0, 1), (t0 + 120, 76.0, 2), (t0 + 180, 78.0, 255), (t0 + 240, 0.0, 0)]
+    night = NightSession(night_id="n", start_ts=t0, end_ts=t0 + 300)
+    night.samples = {t: MinuteSample(t=t, stage=1, hr=hr, rr=hr / 5, hrrr_gain=g) for t, hr, g in rows}
+    cover = vitals_coverage(list(night.samples.values()))
+    assert (cover["hr_valid_min"], cover["rr_valid_min"], cover["asleep_min"]) == (4, 4, 5)
 
 
 def test_storewamhf_stage15_clears_in_bed_no_idle_creep_and_no_stale_live_hr() -> None:
@@ -903,7 +961,7 @@ def test_overnight_split_merges_and_preserves_afternoon_naps() -> None:
 
 
 def test_live_only_minutes_are_pending_not_valid_until_the_csv_arrives() -> None:
-    """B6: a live minute has no gain column; coverage counts only CSV-delivered minutes."""
+    """B6: coverage counts only CSV-delivered minutes."""
     eng = SleepEngine()
     base = 1797100000
     # 100 asleep minutes reach the hub live; heart rate reads 60 in all of them.
@@ -913,13 +971,13 @@ def test_live_only_minutes_are_pending_not_valid_until_the_csv_arrives() -> None
     assert cov["asleep_min"] == 100 and cov["pending_min"] == 100 and cov["confirmed_min"] == 0
     assert cov["hr_valid_pct"] is None  # nothing confirmed yet, not "100 %"
     assert detail["series"]["pending"] == [1] * 100
-    # The values stay on the card and in the live heart rate until the CSV judges them.
+    # The values are on the card and in the live heart rate all the same.
     assert detail["series"]["hr"][-1] == 60.0
     assert eng.current_snapshot()["heart_rate"] == 60.0
 
-    # The CSV covers the first 60 minutes; 15 of them have no signal (gain 0).
+    # The CSV covers the first 60 minutes; 15 of them have no reading (rates of 0).
     rows = [
-        _sample_row(base + i * 60, 1, 60.0, 14.0, g=0 if 10 <= i < 25 else 255)
+        _sample_row(base + i * 60, 1, *((0.0, 0.0) if 10 <= i < 25 else (60.0, 14.0)), g=0)
         for i in range(60)
     ]
     eng.ingest_maint_csv(HEADER + "\n" + "\n".join(rows))

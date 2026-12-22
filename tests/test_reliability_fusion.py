@@ -143,8 +143,8 @@ def test_r1_snoring_fallback_needs_self_breathing_probability() -> None:
     from custom_components.openthings.dual_mat_fusion import _should_reassign_snoring
 
     t = 1797000000
-    me = _ms(t, snoring=60, mic_rms=None, breathing_prob=None, hrrr_gain=200)
-    other = _ms(t, snoring=60, mic_rms=None, breathing_prob=60, hrrr_gain=100)
+    me = _ms(t, snoring=60, mic_rms=None, breathing_prob=None, hrrr_gain=2)
+    other = _ms(t, snoring=60, mic_rms=None, breathing_prob=60, hrrr_gain=0)
     assert _should_reassign_snoring(me, other) is False
 
 
@@ -167,8 +167,8 @@ def test_r2_spike_neighbours_must_be_adjacent_in_time() -> None:
 
 def test_r3_ghost_bleed_needs_comparable_breathing() -> None:
     t0 = 1797000000
-    me = [_ms(t0 + i * 60, hr=60.0, rr=None, rr_filtered=None, hrrr_gain=250) for i in range(4)]
-    other = [_ms(t0 + i * 60, hr=60.5, rr=15.0, hrrr_gain=100) for i in range(4)]
+    me = [_ms(t0 + i * 60, hr=60.0, rr=None, rr_filtered=None, hrrr_gain=2) for i in range(4)]
+    other = [_ms(t0 + i * 60, hr=60.5, rr=15.0, hrrr_gain=0) for i in range(4)]
     sn, pe = _pair(me, other)
     view = fuse_night_session(sn, pe, MAC)
     assert view.crosstalk["ghost_hr_epochs"] == 0

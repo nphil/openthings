@@ -25,6 +25,7 @@ from .const import (
     EVENT_OUT_OF_BED,
     MAX_STORED_NIGHTS,
     ROW_EXIT_GRACE_S,
+    ROW_EXIT_LOST_EVENT_S,
     SLEEP_STAGE_MAP,
 )
 
@@ -91,20 +92,15 @@ def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, val))
 
 
-def _valid_hr(hr: float | None, gain: int | None, stage: int) -> bool:
-    if stage == 15 or hr is None:
-        return False
-    if gain is not None and gain <= 0:
-        return False
-    return 35.0 <= hr <= 150.0
+# `hrrr_gain` says nothing about whether a rate is valid: it is the step of the mat's amplifier
+# (0 lowest, for a strong signal, to 2) or 255 when the step changed within the minute. A minute
+# without a rate carries 0 in the rate itself.
+def _valid_hr(hr: float | None, stage: int) -> bool:
+    return stage != 15 and hr is not None and 35.0 <= hr <= 150.0
 
 
-def _valid_rr(rr: float | None, gain: int | None, stage: int) -> bool:
-    if stage == 15 or rr is None:
-        return False
-    if gain is not None and gain <= 0:
-        return False
-    return 6.0 <= rr <= 40.0
+def _valid_rr(rr: float | None, stage: int) -> bool:
+    return stage != 15 and rr is not None and 6.0 <= rr <= 40.0
 
 
 def _valid_hrv(val: float | None, quality: int | None, stage: int) -> bool:
@@ -116,16 +112,15 @@ def _valid_hrv(val: float | None, quality: int | None, stage: int) -> bool:
 
 
 def vitals_coverage(ordered: list[MinuteSample]) -> dict[str, Any]:
-    """How much of the asleep minutes carry a heart and breathing rate the mat vouches for.
+    """How much of the asleep minutes carry a heart and breathing rate.
 
-    A live-only minute (no gain column yet) counts as pending, never as valid, so a
-    figure read in the morning is not too high: the percentages cover the minutes the
-    6-hourly CSV has delivered, and ``pending_min`` says how many are still to come.
+    The percentages cover the minutes the 6-hourly CSV has delivered; ``pending_min`` says
+    how many have come only from the live upload so far.
     """
     asleep = [s for s in ordered if s.stage in (1, 2, 3)]
     confirmed = [s for s in asleep if not s.live_only]
-    hr_n = sum(1 for s in confirmed if _valid_hr(s.hr, s.hrrr_gain, s.stage))
-    rr_n = sum(1 for s in confirmed if _valid_rr(s.rr, s.hrrr_gain, s.stage))
+    hr_n = sum(1 for s in confirmed if _valid_hr(s.hr, s.stage))
+    rr_n = sum(1 for s in confirmed if _valid_rr(s.rr, s.stage))
 
     def pct(n: int) -> float | None:
         return round(100.0 * n / len(confirmed), 1) if confirmed else None
@@ -165,8 +160,8 @@ class MinuteSample:
     afib_proba: int | None = None
     mvt_score: int | None = None
     hrv_quality: int | None = None
-    # 1 while the minute came only from the live per-minute upload: it has no gain column,
-    # so its heart and breathing rates cannot be judged until the 6-hourly CSV replaces it.
+    # 1 while the minute came only from the live upload, which has no microphone level, mat
+    # temperature, gain or AFib column; the 6-hourly CSV replaces it.
     live_only: int | None = None
 
     def to_compact_dict(self) -> dict[str, Any]:
@@ -712,12 +707,12 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     hr_vals = [
         s.hr_filtered if s.hr_filtered is not None else s.hr
         for s in ordered
-        if _valid_hr(s.hr_filtered if s.hr_filtered is not None else s.hr, s.hrrr_gain, s.stage)
+        if _valid_hr(s.hr_filtered if s.hr_filtered is not None else s.hr, s.stage)
     ]
     rr_vals = [
         s.rr_filtered if s.rr_filtered is not None else s.rr
         for s in ordered
-        if _valid_rr(s.rr_filtered if s.rr_filtered is not None else s.rr, s.hrrr_gain, s.stage)
+        if _valid_rr(s.rr_filtered if s.rr_filtered is not None else s.rr, s.stage)
     ]
     rmssd_vals = [s.hrv_rmssd for s in ordered if _valid_hrv(s.hrv_rmssd, s.hrv_quality, s.stage)]
     sdnn_vals = [s.hrv_sdnn for s in ordered if _valid_hrv(s.hrv_sdnn, s.hrv_quality, s.stage)]
@@ -1150,6 +1145,9 @@ class SleepEngine:
         self._snapshot_cache: dict[str, Any] | None = None
         # Push-based sleep state (firmware >= 105 sends v2/event 76/77).
         self.push_supported: bool = False
+        # The mat ends a stay itself, with an out_of_bed event (firmware >= 111).
+        self.mat_ends_stay: bool = False
+        self.stay_from_event: bool = False  # the mat announced this stay with an in_bed event
         self.push_asleep: bool | None = None  # None = no push since last bed exit
         self.push_ts: int = 0  # epoch of the newest push event (stale-order gate)
         self.push_since: int = 0  # epoch the current push state started
@@ -1349,9 +1347,9 @@ class SleepEngine:
             s = night.samples[t]
             s.hr_filtered = None
             s.rr_filtered = None
-            if _valid_hr(s.hr, s.hrrr_gain, s.stage) and s.hr is not None:
+            if _valid_hr(s.hr, s.stage) and s.hr is not None:
                 valid_hr_pts.append((t, s.hr))
-            if _valid_rr(s.rr, s.hrrr_gain, s.stage) and s.rr is not None:
+            if _valid_rr(s.rr, s.stage) and s.rr is not None:
                 valid_rr_pts.append((t, s.rr))
 
         for series, attr in ((valid_hr_pts, "hr_filtered"), (valid_rr_pts, "rr_filtered")):
@@ -1394,6 +1392,7 @@ class SleepEngine:
             if not prev_in_bed:
                 self._begin_stay(ts)
             self.in_bed = True
+            self.stay_from_event = True
             gap = ts - prev_ts if prev_ts > 0 else NEW_NIGHT_GAP_S + 1
             force_new = not prev_in_bed and gap >= NEW_NIGHT_GAP_S
             night = self._ensure_night_for_ts(ts, force_new=force_new)
@@ -1421,6 +1420,16 @@ class SleepEngine:
         if supported != self.push_supported:
             self.push_supported = supported
             self._bump_rev()
+
+    def _empty_row_ends_stay(self, ts: int, occupied_since_event: bool) -> bool:
+        """Whether an empty minute row at ``ts`` is enough to say the sleeper left.
+
+        A stay opened by rows keeps the short rule: the stock rows still read occupied for
+        a minute or two after the mat's out_of_bed event, and no second event would end it.
+        """
+        if self.in_bed and self.mat_ends_stay and self.stay_from_event:
+            return ts >= self.last_presence_ts + ROW_EXIT_LOST_EVENT_S
+        return occupied_since_event or ts >= self.last_presence_ts + ROW_EXIT_GRACE_S
 
     def _clear_push_state(self) -> None:
         # push_ts is kept so late, older events are still rejected.
@@ -1630,6 +1639,7 @@ class SleepEngine:
     def _begin_stay(self, ts: int) -> None:
         """Start of a stay, from an event, a sample row or an import: one place resets the state."""
         self._clear_push_state()
+        self.stay_from_event = False
         self.bed_entry_ts = ts
         self.stay_empty_press = min(self._empty_press_recent) if self._empty_press_recent else None
         self.partner_signal = False
@@ -1696,8 +1706,7 @@ class SleepEngine:
         """Shared presence rule for sample rows (maint CSV and high-frequency uploads).
 
         Explicit events win ties: an occupied row must be strictly newer than the
-        last presence timestamp. An empty row only ends the bed session after an
-        occupied sample since the last event, or 3 minutes after it.
+        last presence timestamp. When an empty row ends the stay: `_empty_row_ends_stay`.
         """
         if stage in (0, 1, 2, 3):
             if ts > self.last_presence_ts:
@@ -1710,7 +1719,7 @@ class SleepEngine:
                 t >= self.last_presence_ts and t < ts and s.stage != 15
                 for t, s in night.samples.items()
             )
-            if had_occupied_since_event or ts >= self.last_presence_ts + ROW_EXIT_GRACE_S:
+            if self._empty_row_ends_stay(ts, had_occupied_since_event):
                 self.last_presence_ts = ts
                 if self.in_bed:
                     self._end_stay()
@@ -2304,21 +2313,13 @@ class SleepEngine:
         cur_hr: float | None = None
         cur_rr: float | None = None
         if latest_sample is not None and (not self.in_bed or sample_is_fresh):
-            if _valid_hr(
-                latest_sample.hr_filtered or latest_sample.hr,
-                latest_sample.hrrr_gain,
-                latest_sample.stage,
-            ):
+            if _valid_hr(latest_sample.hr_filtered or latest_sample.hr, latest_sample.stage):
                 cur_hr = (
                     latest_sample.hr_filtered
                     if latest_sample.hr_filtered is not None
                     else latest_sample.hr
                 )
-            if _valid_rr(
-                latest_sample.rr_filtered or latest_sample.rr,
-                latest_sample.hrrr_gain,
-                latest_sample.stage,
-            ):
+            if _valid_rr(latest_sample.rr_filtered or latest_sample.rr, latest_sample.stage):
                 cur_rr = (
                     latest_sample.rr_filtered
                     if latest_sample.rr_filtered is not None
@@ -2491,13 +2492,13 @@ class SleepEngine:
                 "hr": [
                     s.hr_filtered
                     if s.hr_filtered is not None
-                    else (s.hr if _valid_hr(s.hr, s.hrrr_gain, s.stage) else None)
+                    else (s.hr if _valid_hr(s.hr, s.stage) else None)
                     for s in ordered
                 ],
                 "rr": [
                     s.rr_filtered
                     if s.rr_filtered is not None
-                    else (s.rr if _valid_rr(s.rr, s.hrrr_gain, s.stage) else None)
+                    else (s.rr if _valid_rr(s.rr, s.stage) else None)
                     for s in ordered
                 ],
                 "hrv_rmssd": [
@@ -2536,6 +2537,8 @@ class SleepEngine:
             "last_idle_ts": self.last_idle_ts,
             "active_night_id": self._active_night_id,
             "next_activity_id": self._next_activity_id,
+            "mat_ends_stay": self.mat_ends_stay,
+            "stay_from_event": self.stay_from_event,
             "push_asleep": self.push_asleep,
             "push_ts": self.push_ts,
             "push_since": self.push_since,
@@ -2827,7 +2830,7 @@ class SleepEngine:
                     t >= self.last_presence_ts and t < max_ts and s.stage != 15
                     for t, s in latest_night.samples.items()
                 )
-                if had_occ or max_ts >= self.last_presence_ts + ROW_EXIT_GRACE_S:
+                if self._empty_row_ends_stay(max_ts, had_occ):
                     self._end_stay()
                     self.in_bed = False
                     self.last_presence_ts = max_ts
@@ -2878,6 +2881,8 @@ class SleepEngine:
         eng.last_idle_ts = int(raw.get("last_idle_ts", 0))
         eng._active_night_id = raw.get("active_night_id")
         eng._next_activity_id = int(raw.get("next_activity_id", 1000))
+        eng.mat_ends_stay = bool(raw.get("mat_ends_stay", False))
+        eng.stay_from_event = bool(raw.get("stay_from_event", False))
         pa = raw.get("push_asleep")
         eng.push_asleep = None if pa is None else bool(pa)
         eng.push_ts = int(raw.get("push_ts", 0) or 0)

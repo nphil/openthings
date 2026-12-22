@@ -176,8 +176,8 @@ def _night_csv(rng: random.Random, evening: dt.datetime, who: dict[str, Any]) ->
         mic = rng.randint(1900, 2600) if snore else rng.randint(340, 520)
         rows.append([
             who["uid"], t0 + 60 * i, stage, stage, 1 if i < latency else 0,
-            # A low gain is a firm heartbeat signal on this mat.
-            round(hr, 1), round(rr, 1), snore, rng.randint(90, 140), int(press + rng.randint(-30, 30)),
+            # Amplifier step: 0 (strong signal) or 1.
+            round(hr, 1), round(rr, 1), snore, rng.randint(0, 1), int(press + rng.randint(-30, 30)),
             round(29.5 + 1.5 * frac + rng.gauss(0, 0.1), 1), mic, rng.randint(3, 12), rng.randint(0, 3),
             rmssd + 12 + rng.randint(-3, 3), rmssd, rng.randint(0, 3), mvt, 80,
         ])

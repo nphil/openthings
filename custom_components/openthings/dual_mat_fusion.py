@@ -47,10 +47,11 @@ MOTION_HR_SPIKE_BPM = 12.0
 MOTION_RR_SPIKE_BRM = 4.0
 NEIGHBOR_MAX_GAP_S = 180
 
+# `hrrr_gain`: the mat's amplifier step. 0 is the lowest (strong signal), 2 the highest (weak);
+# 255 means the step changed within the minute and says nothing about the signal.
+GAIN_WEAK = 2
+
 # Rule 3: Ghost heartbeat / bleed-through rejection thresholds.
-SELF_WEAK_GAIN_MIN = 240
-SELF_MARGINAL_GAIN_MIN = 200
-PARTNER_GAIN_ADVANTAGE_MIN = 15
 GHOST_HR_DIFF_MAX = 1.5
 GHOST_RR_DIFF_MAX = 1.0
 GHOST_MIN_CONSECUTIVE = 2
@@ -84,22 +85,22 @@ CUDDLE_LOCKOUT_FLANK_WINDOW = 10
 
 def _raw_valid_hr(sample: MinuteSample) -> float | None:
     val = sample.hr if sample.hr is not None else sample.hr_filtered
-    return val if _valid_hr(val, sample.hrrr_gain, sample.stage) else None
+    return val if _valid_hr(val, sample.stage) else None
 
 
 def _raw_valid_rr(sample: MinuteSample) -> float | None:
     val = sample.rr if sample.rr is not None else sample.rr_filtered
-    return val if _valid_rr(val, sample.hrrr_gain, sample.stage) else None
+    return val if _valid_rr(val, sample.stage) else None
 
 
 def _effective_hr(sample: MinuteSample) -> float | None:
     val = sample.hr_filtered if sample.hr_filtered is not None else sample.hr
-    return val if _valid_hr(val, sample.hrrr_gain, sample.stage) else None
+    return val if _valid_hr(val, sample.stage) else None
 
 
 def _effective_rr(sample: MinuteSample) -> float | None:
     val = sample.rr_filtered if sample.rr_filtered is not None else sample.rr
-    return val if _valid_rr(val, sample.hrrr_gain, sample.stage) else None
+    return val if _valid_rr(val, sample.stage) else None
 
 
 def _build_partner_index(
@@ -141,10 +142,23 @@ def _match_partner_sample(
     return best
 
 
+def _gain_step(sample: MinuteSample) -> int | None:
+    """Amplifier step of the minute (0 strong signal to 2 weak), or None when it is not known."""
+    gain = sample.hrrr_gain
+    return gain if gain is not None and 0 <= gain <= GAIN_WEAK else None
+
+
+def _better_coupled(sample: MinuteSample, than: MinuteSample) -> bool:
+    """The first mat needed less amplification than the second in this minute."""
+    a, b = _gain_step(sample), _gain_step(than)
+    return a is not None and b is not None and a < b
+
+
 def _snore_dominance_secondary(sample: MinuteSample) -> float:
     """Secondary pneumatic + breathing cue score used only when mic_rms is close."""
     bp = float(sample.breathing_prob or 0)
-    gain_bonus = 20.0 if (sample.hrrr_gain is not None and 0 < sample.hrrr_gain < 240) else 0.0
+    gain = _gain_step(sample)
+    gain_bonus = 20.0 if gain is not None and gain < GAIN_WEAK else 0.0
     mvt_bonus = min(30.0, float(sample.mvt_score or 0)) * 0.5
     return bp + gain_bonus + mvt_bonus
 
@@ -173,15 +187,7 @@ def _should_reassign_snoring(self_s: MinuteSample, partner_s: MinuteSample) -> b
         return False
     s_bp = self_s.breathing_prob
     p_bp = partner_s.breathing_prob
-    if (
-        p_bp >= 40
-        and s_bp <= 10
-        and partner_s.hrrr_gain is not None
-        and self_s.hrrr_gain is not None
-        and partner_s.hrrr_gain + PARTNER_GAIN_ADVANTAGE_MIN <= self_s.hrrr_gain
-    ):
-        return True
-    return False
+    return p_bp >= 40 and s_bp <= 10 and _better_coupled(partner_s, self_s)
 
 
 def _is_partner_motion_burst(self_s: MinuteSample, partner_s: MinuteSample) -> bool:
@@ -203,18 +209,7 @@ def _is_ghost_bleed_candidate(self_s: MinuteSample, partner_s: MinuteSample) -> 
     """Return True when weakly coupled self vitals mirror strongly coupled partner."""
     if self_s.stage == 15 or partner_s.stage == 15:
         return False
-    s_gain = self_s.hrrr_gain
-    p_gain = partner_s.hrrr_gain
-    if s_gain is None or p_gain is None or p_gain <= 0:
-        return False
-    weak_self = s_gain >= SELF_WEAK_GAIN_MIN or (
-        s_gain >= SELF_MARGINAL_GAIN_MIN
-        and self_s.hrv_quality is not None
-        and self_s.hrv_quality == 0
-    )
-    if not weak_self:
-        return False
-    if p_gain + PARTNER_GAIN_ADVANTAGE_MIN > s_gain:
+    if _gain_step(self_s) != GAIN_WEAK or not _better_coupled(partner_s, self_s):
         return False
 
     s_hr = _effective_hr(self_s)
@@ -240,9 +235,9 @@ def _recompute_filtered_vitals(samples: dict[int, MinuteSample]) -> None:
         s = samples[t]
         s.hr_filtered = None
         s.rr_filtered = None
-        if _valid_hr(s.hr, s.hrrr_gain, s.stage) and s.hr is not None:
+        if _valid_hr(s.hr, s.stage) and s.hr is not None:
             valid_hr_pts.append((t, s.hr))
-        if _valid_rr(s.rr, s.hrrr_gain, s.stage) and s.rr is not None:
+        if _valid_rr(s.rr, s.stage) and s.rr is not None:
             valid_rr_pts.append((t, s.rr))
 
     for series, attr in ((valid_hr_pts, "hr_filtered"), (valid_rr_pts, "rr_filtered")):
@@ -1425,13 +1420,13 @@ def build_fused_night_detail(
             "hr": [
                 s.hr_filtered
                 if s.hr_filtered is not None
-                else (s.hr if _valid_hr(s.hr, s.hrrr_gain, s.stage) else None)
+                else (s.hr if _valid_hr(s.hr, s.stage) else None)
                 for s in ordered
             ],
             "rr": [
                 s.rr_filtered
                 if s.rr_filtered is not None
-                else (s.rr if _valid_rr(s.rr, s.hrrr_gain, s.stage) else None)
+                else (s.rr if _valid_rr(s.rr, s.stage) else None)
                 for s in ordered
             ],
             "hrv_rmssd": [

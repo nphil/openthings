@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Heart rate and breathing went missing for long stretches of the night.** OpenThings dropped both rates whenever the mat's amplifier was at its lowest step, taking that for "no signal". It is the opposite: the signal is so strong that it needs no amplification, as for a sleeper lying fully on the mat. On the test bed this hid 22 % and 12 % of all asleep minutes. Stored nights are recomputed at the next start, so their averages, minimum, maximum and the Recovery score can change. The rule that spots a mat picking up the partner's heartbeat read the same number wrongly and is corrected too.
+- **Shown as away while still in bed (firmware 111 and newer).** A sleeper lying lightly on the mat could read as empty in the mat's minute records, and OpenThings then ended the stay although the mat itself still reported someone in bed. Getting up is now taken from the mat's own signal; the minute records only end a stay after an hour, in case that signal was lost.
+- The log line for a mat's small debug upload no longer claims that the mat restarted; it can come without a restart.
+
 ## 0.11.2
 
 ### Fixed
