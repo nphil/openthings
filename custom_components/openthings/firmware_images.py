@@ -20,12 +20,14 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import FIRMWARE_DIR_NAME, TARGET_YOW_FIRMWARE_VERSION
+from .const import FIRMWARE_DIR_NAME, SETUP_FIRMWARE_VERSION, TARGET_YOW_FIRMWARE_VERSION
 
 _LOGGER = logging.getLogger(__name__)
 
-# The newest build proven on real mats; the only one offered for install.
+# The newest build proven on real mats; the only one offered as an update.
 RECOMMENDED_FIRMWARE = TARGET_YOW_FIRMWARE_VERSION
+# The build a new mat gets over Bluetooth.
+SETUP_FIRMWARE = SETUP_FIRMWARE_VERSION
 RECIPE_DIR = Path(__file__).resolve().parent / "firmware_recipes"
 STOCK_URL = "https://cdnfw.withings.net/wsm02/wsm02_6201_ecJHuz.bin"
 STOCK_CACHE_NAME = "wsm02_6201_stock.bin"

@@ -157,8 +157,9 @@ def test_update_offers_recommended_and_never_a_downgrade(tmp_path: Path) -> None
     ent = OpenThingsFirmwareUpdate(hub, mac, [RECOMMENDED_FIRMWARE])
     hub.devices[mac].firmware_version = 104
     assert (ent.installed_version, ent.latest_version) == ("104", str(RECOMMENDED_FIRMWARE))
-    hub.devices[mac].firmware_version = 107
-    assert (ent.installed_version, ent.latest_version) == ("107", "107")
+    newer = str(RECOMMENDED_FIRMWARE + 2)
+    hub.devices[mac].firmware_version = int(newer)
+    assert (ent.installed_version, ent.latest_version) == (newer, newer)
     hub.devices[mac].firmware_version = None
     assert ent.latest_version is None
 
