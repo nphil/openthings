@@ -21,7 +21,7 @@ from custom_components.openthings.const import (
     MODEL_WSM02,
 )
 from custom_components.openthings.dual_mat_fusion import live_partner_signal
-from custom_components.openthings.sleep_engine import SleepEngine
+from custom_components.openthings.sleep_engine import HIGH_EMPTY_PRESS, SleepEngine
 
 T0 = 1_800_000_000  # on a minute boundary
 EMPTY_A, EMPTY_B = 2852, 2710  # empty-bed pressure, mmHg x 100
@@ -317,3 +317,22 @@ def test_snapshot_baseline_is_the_empty_bed_never_a_load() -> None:
     blind.ingest_event(EVENT_IN_BED, T0 + 21)
     _feed(blind, 1, [(0, 60, 15, LYING_A) for _ in range(10)])
     assert blind.current_snapshot()["idle_baseline_pressure"] is None
+
+
+def test_only_air_in_the_empty_mat_counts_as_too_firm() -> None:
+    eng = SleepEngine()
+    assert eng.current_snapshot()["empty_pressure_high"] is False  # never measured
+    _empty_bed(eng, HIGH_EMPTY_PRESS - 1)
+    assert eng.current_snapshot()["empty_pressure_high"] is False
+    _empty_bed(eng, HIGH_EMPTY_PRESS)
+    assert eng.current_snapshot()["empty_pressure_high"] is True
+    eng.ingest_event(EVENT_IN_BED, T0 + 21)
+    _feed(eng, 1, [(0, 60, 15, HIGH_EMPTY_PRESS + 3000) for _ in range(5)])
+    assert eng.current_snapshot()["empty_pressure_high"] is True  # still so with someone on it
+
+    # A normal mat with a heavy sleeper on it is not over-filled.
+    normal = SleepEngine()
+    _empty_bed(normal, EMPTY_A)
+    normal.ingest_event(EVENT_IN_BED, T0 + 21)
+    _feed(normal, 1, [(0, 60, 15, HIGH_EMPTY_PRESS + 4000) for _ in range(5)])
+    assert normal.current_snapshot()["empty_pressure_high"] is False

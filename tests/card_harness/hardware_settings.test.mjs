@@ -20,6 +20,30 @@ function setup(handlers) {
   return ctx;
 }
 
+test("a mat with too much air says so on Placement and next to Reboot Mat, a normal one does not", async () => {
+  const at = (mmhg, high) => ({
+    in_bed: false,
+    sleep_stage: "not_in_bed",
+    bladder_pressure: mmhg * 100,
+    bladder_pressure_mmhg: mmhg,
+    idle_baseline_pressure: mmhg * 100,
+    empty_pressure_high: high,
+  });
+  for (const [current, firm] of [[at(74, true), true], [at(41, false), false]]) {
+    const { card, html } = setup({ get_sleep_data: () => sleepData(MAC_A, { current }) });
+    await card._fetchData(true);
+    card._drawerOpen = true;
+    for (const tab of ["placement", "device"]) {
+      card._drawerTab = tab;
+      card._render();
+      assert.equal(/This mat is very firm: 74 mmHg/.test(html()), firm, tab);
+    }
+    card._drawerTab = "placement";
+    card._render();
+    assert.match(html(), firm ? /tone-warn">Very Firm</ : /tone-ok">Optimal</);
+  }
+});
+
 test("two quick taps send one command and the switch is locked meanwhile", async () => {
   const gate = deferred();
   const { card, calls, html } = setup({ set_hardware_setting: () => gate.promise });

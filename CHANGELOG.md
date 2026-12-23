@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **A mat with too much air says so.** Each restart of a mat pumps in about 10 mmHg on top of what is there, so several restarts add up. At 65 mmHg or more with the bed empty (30 to 50 is usual) the Placement tab shows "Very Firm" and, like the Firmware tab next to **Reboot Mat**, a note to leave the mat running: it loses about 1 mmHg an hour by itself. The support report lists each mat's empty pressure.
+
 ## 0.11.4
 
 ### Before you update
