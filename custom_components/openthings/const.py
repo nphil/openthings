@@ -106,6 +106,7 @@ def firmware_at_least(version: int | None, minimum: int) -> bool:
 
 ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
 AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
+LONG_AWAKE_S = 1200  # minute rows awake without a break this long end "Asleep" when no awake push came
 BED_ENTRY_SETTLE_S = 120  # an asleep push this soon after getting into bed is ignored
 # Bed state sensor (see docs/ARCHITECTURE.md, "Bed state").
 BED_ASLEEP_CONFIRM_S = 180  # push must say asleep this long before "asleep"

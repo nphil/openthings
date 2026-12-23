@@ -13,6 +13,7 @@ from custom_components.openthings.const import (
     EVENT_AWAKE,
     EVENT_IN_BED,
     EVENT_OUT_OF_BED,
+    LONG_AWAKE_S,
 )
 from custom_components.openthings.sleep_engine import MinuteSample, SleepEngine
 
@@ -100,6 +101,54 @@ def test_established_sleep_waits_for_the_awake_push_to_hold() -> None:
     eng.ingest_event(EVENT_ASLEEP, T0 + 2100)
     eng.tick(T0 + 2000 + AWAKE_CONFIRM_S + 60)
     assert _state(eng)[0] == "asleep"
+
+
+def test_a_long_awake_run_ends_sleep_when_the_mat_never_says_awake() -> None:
+    long = LONG_AWAKE_S // 60
+    wake = T0 + 7200
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    _rows(eng, T0 + 60, [2] * 119 + [0] * (long - 1))  # shorter awake runs are normal within sleep
+    eng.tick(wake + LONG_AWAKE_S + 600)
+    assert _state(eng)[0] == "asleep" and eng.current_snapshot()["asleep"] is True
+
+    _rows(eng, wake + 60 * (long - 1), [0])
+    assert eng.tick(wake + LONG_AWAKE_S + 660) is True
+    assert _state(eng) == ("awake_in_bed", "awake_rows", wake)
+    snap = eng.current_snapshot()
+    assert snap["asleep"] is False and snap["likely_asleep"] is False
+
+    # The mat missed the wake-up, so it sends no push for falling asleep again either.
+    again = wake + LONG_AWAKE_S
+    _rows(eng, again, [1] * 5)
+    eng.tick(again + 600)
+    eng.tick(again + 240 + ASLEEP_CONFIRM_S)
+    assert _state(eng)[0] == "asleep" and eng.current_snapshot()["asleep"] is True
+
+
+def test_a_long_awake_run_must_be_unbroken_and_newer_than_the_last_push() -> None:
+    long = LONG_AWAKE_S // 60
+    first = T0 + 3600
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    _rows(eng, first, [0] * (long - 1))
+    _rows(eng, first + 60 * long, [0] * (long - 1))  # one minute never arrived in between
+    eng.tick(first + 3 * LONG_AWAKE_S)
+    assert _state(eng)[0] == "asleep"
+
+    # The mat repeats "asleep" ten minutes into the awake rows: only later minutes count.
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    eng.ingest_event(EVENT_ASLEEP, first + 600)
+    _rows(eng, first, [0] * (long + 10))
+    eng.tick(first + 2 * LONG_AWAKE_S)
+    assert _state(eng)[0] == "asleep"
+    _rows(eng, first + 60 * (long + 10), [0])
+    eng.tick(first + 2 * LONG_AWAKE_S + 60)
+    assert _state(eng) == ("awake_in_bed", "awake_rows", first + 660)
 
 
 def test_a_lost_asleep_push_is_healed_by_the_rows() -> None:
