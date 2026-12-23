@@ -103,7 +103,7 @@ def test_every_shipped_recipe_matches_the_builders_pinned_image() -> None:
 
     pins = _pinned_digests()
     versions = recipe_versions()
-    assert {119, 121, 122} <= set(versions)
+    assert {119, 121, 122, 123} <= set(versions)
     for version in versions:
         recipe = load_recipe(version)
         assert recipe["version"] == version, version
