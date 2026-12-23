@@ -200,7 +200,7 @@ def build(source, variant="109"):
     empty-bed sync that keeps Wi-Fi: the mat stays associated and the radio naps between its own transmissions. The
     connect path is 119's (120 was built and reviewed but never released);
     "122": 121 plus one hook (boot_v122.c): the microphone self test that runs the pump after a restart is skipped
-    when the mat is already firm, calibrated, set up and its stored test result is settled.
+    once the mat is set up (first pump-up finished) and its stored test result is settled.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]

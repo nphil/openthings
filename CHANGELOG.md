@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Firmware
-- **Test build 122** (not flashed): the mat no longer pumps itself harder at every restart. Stock runs the pump for 3 seconds after a restart to test the microphone, whatever the pressure, which adds about 10 mmHg each time. 122 skips that test when the mat already reads 30 mmHg or more (the level below which stock's own daily top-up starts). A soft mat, a mat not yet set up or calibrated, and a reading that cannot be believed behave as before. Everything else is 121. It is not offered; it is only installed when you name it. Going back to an older version brings the pump at restart back. A mat that is already hard is not softened by installing it.
+- **Test build 122** (not flashed): the mat no longer pumps itself harder at every restart. Stock runs the pump for 3 seconds after a restart to test the microphone, whatever the pressure, which adds about 10 mmHg each time. 122 skips that test once the mat is set up and its last test is settled, so **a mat no longer tests its microphone at every restart**: a broken microphone or pump is not noticed there, and a soft mat no longer gets that extra air (stock's own pressure control still fills it). A mat not yet set up, or with a failed test still to be confirmed, behaves as before. Everything else is 121. It is not offered; it is only installed when you name it. Going back to an older version brings the pump at restart back. A mat that is already hard is not softened by installing it.
 
 ## 0.11.4
 
