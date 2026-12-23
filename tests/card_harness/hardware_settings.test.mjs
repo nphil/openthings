@@ -29,8 +29,13 @@ test("a mat with too much air says so on Placement and next to Reboot Mat, a nor
     idle_baseline_pressure: mmhg * 100,
     empty_pressure_high: high,
   });
-  for (const [current, firm] of [[at(74, true), true], [at(41, false), false]]) {
-    const { card, html } = setup({ get_sleep_data: () => sleepData(MAC_A, { current }) });
+  const offline = device(MAC_A, { freshness: "stale", last_seen: Math.floor(Date.now() / 1000) - 7200 });
+  for (const [current, firm, dev] of [
+    [at(74, true), true, device(MAC_A)],
+    [at(41, false), false, device(MAC_A)],
+    [at(74, true), false, offline], // an old reading is not presented as the current one
+  ]) {
+    const { card, html } = setup({ get_sleep_data: () => sleepData(MAC_A, { current, device: dev, devices: [dev] }) });
     await card._fetchData(true);
     card._drawerOpen = true;
     for (const tab of ["placement", "device"]) {
@@ -40,7 +45,7 @@ test("a mat with too much air says so on Placement and next to Reboot Mat, a nor
     }
     card._drawerTab = "placement";
     card._render();
-    assert.match(html(), firm ? /tone-warn">Very Firm</ : /tone-ok">Optimal</);
+    assert.match(html(), dev === offline ? /tone-muted">Offline</ : firm ? /tone-warn">Very Firm</ : /tone-ok">Optimal</);
   }
 });
 
