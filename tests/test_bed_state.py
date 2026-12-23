@@ -127,6 +127,36 @@ def test_a_long_awake_run_ends_sleep_when_the_mat_never_says_awake() -> None:
     assert _state(eng)[0] == "asleep" and eng.current_snapshot()["asleep"] is True
 
 
+def test_a_rewritten_minute_takes_a_long_awake_run_back_but_not_a_real_push() -> None:
+    long = LONG_AWAKE_S // 60
+    first = T0 + 3600
+    last = first + 60 * (long - 1)
+
+    def woken() -> SleepEngine:
+        eng = _in_bed()
+        eng.ingest_event(EVENT_ASLEEP, T0)
+        eng.tick(T0 + ASLEEP_CONFIRM_S)
+        _rows(eng, first, [0] * long)
+        eng.tick(last + 600)
+        assert _state(eng) == ("awake_in_bed", "awake_rows", first)
+        return eng
+
+    # The CSV corrects the newest minute to sleep and adds none; also after a restart.
+    restored = SleepEngine.from_storage_dict(woken().to_storage_dict())
+    restored.set_sleep_push_supported(True)  # as the hub does for every mat it loads
+    for eng in (woken(), restored):
+        _rows(eng, last, [2], still_awake=0)
+        assert eng.tick(last + 660) is True
+        assert _state(eng) == ("asleep", "push", last) and eng.current_snapshot()["asleep"] is True
+        assert eng.tick(last + 720) is False  # settled, no flapping
+
+    # An asleep push stamped with that minute is the mat's own word: the row does not undo it.
+    eng = woken()
+    eng.ingest_event(EVENT_ASLEEP, last)
+    eng.tick(last + 660)
+    assert eng.current_snapshot()["likely_asleep"] is True
+
+
 def test_a_long_awake_run_must_be_unbroken_and_newer_than_the_last_push() -> None:
     long = LONG_AWAKE_S // 60
     first = T0 + 3600

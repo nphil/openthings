@@ -1491,7 +1491,9 @@ class SleepEngine:
         if night is None or not night.samples:
             return False
         s = night.samples[max(night.samples)]
-        if s.stage == 15 or s.t <= self.push_ts or s.t < self.last_presence_ts - 60:
+        # The 6-hourly CSV may rewrite the very minute that ended a long awake run (see below).
+        rewritten = s.t == self.push_ts and self.push_asleep is False and self.bed_reason == "awake_rows"
+        if s.stage == 15 or (s.t <= self.push_ts and not rewritten) or s.t < self.last_presence_ts - 60:
             return False
         if s.t < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
             # Rows of an earlier stay, or of the settling minutes of this one (the mat
