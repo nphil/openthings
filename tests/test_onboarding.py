@@ -10,6 +10,8 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fwimage import make_container
@@ -106,6 +108,43 @@ def _write_fake_firmware(cfg_dir: Path, version: int = 103) -> Path:
     p = fw_dir / f"wsm02_yow_{version}.bin"
     p.write_bytes(make_container(version))
     return p
+
+
+def _heard(address: str, *, name: str = "", model: int | None = None) -> SimpleNamespace:
+    """An advertisement as Home Assistant hands it over: without a name it repeats the address."""
+    data = {} if model is None else {"0000fd77-0000-1000-8000-00805f9b34fb": bytes([0x10, model, 0x11, 0x01])}
+    return SimpleNamespace(
+        address=address, name=name or address, service_data=data, manufacturer_data={}, service_uuids=[],
+        rssi=-60, source="hci0", time=time.monotonic(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("heard", "listed", "listed_with_all"),
+    [
+        (_heard("A4:7E:FA:00:00:28", model=63), "Sleep mat", "Sleep mat"),  # GitHub issue 4
+        (_heard("00:24:E4:00:00:28", model=63), "Sleep mat", "Sleep mat"),
+        (_heard("AA:BB:CC:00:00:28", model=63), "Sleep mat", "Sleep mat"),  # the model decides, not the address
+        (_heard("A4:7E:FA:00:00:28", name="Sleep 28"), "Sleep 28", "Sleep 28"),
+        # Another Withings device heard without its name is not a mat, but can be shown on request.
+        (_heard("00:24:E4:00:00:05", model=5), None, "00:24:E4:00:00:05"),
+        (_heard("A4:7E:FA:00:00:05", model=5), None, "A4:7E:FA:00:00:05"),
+        (_heard("AA:BB:CC:00:00:01"), None, None),
+    ],
+)
+def test_a_mat_is_found_without_its_name(
+    monkeypatch: pytest.MonkeyPatch, heard: SimpleNamespace, listed: str | None, listed_with_all: str | None
+) -> None:
+    """A passive scan, Home Assistant's default, brings only Withings' service data."""
+    monkeypatch.setattr(ble_mod, "bluetooth", SimpleNamespace(
+        async_current_scanners=lambda _h: [],
+        async_discovered_service_info=lambda _h, connectable=True: [heard],
+        async_scanner_devices_by_address=lambda _h, _a, connectable=True: [],
+    ))
+    monkeypatch.setattr(ble_mod, "dr", None)
+    for include_all, want in ((False, listed), (True, listed_with_all)):
+        found = ble_mod.discover_ble_mats(object(), include_all=include_all)["devices"]  # type: ignore[arg-type]
+        assert [d["name"] for d in found] == ([want] if want else [])
 
 
 def test_discover_candidates_unpacks_dict_and_error_classification(tmp_path: Path) -> None:

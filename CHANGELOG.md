@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.6
+
+### Fixed
+- **"No sleep mat found" although Home Assistant hears the mat** (GitHub issue 4). By default Home Assistant now only listens to Bluetooth devices and rarely asks for their names. OpenThings knew a mat by its name or by one of Withings' two address ranges, so a mat from the other range (`A4:7E:FA`) stayed invisible until the adapter was set to **Active**. The setup wizard now reads the model number every mat broadcasts by itself. A mat heard without its name is listed as "Sleep mat" with its address, **Show every Withings Bluetooth device** also shows devices heard without a name, and a Withings scale or watch heard that way is no longer offered as a sleep mat.
+
 ## 0.11.5
 
 ### Added

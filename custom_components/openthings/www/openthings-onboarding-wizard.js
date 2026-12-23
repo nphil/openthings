@@ -1,5 +1,5 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.11.5";
-import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.11.5";
+import { OT_BRAND } from "./openthings-brand.js?v=0.11.6";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.11.6";
 
 // The server ends a first check at 85 s from the click (waits, scan and cleanup included) and answers then;
 // wait a little longer than that for its answer.
