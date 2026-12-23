@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from custom_components.openthings.sleep_engine import MinuteSample, NightSession, SleepEngine, vitals_coverage
@@ -443,6 +445,65 @@ def test_empty_rows_end_the_stay_after_an_hour_when_the_exit_event_was_lost() ->
     assert eng.in_bed is True
     _feed_rows(eng, [(last + 3600, 15)])
     assert eng.in_bed is False
+
+
+def _feed_minutes(eng: SleepEngine, rows: list[tuple[int, int, int, int]]) -> None:
+    """Live rows as (epoch, stage, pressure, movement)."""
+    eng.ingest_storewamhf([{
+        "model": 63,
+        "types": [44, 11, 66, 206],
+        "dates": [t for t, *_ in rows],
+        "vasistas": [[s, 0.0 if s == 15 else 76.0, p, m] for _, s, p, m in rows],
+    }])
+
+
+def _firm_mat_sleeper() -> tuple[SleepEngine, int]:
+    """Firmware >= 111, in bed by event, lying at 91.2 mmHg; returns the last occupied row too."""
+    eng = SleepEngine()
+    eng.mat_ends_stay = True
+    t0 = 1796700000
+    eng.ingest_event(74, t0)
+    _feed_minutes(eng, [(t0 + 60 * i, 1, 9120, 3) for i in range(1, 31)])
+    return eng, t0 + 1800
+
+
+def test_a_firm_mat_that_misses_the_exit_is_empty_after_three_still_minutes(monkeypatch) -> None:
+    """The mat stays firmer than before the night and sends no exit event (2026-12-23)."""
+    settling = [(60, 8440), (120, 8250), (180, 8240), (240, 8240)]
+    eng, last = _firm_mat_sleeper()
+    _feed_minutes(eng, [(last + dt, 15, p, 0) for dt, p in settling[:3]])
+    assert eng.in_bed is True  # the first of the three was still falling
+    _feed_minutes(eng, [(last + dt, 15, p, 0) for dt, p in settling[3:]])
+    assert eng.in_bed is False
+
+    night = eng._latest_night()
+    end = night.end_ts
+    eng.ingest_event(75, last + 1800)  # the mat lets go half an hour later: the night does not grow
+    assert eng.in_bed is False and night.end_ts == end
+    _feed_minutes(eng, [(last + 2400, 0, 11000, 40)])
+    assert eng.in_bed is True
+
+    # A stay an older version left stuck is cleared when the stored data loads.
+    stuck, last = _firm_mat_sleeper()
+    with monkeypatch.context() as patch:
+        patch.setattr(SleepEngine, "_rows_show_exit", lambda *_: False)
+        _feed_minutes(stuck, [(last + dt, 15, p, 0) for dt, p in settling])
+    assert stuck.in_bed is True
+    assert SleepEngine.from_storage_dict(stuck.to_storage_dict()).in_bed is False
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [(7640, 1), (7640, 1), (7640, 1), (7640, 1), (7640, 0)],  # lying lightly, moving a little
+        [(8900, 0), (8900, 0), (8900, 0), (8900, 0), (8900, 0)],  # hardly any weight gone
+        [(8500, 0), (8420, 0), (8340, 0), (8260, 0), (8180, 0)],  # weight still shifting
+    ],
+)
+def test_empty_minutes_that_do_not_show_an_exit_keep_the_stay(rows: list[tuple[int, int]]) -> None:
+    eng, last = _firm_mat_sleeper()
+    _feed_minutes(eng, [(last + 60 * i, 15, p, m) for i, (p, m) in enumerate(rows, 1)])
+    assert eng.in_bed is True
 
 
 def test_late_occupied_rows_after_the_exit_event_do_not_hold_the_bed() -> None:

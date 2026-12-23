@@ -25,8 +25,11 @@ from .const import (
     EVENT_OUT_OF_BED,
     LONG_AWAKE_S,
     MAX_STORED_NIGHTS,
+    ROW_EXIT_DROP_PRESS,
     ROW_EXIT_GRACE_S,
     ROW_EXIT_LOST_EVENT_S,
+    ROW_EXIT_STILL_PRESS,
+    ROW_EXIT_STILL_ROWS,
     SLEEP_STAGE_MAP,
 )
 
@@ -1431,8 +1434,9 @@ class SleepEngine:
                 ref_end = self._last_occupied_ts(night) or night.end_ts
                 # Only extend end_ts when the exit belongs to this active session
                 # (within NEW_NIGHT_GAP_S of last occupied sample); never let
-                # daytime mat handling stretch an older or completed night.
-                if not night.completed and ts <= ref_end + NEW_NIGHT_GAP_S:
+                # daytime mat handling stretch an older or completed night, nor a
+                # late event one whose rows already showed the exit.
+                if prev_in_bed and not night.completed and ts <= ref_end + NEW_NIGHT_GAP_S:
                     night.end_ts = max(night.end_ts, ts)
                     self._recompute_night(night)
         self._bump_rev()
@@ -1450,15 +1454,45 @@ class SleepEngine:
         ts = max(night.samples) if night is not None and night.samples else None
         return ts if ts is not None and night.samples[ts].stage == 15 else None
 
-    def _empty_row_ends_stay(self, ts: int, occupied_since_event: bool) -> bool:
+    def _empty_row_ends_stay(
+        self, ts: int, occupied_since_event: bool, night: NightSession | None
+    ) -> bool:
         """Whether an empty minute row at ``ts`` is enough to say the sleeper left.
 
         A stay opened by rows keeps the short rule: the stock rows still read occupied for
         a minute or two after the mat's out_of_bed event, and no second event would end it.
         """
         if self.in_bed and self.mat_ends_stay and self.stay_event_ts:
-            return ts >= self.last_presence_ts + ROW_EXIT_LOST_EVENT_S
+            return ts >= self.last_presence_ts + ROW_EXIT_LOST_EVENT_S or (
+                night is not None and self._rows_show_exit(ts, night)
+            )
         return occupied_since_event or ts >= self.last_presence_ts + ROW_EXIT_GRACE_S
+
+    def _rows_show_exit(self, ts: int, night: NightSession) -> bool:
+        """Whether the minutes up to ``ts`` show the sleeper getting up, though the mat did not say so.
+
+        The pressure fell from the last lying minutes and nothing has moved since. Someone lying
+        lightly on the mat also reads empty, but keeps moving it a little.
+        """
+        left = self._last_occupied_ts(night)
+        if left is None or left < self.stay_event_ts or ts > left + ROW_EXIT_GRACE_S:
+            return False
+        still: list[int] = []
+        for i in range(ROW_EXIT_STILL_ROWS):
+            row = night.samples.get(ts - 60 * i)
+            if row is None or row.stage != 15 or row.mvt_score != 0 or row.press_mean is None:
+                return False
+            still.append(row.press_mean)
+        lying = [
+            s.press_mean
+            for i in range(5)
+            if (s := night.samples.get(left - 60 * i)) and s.stage != 15 and s.press_mean is not None
+        ]
+        return (
+            len(lying) >= 3
+            and max(still) - min(still) <= ROW_EXIT_STILL_PRESS
+            and statistics.median(lying) - max(still) >= ROW_EXIT_DROP_PRESS
+        )
 
     def _clear_push_state(self) -> None:
         # push_ts is kept so late, older events are still rejected.
@@ -1775,7 +1809,7 @@ class SleepEngine:
                 t >= self.last_presence_ts and t < ts and s.stage != 15
                 for t, s in night.samples.items()
             )
-            if self._empty_row_ends_stay(ts, had_occupied_since_event):
+            if self._empty_row_ends_stay(ts, had_occupied_since_event, night):
                 self.last_presence_ts = ts
                 if self.in_bed:
                     self._end_stay()
@@ -2893,7 +2927,7 @@ class SleepEngine:
                     t >= self.last_presence_ts and t < max_ts and s.stage != 15
                     for t, s in latest_night.samples.items()
                 )
-                if self._empty_row_ends_stay(max_ts, had_occ):
+                if self._empty_row_ends_stay(max_ts, had_occ, latest_night):
                     self._end_stay()
                     self.in_bed = False
                     self.last_presence_ts = max_ts

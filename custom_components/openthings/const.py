@@ -120,6 +120,11 @@ ROW_EXIT_GRACE_S = 300
 # so there they end a stay only after this long without an occupied row: the event was lost.
 STAY_END_EVENT_MIN_FIRMWARE = 111
 ROW_EXIT_LOST_EVENT_S = 3600
+# A mat with much air stays firmer after a night than before it and can miss the exit. Then this
+# many minutes in a row show it: empty, no movement, a steady pressure well below the last lying one.
+ROW_EXIT_STILL_ROWS = 3
+ROW_EXIT_STILL_PRESS = 60  # largest spread of those minutes (0.01 mmHg)
+ROW_EXIT_DROP_PRESS = 500  # smallest fall from the last lying minutes (0.01 mmHg)
 
 MAX_STORED_NIGHTS = 365
 HA_STORAGE_MIRROR_NIGHTS = 30

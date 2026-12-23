@@ -6,6 +6,7 @@
 - **A mat with too much air says so.** Each restart of a mat pumps in about 10 mmHg on top of what is there, so several restarts add up. At 65 mmHg or more with the bed empty (30 to 50 is usual) the Placement tab shows "Very Firm" and, like the Firmware tab next to **Reboot Mat**, a note to leave the mat running: it loses about 1 mmHg an hour by itself. The support report lists each mat's empty pressure.
 
 ### Fixed
+- **Still shown in bed after getting up (firmware 111 and newer).** A mat with a lot of air in it can stay firmer after a night than it was before, take that for a person and not report that you got up. `In bed` then stayed on, for up to an hour. OpenThings now also reads the mat's own minutes: when the pressure has dropped and nothing on the mat has moved for three minutes, the stay ends, about 5 minutes after you get up.
 - **`Asleep` stayed on for up to two hours for someone lying awake in bed.** Most mornings a mat never reports waking, although its own minute data shows it. After 20 minutes awake without a break, `Asleep`, `Likely asleep` and `Bed state` now change to awake. The mat sends that data only every half hour, so it takes roughly 30 to 60 minutes after waking; shorter wake-ups still show as asleep.
 
 ### Firmware
