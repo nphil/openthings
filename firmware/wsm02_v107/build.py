@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 firmware variants 106 through 121 from stock v6201."""
+"""Build WSM02 firmware variants 106 through 122 from stock v6201."""
 
 import argparse
 import hashlib
@@ -142,6 +142,7 @@ def validate_source(data):
         (C.WIFIM_CLEANUP_HOOK_VA, "12f06af811f020fc"),
         (C.BLE_START_HOOK_VA, "18f035f9"),
         (C.MIC_BLOCK_HOOK_VA, "52f08cf9"),
+        (C.BOOT_TEST_HOOK_VA, C.BOOT_TEST_STOCK),
     ):
         checked_bytes(data, va, old)
     table = C.app_offset(C.TABLE_OLD_VA)
@@ -197,7 +198,9 @@ def build(source, variant="109"):
     admin stamps kept in flash;
     "121": 119 plus radio power save (admin_v112.h, YOW_V121), switched on once per Wi-Fi association after a good
     empty-bed sync that keeps Wi-Fi: the mat stays associated and the radio naps between its own transmissions. The
-    connect path is 119's (120 was built and reviewed but never released).
+    connect path is 119's (120 was built and reviewed but never released);
+    "122": 121 plus one hook (boot_v122.c): the microphone self test that runs the pump after a restart is skipped
+    when the mat is already firm, calibrated, set up and its stored test result is settled.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -227,7 +230,7 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V116")
             if variant in C.V119:
                 v112.append("-DYOW_V119")
-            if variant == "121":
+            if variant in C.V121:
                 v112.append("-DYOW_V121")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
@@ -241,7 +244,7 @@ def build(source, variant="109"):
             names += C.V112_SYMBOLS
             if variant in C.V115:
                 names += C.V115_SYMBOLS
-            if variant == "121":
+            if variant in C.V121:
                 names += C.V121_SYMBOLS
         require(set(names) <= clip_syms.keys(), "recorder symbols")
         clip_defs = [(n, clip_syms[n] | 1) for n in names]
@@ -523,6 +526,17 @@ def build(source, variant="109"):
             patch(start, TRAP_HALFWORD * ((end - start) // 2))
         for address, blob in hole_blobs.items():
             patch(address, blob)
+    boot_test_va = None
+    if variant == "122":
+        # linked behind the recorder code rather than packed with it, so that no 121 function moves
+        index = next(i for i, hole in enumerate(holes) if hole[0] == C.BOOT_TEST_HOLE)
+        _, start, end, _ = holes[index]
+        boot_test_va = (start + hole_used[index] + 3) & -4
+        blob, boot_syms = compile_and_link(HERE / "boot_v122.c", ".text.boot", boot_test_va, entry_symbol="yow_boot_selftest")
+        require(boot_test_va + len(blob) <= end and boot_syms["yow_boot_selftest"] == 0, "boot self-test hook placement")
+        patch(boot_test_va, blob)
+        patch(C.BOOT_TEST_HOOK_VA, thumb_bl(C.BOOT_TEST_HOOK_VA, boot_test_va))
+        hole_used[index] = boot_test_va + len(blob) - start
     if clip:
         sync_site = C.app_offset(C.CM_SYNC_HOOK_VA)
         require(out[sync_site : sync_site + 4].hex() == C.CM_SYNC_HOOK_STOCK, "sync hook stock bytes")
@@ -637,6 +651,7 @@ def build(source, variant="109"):
         if holes_on
         else [],
         "clipSymbols": clip_syms,
+        "bootTestVa": boot_test_va,
         "consoleStubVa": stub_va,
     }
 

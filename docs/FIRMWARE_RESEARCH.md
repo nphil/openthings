@@ -412,6 +412,52 @@ What 118 changed after the 117 review (kept):
 
 **Not measured, needs hardware** (the emulator has no radio): that the chip accepts mode 2, how much the temperature drops, how long inbound packets now wait (they are held at the access point until the next beacon the mat listens to), whether that slows the bed-entry sync, whether the access point buffers them reliably (the wake op 6 and check-in op 7 are single packets; the queued command and the next regular check-in are their fallbacks), address renewal, ARP and group key rotation with power save, and the speed of an update download and a live view.
 
+### v122: no pump at restart when the mat is already firm
+
+**Answer.** The pump that runs at every restart is not the mat's pressure control. It is the **microphone self test**: stock runs the air pump for 3 seconds as a noise source and listens to it, whatever the pressure is. Nothing limits where it ends, so every restart adds about 10 mmHg (measured: 9 to 11). `--variant 122` is 121 with one call changed: the test is skipped when the mat already reads 30.00 mmHg or more and stock's own records say the mat is set up and the last test is settled. It has been built and emulator tested, not flashed.
+
+**The self test (application VAs, stock 6201).**
+
+- The acquisition task (`0x7CC8`) asks for it at `0x7D1E` when the restart reason (`0xA8FC`) is 10 (power was lost), 19 (factory mode left), 21 (reboot command or firmware update) or 29 (test confirmation), or when the Bluetooth reconnect flag (`0x1FFF594E`) is set. Its only caller is `bl 0x9380` at `0x7D32`.
+- `0x9380` takes power lock `0x4410`, starts the motor driver (`0x95E8`), records the microphone at a rate of `0x2000` (inferred 8192 Hz) through `0x22CF0` and judges 72 windows of 1024 samples in the callback `0x92D8`. The callback drives the motor at 192 of 255 during windows 24 to 47 (3 s of 9 s). Then motor off (`0x9600`), lock released, and it compares the noise step at pump start and stop with the pump noise itself. Result 0 passes.
+- **It stops by time only.** It never reads the pressure sensor, and there is no ceiling.
+- The result goes to database item `0x144` (`0x9248`): time, result and a retry counter, copied to `0x1FFF0D68`. A failed result arms retries: on a weekday, 12 h or more after the last test, `0x952C`/`0x9540` make the processing task restart the mat with reason 29 (`0xA17A`). A missing item counts as 3 tries. The only readers of `0x144` are these: the test calibrates nothing that later code uses.
+- Inferred: it exists to check the microphone. Restarts for other reasons already skip it in stock and go straight to acquisition, so presence, heart and breathing do not depend on it.
+
+**The other pumping: the pressure state machine** (`0x96F4`, state byte `0x1FFF0D66`, starts at 5; it gets the pressure in mmHg x 100 for every block of samples). All of it is target based and unchanged by 122.
+
+- At boot, once: item `0xE7` ("the first pump-up after setup finished", added at `0x8028`, 90 s after the target was reached) present and no power loss: **no pumping**. After a power loss or a confirmation restart: below 40.00 mmHg pump to 40.00; above 45.00 release to 40.00 through the valve. Item absent (first start): pump to 40.00.
+- Below 10.00 mmHg at any time: pump to 15.00. Above 200.00 mmHg, or a raw reading above 58000: valve pulses.
+- **Daily top-up, 12:00 to 16:59 local time**, empty bed: when the stored average and the current reading are both below 30.00 mmHg (`0x9A3C`), pump to 40.00. Above 100.00, release to 40.00. On weekdays a second top-up within 12 h can pump higher and release again while recording the curve. This is the "no action when higher, up to about 40 when low" pattern in the pressure history.
+- **Too long:** a pump-up to 40.00 that takes more than 300 s restarts once at full power, then stops the motor and shows the stuck state (state 8).
+- The valve (`0x9688`) is opened by the releases above, by factory mode, by factory test commands over Bluetooth, and by a stock boot mode logged as "TRIPLE CLICK: EMPTYING" (`0x7A00`: valve open 180 s, then reboot). So stock can deflate a mat; a pump-up is never undone on its own below 45.00 mmHg.
+
+**The hook** (`boot_v122.c`, `bl` at `0x7D32`, 136 bytes linked into `console_d` behind the recorder code, at `0x1F268`, so that no 121 function moves). It skips the test only when all of these hold, else it calls `0x9380` exactly as stock:
+
+1. calibration is loaded (`0x9DA0`);
+2. the stored test result is settled (`0x952C` returns 0: item `0x144` exists and no retry is pending), so a first start, a factory reset and a pending confirmation run the test;
+3. item `0xE7` exists (the first pump-up after setup finished);
+4. one averaged pressure reading (`0xED04`, `0x9C7C`, `0xE81C`, converted by `0x9C38`; the valve and motor are not touched and are both off since the reset) is at least 30.00 mmHg, at most 200.00, and its raw value at most 58000.
+
+**Why 30.00 mmHg.** It is stock's own line for a mat that needs air: at or above it the daily top-up does nothing. Presence, heart rate and breathing have been measured working from 27 to 88 mmHg. With the test still running below it, a soft mat gains its 10 mmHg once and ends below 40, stock's own target, and then stays. The 200.00 and 58000 limits are stock's over-pressure limits: a reading beyond them is not believed.
+
+**State after a skip** equals the state after a passed test: motor off, microphone closed, power lock balanced, the previous passing record and counter 0 kept, so no confirmation restart follows. In the emulator the whole of RAM below the stack is byte for byte the same after a 121 boot (which pumps) and a 122 boot (which skips).
+
+**What stays as before.**
+
+- After a power cut, stock's level control still brings the mat to 40: a mat at 30 to 40 is pumped up to 40, one above 45 releases to 40. Only the unconditional 3 s on top is gone.
+- While the mat is firm, a broken pump or microphone is no longer noticed at restart; the test runs again once the mat drops below 30 mmHg at a restart.
+- **Going back to 121 or 119** brings the test back at every restart, the restart that installs them included: about 10 mmHg each time. Nothing stored by 122 differs.
+- A mat that is already too hard is not softened by 122. Stock releases air by itself only after a power cut (above 45.00, down to 40.00), in the daily window on an empty bed (above 100.00) and above 200.00.
+
+**Space.** Extension unchanged (42 B free). `console_d` 632 of 676 B (44 free); the other regions as in 121.
+
+`wsm02_yow_122.bin` SHA-256 `5b6814592a1fb7d12ae4b64a22232026b35f006d2cd6fad9ea67cd6ca13958fc`; shipped compact recipe `wsm02_yow_122.recipe.json` SHA-256 `976851180512b79f527a98f91c5d8bd03432a3bce33179de50b46c398b2bb7a3`. 121 and older stay byte-identical.
+
+**Evidence.** `BootSelftest122` in `test_v107.py` runs the stock code from the gate at `0x7D1E` through the self test, its microphone callback, motor function and result storage, the stock calibration loader and, for what follows, the pressure state machine, on the 121 and 122 images side by side. Modelled: the pressure sensor and ADC, motor PWM (10 mmHg per test), valve pin, microphone samples, database, clock and allocator. `AdminV122Image`, `Recorder122` and `RecorderImage122` repeat every 121 test on the 122 image, and one test checks that 122 differs from 121 only in the hook, the new code and the version and checksum words.
+
+**Only hardware can show:** that a one-shot reading taken this early agrees with the later stream (stock acts on the first stream readings at once, so the sensor is expected to be ready), that `0x144` and `0xE7` are present on the mats in the field (if one is missing, the mat pumps as before), and that the pressure history stays flat across a restart.
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column only; not in the live `storewamhf` row): collected and stored since the start; shown from integration `0.5.0`. In every CSV minute of the 15 nights stored on 2026-12-14 (both mats, all stages) it is `0`. The 75-99 values seen before `0.9.1` were HRV quality from the live row under the wrong type table. Only asleep minutes are counted.
@@ -475,6 +521,9 @@ python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 119 
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 121 --output wsm02_yow_121.bin
 # Expected output SHA-256: 3853a998dbff6f24d4f294ebf14fb99cae1059538fc787d92a4a0037b1006fc7
 # (121 is 119 with radio power save while Wi-Fi is kept on an empty bed, see "v121" above; 120 was never released)
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 122 --output wsm02_yow_122.bin
+# Expected output SHA-256: 5b6814592a1fb7d12ae4b64a22232026b35f006d2cd6fad9ea67cd6ca13958fc
+# (122 is 121 without the pump at restart on a mat that is already firm, see "v122" above)
 # (--variant v106 rebuilds the exact v106 image)
 python3 firmware/wsm02_v107/test_v107.py
 

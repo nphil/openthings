@@ -22,7 +22,7 @@ sys.path.insert(0, str(HERE.parent / "tools"))
 from shell_closure import Closure  # noqa: E402
 from unicorn.arm_const import (  # noqa: E402
     UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4,
-    UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R8, UC_ARM_REG_SP,
+    UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R8, UC_ARM_REG_SP, UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC,
 )
 from unicorn import UC_HOOK_CODE  # noqa: E402
 
@@ -43,6 +43,7 @@ PINNED_IMAGES = {
     "116": "7063c4e1465db55578628da5a0facbc3479c04644837cd0d285c4086808f7c98",
     "119": "161c4c772efbd9ef0ae85f8cdf8d9a039596198e9adb249d0abf136a58ea37f0",
     "121": "3853a998dbff6f24d4f294ebf14fb99cae1059538fc787d92a4a0037b1006fc7",
+    "122": "5b6814592a1fb7d12ae4b64a22232026b35f006d2cd6fad9ea67cd6ca13958fc",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -3164,6 +3165,10 @@ class RecorderImage121(RecorderImage):
     VARIANT = "121"
 
 
+class RecorderImage122(RecorderImage):
+    VARIANT = "122"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -4215,6 +4220,399 @@ class AdminV121Image(AdminV119Image):
         am.uc.mem_write(WIFIM, b"\x01")
         self.assertEqual(self.cycle(am), (False, ["req", "conn"], [self.NAP]))
         self.assertEqual(self.rd32(am, 0), magic("121"))
+
+
+class Recorder122(Recorder119):
+    VARIANT = "122"
+
+
+class AdminV122Image(AdminV121Image):
+    """122 changes nothing 121 does while running: every 121 test on the 122 image."""
+
+    VARIANT = "122"
+
+
+class BootMat:
+    """The mat at one restart: the stock boot gate (0x7D1E), self test, mic callback, motor and result code run
+    as built; pressure sensor, motor, valve, microphone, database and ADC hardware are modelled."""
+
+    CAL_OFFSET, CAL_DELTA, CAL_MMHG = 8000, 20000, 200  # raw = 8000 + mmHg x 100 with these
+    ARENA, MIC, CTX = 0x20002000, 0x20008000, 0x20009000
+    MIC_RESULT, FIRST_PUMP, CAL_ITEM = 0x144, 0xE7, 0x51
+    GAIN_PER_BLOCK = 10.0 / (24 * 64)  # a 3 s self test adds 10 mmHg, as measured on the mats
+
+    def __init__(self, image, mmhg, *, db=None, cal=(CAL_OFFSET, CAL_DELTA, CAL_MMHG), raw=None, adc_fails=False):
+        am = self.am = B.AppMachine(image)
+        u = am.uc
+        u.reg_write(UC_ARM_REG_C1_C0_2, 0xF << 20)  # FPU on: the self test divides in floating point
+        u.reg_write(UC_ARM_REG_FPEXC, 0x40000000)
+        self.mmhg, self.raw, self.adc_fails = mmhg, raw, adc_fails
+        self.db = self.good_db(cal) if db is None else db
+        self.duty, self.motor, self.valve, self.adc_log, self.locks, self.mics, self.blocks = 0, [], [], [], [], [], 0
+        self.writes, self.now, self.heap = [], EPOCH_NOW, self.ARENA
+        for va in (0x4AD0C, 0x4ACD8, 0x28620, 0x22104, 0x1AEFC, 0x57820, 0x37928, 0xF794, 0xF9EC, 0xF8F8):
+            am.stub_return(va, lambda uc: 0)
+        am.stub_return(0x49D10, self.malloc)
+        am.stub_return(0x49D20, lambda uc: 0)
+        am.stub_return(0x225B0, self.malloc)
+        am.stub_return(0x5488E, lambda uc: (self.locks.append(uc.reg_read(UC_ARM_REG_R0)), 0)[1])
+        am.stub_return(0x2371C, lambda uc: (self.locks.remove(uc.reg_read(UC_ARM_REG_R0)), 0)[1])
+        am.stub_return(0x54AD8, lambda uc: (self.motor.append("init"), 0)[1])
+        am.stub_return(0x54B0E, self.pwm)
+        am.stub_return(0x54B12, lambda uc: (self.motor.append("deinit"), 0)[1])
+        am.stub_return(0x5371E, lambda uc: (self.valve.append(uc.reg_read(UC_ARM_REG_R1)), 0)[1])
+        am.stub_return(0x53702, lambda uc: 0)
+        am.stub_return(0x53712, lambda uc: 0)
+        am.stub_return(0xED04, self.adc_request)
+        am.stub_return(0xE81C, lambda uc: (self.adc_log.append("release"), 0)[1])
+        am.stub_return(0xE914, self.adc_read)
+        am.stub_return(0x374B0, lambda uc: 1)
+        am.stub_return(0xF99C, self.mic_start)
+        am.stub_return(0x376E0, self.mic_block)
+        am.stub_return(0x553E0, lambda uc: self.now)
+        am.stub_return(0x5308E, self.db_read)
+        am.stub_return(0x1E500, self.db_write)
+        am.stub_return(0x1E8D8, self.db_read)  # the calibration is in the ROM database
+        am.stub_return(0x1E3D8, self.db_add)
+        self.hooked = set()
+        self.call(0x9D38)  # main: load the pressure calibration,
+        self.call(0x94F4)  # then the stored self test counter
+
+    @classmethod
+    def good_db(cls, cal=(CAL_OFFSET, CAL_DELTA, CAL_MMHG)):
+        """A mat that has been set up: calibrated, self test passed, first pump-up done."""
+        record = bytearray(0x20)
+        offset, delta, mmhg = cal
+        struct.pack_into("<i", record, 0xB, offset)
+        struct.pack_into("<ii", record, 0x17, delta, mmhg)
+        result = bytearray(0x128)
+        struct.pack_into("<IBB", result, 0, EPOCH_NOW - 86400 * 3, 0, 0)
+        return {cls.CAL_ITEM: bytes(record), cls.MIC_RESULT: bytes(result), cls.FIRST_PUMP: b""}
+
+    def run(self, start, stops, count):
+        """Run from start until one of stops, hooking only the stubbed addresses (a hook on every instruction
+        makes the 3 s of microphone blocks take half a minute)."""
+        u = self.am.uc
+        if self.am.hook is not None:
+            u.hook_del(self.am.hook)
+            self.am.hook = None
+        for va in set(self.am.stubs) - self.hooked:
+            u.hook_add(UC_HOOK_CODE, lambda uc, address, *_: self.am.stubs[address](uc), begin=va, end=va)
+            self.hooked.add(va)
+        for va in stops - self.hooked:
+            u.hook_add(UC_HOOK_CODE, lambda uc, *_: uc.emu_stop(), begin=va, end=va)
+            self.hooked.add(va)
+        u.emu_start(start | 1, B.STOP, count=count)
+        return u.reg_read(UC_ARM_REG_PC)
+
+    def call(self, va, *args):
+        u = self.am.uc
+        for reg, value in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
+            u.reg_write(reg, value)
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+        assert self.run(va, {B.STOP}, 5_000_000) == B.STOP, hex(va)
+        return u.reg_read(UC_ARM_REG_R0)
+
+    def boot(self, reason=21, bt_reconnect=0):
+        """The acquisition task from "timestamp ready" to past the self test. Returns True if its gate asked for one."""
+        u = self.am.uc
+        u.mem_write(0x1FFF0D69, bytes([reason]))
+        u.mem_write(0x1FFF594E, bytes([bt_reconnect]))
+        u.reg_write(UC_ARM_REG_R4, reason)
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        end = self.run(0x7D1E, {0x7D36, 0x7E1C}, 20_000_000)
+        assert end in (0x7D36, 0x7E1C) and u.reg_read(UC_ARM_REG_SP) == B.STACK, hex(end)
+        return end == 0x7D36
+
+    def malloc(self, uc):
+        size = uc.reg_read(UC_ARM_REG_R0)
+        address, self.heap = self.heap, (self.heap + size + 15) & ~7
+        return address
+
+    def pwm(self, uc):
+        self.duty = uc.reg_read(UC_ARM_REG_R1)
+        self.motor.append(self.duty)
+        return 0
+
+    @property
+    def pumped(self):
+        return any(isinstance(value, int) and value for value in self.motor)
+
+    def adc_request(self, uc):
+        if self.adc_fails:
+            return 1
+        self.adc_log.append("request")
+        return 0
+
+    def raw_value(self):
+        if self.raw is not None:
+            return self.raw
+        record = self.db.get(self.CAL_ITEM)
+        offset, = struct.unpack_from("<i", record, 0xB)
+        delta, mmhg = struct.unpack_from("<ii", record, 0x17)
+        return offset + round(self.mmhg * 100) * delta // (mmhg * 100)
+
+    def adc_read(self, uc):
+        uc.mem_write(uc.reg_read(UC_ARM_REG_R1), struct.pack("<II", self.raw_value(), 1234))
+        self.adc_log.append("read")
+        return 0
+
+    def mic_start(self, uc):
+        self.ctx = uc.reg_read(UC_ARM_REG_R2)
+        self.mics.append("open")
+        return 0
+
+    def mic_block(self, uc):
+        """One block of 16 samples: the pump is the noise the self test listens to, and it inflates the mat."""
+        level = 200_000 if self.duty else 1_000
+        uc.mem_write(self.MIC, struct.pack("<16i", *([level, -level] * 8)))
+        uc.mem_write(self.ctx, struct.pack("<II", self.MIC, 16))
+        if self.duty:
+            self.mmhg += self.GAIN_PER_BLOCK
+        self.blocks += 1
+        return 1
+
+    def db_read(self, uc):
+        item, dst = uc.reg_read(UC_ARM_REG_R0), uc.reg_read(UC_ARM_REG_R1)
+        if item not in self.db:
+            return 3
+        if dst:
+            uc.mem_write(dst, self.db[item][: uc.reg_read(UC_ARM_REG_R2)])
+        return 0
+
+    def db_write(self, uc):
+        item = uc.reg_read(UC_ARM_REG_R0)
+        self.db[item] = bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R1), uc.reg_read(UC_ARM_REG_R2)))
+        self.writes.append(item)
+        return 0
+
+    def db_add(self, uc):
+        self.db[uc.reg_read(UC_ARM_REG_R0)] = b""
+        return 0
+
+    @property
+    def counter(self):
+        return self.am.uc.mem_read(0x1FFF0D68, 1)[0]
+
+
+class BootSelftest122(unittest.TestCase):
+    """The one pump that runs at every restart, on the stock boot path: 121 (stock behaviour) against 122."""
+
+    REASONS = (10, 19, 21, 29)  # power restored, factory mode left, reboot or update, mic test confirmation
+
+    @classmethod
+    def setUpClass(cls):
+        if not B.STOCK_PATH.is_file():
+            raise unittest.SkipTest("set WSM02_STOCK_PATH")
+        cls.stock = B.read_pinned(B.STOCK_PATH)
+        cls.old, cls.old_meta = B.build(cls.stock, "121")
+        cls.new, cls.new_meta = B.build(cls.stock, "122")
+
+    def assert_stock_pump(self, mat, start):
+        self.assertTrue(mat.pumped, (start, mat.motor))
+        self.assertEqual((mat.motor, mat.blocks), (["init", 0] + [0] * 23 + [0xC0] * 24 + [0] * 26 + ["deinit"], 72 * 64))
+        self.assertAlmostEqual(mat.mmhg - start, 10.0, places=6)
+        self.assertEqual((mat.writes, mat.locks, mat.mics, mat.counter), ([BootMat.MIC_RESULT], [], ["open"], 0))
+        self.assertEqual(mat.db[BootMat.MIC_RESULT][4:6], b"\x00\x00", "self test passed")
+
+    def assert_skipped(self, mat, start):
+        self.assertEqual((mat.motor, mat.valve, mat.mmhg), ([], [], start))
+        self.assertEqual((mat.writes, mat.locks, mat.mics), ([], [], []))
+        self.assertEqual(mat.adc_log, ["request", "read", "release"])
+
+    def test_a_soft_mat_pumps_as_stock_does(self):
+        for start in (0.0, 9.5, 22.0, 28.0, 29.99):
+            with self.subTest(start):
+                new, old = BootMat(self.new, start), BootMat(self.old, start)
+                self.assertTrue(new.boot() and old.boot())
+                self.assert_stock_pump(new, start)
+                self.assert_stock_pump(old, start)
+                self.assertEqual(new.db, old.db)
+                self.assertEqual(new.adc_log, ["request", "read", "release"])
+
+    def test_a_firm_mat_never_switches_the_motor_on(self):
+        for start in (30.0, 41.5, 74.4, 88.0, 115.0, 200.0):
+            for reason in self.REASONS:
+                with self.subTest(mmhg=start, reason=reason):
+                    mat = BootMat(self.new, start)
+                    self.assertTrue(mat.boot(reason))
+                    self.assert_skipped(mat, start)
+                    stock = BootMat(self.old, start)
+                    stock.boot(reason)
+                    self.assert_stock_pump(stock, start)
+
+    def test_a_bluetooth_reconnect_boot_is_judged_the_same_way(self):
+        soft, firm = BootMat(self.new, 22.0), BootMat(self.new, 55.0)
+        self.assertTrue(soft.boot(16, bt_reconnect=1) and firm.boot(16, bt_reconnect=1))
+        self.assert_stock_pump(soft, 22.0)
+        self.assert_skipped(firm, 55.0)
+
+    def test_a_boot_that_never_ran_the_self_test_still_does_not(self):
+        for reason in (15, 16, 18, 20, 22, 23, 24, 25, 26, 27, 28):
+            with self.subTest(reason):
+                mat = BootMat(self.new, 12.0)
+                self.assertFalse(mat.boot(reason))
+                self.assertEqual((mat.motor, mat.adc_log), ([], []))
+
+    def test_the_threshold_is_stocks_own_top_up_level(self):
+        # raw = 8000 + mmHg x 100: 29.99 pumps, 30.00 and 30.01 do not; above 200.00 stock behaviour again
+        for raw, skipped in ((10999, False), (11000, True), (11001, True), (28000, True), (28001, False)):
+            with self.subTest(raw=raw):
+                mat = BootMat(self.new, 25.0, raw=raw)
+                mat.boot()
+                self.assertEqual(not mat.pumped, skipped)
+        # a calibration where the raw limit comes first: 58000 raw is only 125.00 mmHg here
+        cal = (8000, 40000, 100)
+        for raw, skipped in ((58000, True), (58001, False)):
+            with self.subTest(raw=raw, cal=cal):
+                mat = BootMat(self.new, 25.0, cal=cal, raw=raw)
+                mat.boot()
+                self.assertEqual(not mat.pumped, skipped)
+
+    def test_an_unbelievable_reading_is_stock_behaviour(self):
+        for raw in (0, 1, 7999, 8000, 58001, 0xFFFF):
+            with self.subTest(raw=raw):
+                mat = BootMat(self.new, 25.0, raw=raw)
+                mat.boot()
+                self.assertTrue(mat.pumped)
+                self.assertEqual(mat.adc_log, ["request", "read", "release"])
+        mat = BootMat(self.new, 60.0, adc_fails=True)
+        mat.boot()
+        self.assertTrue(mat.pumped, "no reading at all")
+        self.assertEqual(mat.adc_log, [], "nothing taken, so nothing released")
+
+    def test_a_mat_without_calibration_or_before_its_setup_is_stock_behaviour(self):
+        def without(item):
+            db = BootMat.good_db()
+            del db[item]
+            return db
+
+        def failed_last_time(tries):
+            db = BootMat.good_db()
+            db[BootMat.MIC_RESULT] = db[BootMat.MIC_RESULT][:4] + bytes([1, tries]) + db[BootMat.MIC_RESULT][6:]
+            return db
+
+        zero_gain = BootMat.good_db()
+        zero_gain[BootMat.CAL_ITEM] = BootMat.good_db((8000, 20000, 0))[BootMat.CAL_ITEM]
+        for name, db in (("no calibration", without(BootMat.CAL_ITEM)), ("no self test yet: first start, factory reset",
+                         without(BootMat.MIC_RESULT)), ("first pump-up never finished", without(BootMat.FIRST_PUMP)),
+                         ("self test awaiting confirmation", failed_last_time(2)), ("calibration without gain", zero_gain)):
+            with self.subTest(name):
+                mat = BootMat(self.new, 70.0, db=db, raw=15000)
+                mat.boot()
+                self.assertTrue(mat.pumped)
+                self.assertEqual(mat.writes, [BootMat.MIC_RESULT])
+        # a failed result stock has given up on is settled, like a passed one
+        mat = BootMat(self.new, 70.0, db=failed_last_time(0))
+        mat.boot()
+        self.assert_skipped(mat, 70.0)
+
+    def test_a_failed_self_test_keeps_its_confirmation_restarts(self):
+        """A failed test on a soft mat arms stock's confirmation restart; on it the mat pumps even when firm."""
+        db = BootMat.good_db()
+        db[BootMat.MIC_RESULT] = db[BootMat.MIC_RESULT][:4] + b"\x01\x02" + db[BootMat.MIC_RESULT][6:]
+        mat = BootMat(self.new, 45.0, db=db)
+        self.assertEqual(mat.counter, 2)
+        mat.boot(29)
+        self.assertTrue(mat.pumped)
+        self.assertEqual(mat.counter, 0, "passed: the next restart may skip again")
+        again = BootMat(self.new, mat.mmhg, db=mat.db)
+        again.boot(21)
+        self.assert_skipped(again, mat.mmhg)
+
+    def test_the_state_after_a_skip_is_the_state_after_a_stock_pump_up(self):
+        skipped, pumped = BootMat(self.new, 55.0), BootMat(self.old, 55.0)
+        skipped.boot()
+        pumped.boot()
+
+        def ram(mat):
+            return bytes(mat.am.uc.mem_read(0x1FFF0000, 0x10000))
+
+        self.assertEqual(ram(skipped), ram(pumped), "every stock and recorder variable")
+        self.assertEqual((skipped.duty, skipped.locks, pumped.duty, pumped.locks), (0, [], 0, []))
+        self.assertEqual(skipped.db.keys(), pumped.db.keys())
+        self.assertEqual(skipped.db[BootMat.MIC_RESULT][4:6], pumped.db[BootMat.MIC_RESULT][4:6])
+        for mat in (skipped, pumped):
+            self.assertEqual(mat.call(0x952C), 0, "no confirmation restart is wanted")
+
+    def first_pressure_step(self, mat, reason=21, seconds=10):
+        """The stock pressure state machine (0x96F4) from its boot state, one evaluation per second."""
+        u = mat.am.uc
+        for va in (0x318D8, 0x28780, 0x9040, 0x9E6C, 0xA71C):
+            mat.am.stub_return(va, lambda uc: 0)
+        clock = bytearray(0x24)
+        struct.pack_into("<i", clock, 8, 3)  # 3 am: the noon top-up is closed
+        u.mem_write(mat.CTX, bytes(clock))
+        mat.am.stub_return(0x4B120, lambda uc: mat.CTX)
+        u.mem_write(0x1FFF0D69, bytes([reason]))
+        states, state = [], 5
+        for _ in range(seconds):
+            mat.now += 1
+            state = mat.call(0x96F4, state, 0, round(mat.mmhg * 100), mat.now)
+            states.append(state)
+        return states
+
+    def test_repeated_restarts_of_a_firm_mat_add_nothing(self):
+        for start in (30.0, 41.5, 88.0):
+            with self.subTest(start):
+                new, old = start, start
+                for restart in range(5):
+                    mat, stock = BootMat(self.new, new), BootMat(self.old, old)
+                    mat.boot()
+                    stock.boot()
+                    self.assertEqual(self.first_pressure_step(mat), [0] * 10, restart)
+                    self.assertFalse(mat.pumped)
+                    new, old = mat.mmhg, stock.mmhg
+                self.assertEqual(new, start)
+                self.assertAlmostEqual(old, start + 50.0, places=6)
+
+    def test_a_soft_mat_climbs_once_and_stops_at_the_threshold(self):
+        level, levels = 12.0, []
+        for _ in range(5):
+            mat = BootMat(self.new, level)
+            mat.boot()
+            level = mat.mmhg
+            levels.append(round(level, 2))
+        self.assertEqual(levels, [22.0, 32.0, 32.0, 32.0, 32.0])
+
+    def test_after_a_power_cut_stocks_own_level_control_is_unchanged(self):
+        """Not the self test: the pressure state machine brings the mat to 40 mmHg from either side."""
+        for start, expected, value in ((35.0, 6, 0x7D), (55.0, 7, None)):
+            with self.subTest(start):
+                mat = BootMat(self.new, start)
+                mat.boot(10)
+                self.assert_skipped(mat, start)
+                self.assertEqual(self.first_pressure_step(mat, reason=10, seconds=1), [expected])
+                self.assertEqual(mat.motor[-1:], [] if value is None else [value])
+
+    def test_stocks_too_long_cutoff_still_stops_the_pump(self):
+        db = BootMat.good_db()
+        del db[BootMat.FIRST_PUMP]  # the first pump-up after setup, on a mat that never fills
+        mat = BootMat(self.new, 5.0, db=db)
+        mat.boot()
+        mat.mmhg, mat.motor = 5.0, []
+        states = self.first_pressure_step(mat, seconds=700)
+        changes = [state for i, state in enumerate(states) if i == 0 or states[i - 1] != state]
+        self.assertEqual(changes, [6, 5, 6, 8], "300 s, one retry at full power, 300 s, then stuck")
+        self.assertEqual([value for i, value in enumerate(mat.motor) if i == 0 or mat.motor[i - 1] != value], [0x7D, 0, 0xFF, 0])
+
+    def test_122_is_121_plus_the_hook(self):
+        old, new, meta = self.old, self.new, self.new_meta
+        hook = C.app_offset(C.BOOT_TEST_HOOK_VA)
+        va = meta["bootTestVa"]
+        console_d = next(h for h in meta["holes"] if h["name"] == C.BOOT_TEST_HOLE)
+        was = next(h for h in self.old_meta["holes"] if h["name"] == C.BOOT_TEST_HOLE)
+        self.assertEqual(va, console_d["start"] + was["used"])
+        blob = range(C.app_offset(va), C.app_offset(console_d["start"] + console_d["used"]))
+        allowed = set(range(hook, hook + 4)) | set(blob)
+        allowed |= set(range(0x84)) | {C.APP_END - 4 + k for k in range(4)} | {C.APP_END + C.EXTRA - 4 + k for k in range(4)}
+        allowed |= set(range(len(new) - 4, len(new)))
+        self.assertEqual(len(old), len(new))
+        self.assertEqual([i for i in range(len(new)) if old[i] != new[i] and i not in allowed], [])
+        self.assertEqual(old[hook : hook + 4].hex(), C.BOOT_TEST_STOCK)
+        self.assertNotEqual(new[hook : hook + 4], old[hook : hook + 4])
+        print("\n122 console_d:", console_d["used"], "used,", console_d["size"] - console_d["used"], "free")
 
 
 if __name__ == "__main__":
