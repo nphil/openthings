@@ -44,6 +44,7 @@ PINNED_IMAGES = {
     "119": "161c4c772efbd9ef0ae85f8cdf8d9a039596198e9adb249d0abf136a58ea37f0",
     "121": "3853a998dbff6f24d4f294ebf14fb99cae1059538fc787d92a4a0037b1006fc7",
     "122": "5aeb0378e42e26f4bdbab8f075df31865191221212de9b9ee8ffce962b0a2f90",
+    "123": "83b2849593f1fc9d83081b0053e6030c105da6017983349a2b8b69bc0521d494",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -3169,6 +3170,10 @@ class RecorderImage122(RecorderImage):
     VARIANT = "122"
 
 
+class RecorderImage123(RecorderImage):
+    VARIANT = "123"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -4232,6 +4237,263 @@ class AdminV122Image(AdminV121Image):
     VARIANT = "122"
 
 
+# the stock snoring detector (processing task) and its buffers in the aura context
+DETECTOR, DETECTOR_CTX, DETECTOR_CTX_BYTES = 0x45F00, 0x1FFF2590, 0x2E0
+AMP_RING, PROB_RING, PROB_NEXT = DETECTOR_CTX, DETECTOR_CTX + 0x1A4, DETECTOR_CTX + 0x258
+LIVE_RUN, AMPS_PER_EVALUATION = 24, 13
+# initialised RAM (the forest model's tables are reached through it), copied by the startup code at 0xE278
+DATA_LMA, DATA_START, DATA_END = 0x7D25C, 0x1FFF06A8, 0x1FFF0E60
+
+
+class Recorder123(Recorder122):
+    """123 starts clips from the detector's live probability, not from the stock flag. Every 122 recorder test, with the
+    old `snore` argument standing for detector evaluations at that level, plus the live trigger's own tests."""
+
+    VARIANT = "123"
+
+    def setUp(self):
+        super().setUp()
+        self.amplitudes(0xFFFF)  # block levels at their stored limit: shift 5, as 122
+
+    def amplitudes(self, level):
+        self.w8(AMP_RING, struct.pack("<203H", *[level] * 203))
+
+    def evaluate(self, probability):
+        """One detector evaluation, stored as 0x46080..0x46094 does: the value first, then the next slot."""
+        slot = struct.unpack("<H", self.u.mem_read(PROB_NEXT, 2))[0]
+        self.w8(PROB_RING + 2 * slot, struct.pack("<h", probability))
+        self.w8(PROB_NEXT, struct.pack("<H", (slot + 1) % 90))
+
+    def feed(self, k=0, snore=None, samples=None, track=False):
+        if snore is not None:
+            for _ in range(LIVE_RUN if snore else 1):
+                self.evaluate(900 if snore else 94)
+        return super().feed(k, None, samples=samples, track=track)
+
+    def hear(self, *probabilities):
+        """One evaluation and the next microphone block, for each value."""
+        for probability in probabilities:
+            self.evaluate(probability)
+            self.feed()
+
+    def upload(self):
+        """The held clip went to the hub: its block is free again."""
+        self.set_state(clip_buf=0)
+        self.heap_used = False
+
+    def test_only_a_rising_edge_starts_a_clip(self):
+        """Replaced: 123 goes by the level, and the stock flag is not read at all."""
+        for flag in (0, 1, 0, 1):
+            self.u.mem_write(SNORE, struct.pack("<I", flag))
+            self.feed()
+        self.assertFalse(self.started())
+
+    def test_the_real_detector_starts_a_clip_45_s_after_it_crosses_half(self):
+        """The stock detector 0x45F00 fed one block level per microphone block, its buffers carried into the
+        recorder's machine: quiet, then a sharp sound every 4.3 s with the heart rate the model expects."""
+        det = B.AppMachine(self.image)
+        det.uc.hook_del(det.hook)
+        det.uc.mem_write(DATA_START, self.image[C.app_offset(DATA_LMA) : C.app_offset(DATA_LMA) + DATA_END - DATA_START])
+        rnd = random.Random(1)
+
+        def detect(level):
+            for reg, value in ((UC_ARM_REG_R0, DETECTOR_CTX), (UC_ARM_REG_R1, level), (UC_ARM_REG_R2, 520),
+                               (UC_ARM_REG_SP, B.STACK), (UC_ARM_REG_LR, B.STOP | 1)):
+                det.uc.reg_write(reg, value)
+            det.uc.emu_start(DETECTOR | 1, B.STOP, count=30_000_000)
+            ctx = bytes(det.uc.mem_read(DETECTOR_CTX, DETECTOR_CTX_BYTES))
+            self.w8(DETECTOR_CTX, ctx)
+            return ctx
+
+        crossed = started = None
+        slot, values = 0, []
+        onset, three_minutes = 160, 180 * 8152 // 1200
+        for block in range(onset + three_minutes):
+            loud = block >= onset and (block - onset) % 29 < 2
+            ctx = detect(int((2000 if loud else 125) * rnd.uniform(0.8, 1.2)))
+            self.feed(block)
+            if struct.unpack_from("<H", ctx, PROB_NEXT - DETECTOR_CTX)[0] != slot:
+                values.append(struct.unpack_from("<h", ctx, PROB_RING - DETECTOR_CTX + 2 * slot)[0])
+                slot = (slot + 1) % 90
+                if crossed is None and values[-1] >= 512:
+                    crossed = block
+            if self.started():
+                started = block
+                break
+        self.assertIsNotNone(crossed, values)
+        self.assertLess(max(v for v in values[: -LIVE_RUN]), 512, values)
+        self.assertGreaterEqual(min(values[-LIVE_RUN:]), 512, values)
+        self.assertEqual(started - crossed, (LIVE_RUN - 1) * AMPS_PER_EVALUATION, "the 24th evaluation at 50 % or more")
+        self.assertEqual(ctx, bytes(self.u.mem_read(DETECTOR_CTX, DETECTOR_CTX_BYTES)), "the recorder only reads")
+        self.assertEqual(self.wire()[6], 2, "block levels around 2,000: the faint end")
+        after_onset = (started - onset) * 1200 / 8152
+        self.assertLess(after_onset, 75, "about a minute after the sound begins, well inside a 3 minute episode")
+        print(f"\nclip started {after_onset:.1f} s after the sound began, {(started - crossed) * 1200 / 8152:.1f} s after the live "
+              f"probability crossed 50 %; last values {values[-6:]}")
+
+    def test_the_detector_is_stock(self):
+        start, end = C.app_offset(DETECTOR), C.app_offset(0x46120)
+        self.assertEqual(self.image[start:end], B.read_pinned(B.STOCK_PATH)[start:end])
+
+    def test_24_evaluations_in_a_row_start_one_clip_and_23_or_a_dip_do_not(self):
+        self.w8(PROB_NEXT, struct.pack("<H", 82))  # the runs below cross the ring's end
+        self.hear(94, *[900] * 23)
+        self.hear(511, *[947] * 23)  # one value below 50 % starts the count again
+        self.assertFalse(self.started())
+        self.assertEqual(self.malloc_calls, [])
+        self.hear(512)
+        self.assertTrue(self.started())
+        self.hear(*[900] * 30)
+        self.assertEqual(len(self.malloc_calls), 1)
+
+    def test_a_high_ring_without_a_new_evaluation_starts_nothing(self):
+        self.w8(PROB_RING, struct.pack("<90h", *[900] * 90))
+        for k in range(20):
+            self.feed(k)
+        self.assertFalse(self.started())
+        self.hear(900)
+        self.assertTrue(self.started())
+
+    def test_a_blocked_start_is_retried_while_the_snoring_lasts(self):
+        gates = (
+            ("Wi-Fi up", lambda: self.w8(WIFIM, b"\x02"), lambda: self.w8(WIFIM, b"\x00")),
+            ("microphone blanked", lambda: self.set_state(mic_tail_blocks=3), lambda: self.set_state(mic_tail_blocks=0)),
+            ("not in bed", lambda: self.set_state(fast_in_bed=0), lambda: self.set_state(fast_in_bed=1)),
+            ("clips off", lambda: self.set_state(clip_optin=0), lambda: self.set_state(clip_optin=1)),
+            ("mic setting not verified", lambda: self.set_state(clip_flags=2), lambda: self.set_state(clip_flags=6)),
+            ("heap too low", lambda: self.set_heap(heap_for(MIN_BLOCKS) - 1), lambda: self.set_heap(100_000)),
+            ("10 minute gap", lambda: self.set_state(clip_flags=7, clip_last_ms=self.now - 599_999, clip_count=1),
+             lambda: setattr(self, "now", self.now + 1)),
+        )
+        for name, block, unblock in gates:
+            for lasts in (True, False):
+                with self.subTest(name, snoring_lasts=lasts):
+                    self.setUp()
+                    block()
+                    self.hear(*[900] * 30)
+                    self.assertFalse(self.started())
+                    if lasts:
+                        unblock()
+                        self.hear(900)
+                        self.assertTrue(self.started())
+                    else:
+                        self.hear(94)
+                        unblock()
+                        self.hear(*[94] * 3, *[900] * (LIVE_RUN - 1), 94)
+                        self.assertFalse(self.started())
+                        self.assertEqual(self.malloc_calls, [])
+
+    def test_a_long_episode_gives_one_clip_per_gap_and_six_a_night(self):
+        starts = []
+        for minute in range(0, 120):
+            self.now = 1_000_000 + minute * 60_000
+            self.hear(*[900] * LIVE_RUN)
+            if self.started():
+                starts.append(minute)
+                self.upload()
+        self.assertEqual(starts, [0, 10, 20, 30, 40, 50])
+        self.now += 28_800_000  # the next night
+        self.hear(900)
+        self.assertTrue(self.started())
+        self.assertEqual(self.get("clip_count"), 1)
+
+    def test_a_null_allocation_waits_out_the_gap_like_a_clip(self):
+        """Enough free memory in total, but the allocator returns null: one call per 10 minutes, not one per evaluation,
+        and such attempts neither use up the six clips a night nor keep an expired night's count."""
+        def later(ms, available=True):
+            self.now += ms
+            self.heap_used = not available  # the modelled allocator returns null while its block is taken
+            self.hear(900)
+
+        self.heap_used = True
+        self.hear(*[900] * LIVE_RUN)
+        for _ in range(180):  # 30 more minutes of steady snoring, an evaluation every 10 s of the mat's clock
+            later(10_000, available=False)
+        self.assertEqual(len(self.malloc_calls), 4, "at 0, 10, 20 and 30 minutes")
+        self.assertEqual((self.started(), self.get("clip_count")), (False, 0))
+        later(599_999)
+        self.assertEqual(len(self.malloc_calls), 4)
+        later(1)
+        self.assertTrue(self.started())
+        self.assertEqual(self.get("clip_count"), 1)
+        for clips in range(2, 7):
+            self.upload()
+            later(600_000, available=False)
+            self.assertEqual((self.started(), self.get("clip_count")), (False, clips - 1))
+            later(600_000)
+            self.assertEqual((self.started(), self.get("clip_count")), (True, clips))
+        self.upload()
+        calls = len(self.malloc_calls)
+        later(600_000)
+        self.assertEqual((self.started(), len(self.malloc_calls)), (False, calls), "the seventh is refused before the allocator")
+        later(28_800_000, available=False)  # the next night, and its first allocation fails
+        self.assertEqual((len(self.malloc_calls), self.get("clip_count")), (calls + 1, 0))
+        later(600_000)
+        self.assertEqual((self.started(), self.get("clip_count")), (True, 1))
+
+    def test_the_shift_follows_the_loudest_block_of_the_last_30_s(self):
+        for level, shift in ((0, 2), (300, 2), (16_382, 2), (16_383, 3), (32_766, 3), (32_767, 4), (65_534, 4), (65_535, 5)):
+            for slot in (0, 111, 202):
+                with self.subTest(level=level, slot=slot):
+                    self.setUp()
+                    self.amplitudes(min(level, 100))
+                    self.w8(AMP_RING + 2 * slot, struct.pack("<H", level))
+                    peak = min(8 * level, 2**23 - 1)  # a peak eight times the block's mean still fits
+                    self.feed(0, 1, samples=[peak] * BLOCK)
+                    for k in range(1, 4):
+                        self.feed(k, samples=[peak] * BLOCK)
+                    self.u.mem_write(WIFIM, b"\x02")
+                    self.feed()
+                    body = self.wire()
+                    self.assertEqual(body[6], shift)
+                    self.assertLessEqual(peak >> body[6], 32_767, "nothing clipped")
+                    _hdr, dec, ok = decode_clip(body)
+                    self.assertTrue(ok)
+                    self.assertTrue(all(abs(d - (peak >> shift)) <= 1500 for d in dec[400:]), (min(dec[400:]), max(dec[400:])))
+
+    def test_a_sound_far_beyond_the_headroom_saturates_and_does_not_wrap(self):
+        for value, want in ((2**23 - 1, 32767), (-(2**23), -32768)):
+            with self.subTest(value=value):
+                self.setUp()
+                self.amplitudes(100)  # shift 2 chosen from a quiet half minute
+                self.feed(0, 1, samples=[value] * BLOCK)
+                for k in range(1, 4):
+                    self.feed(k, samples=[value] * BLOCK)
+                self.u.mem_write(WIFIM, b"\x02")
+                self.feed()
+                _hdr, dec, ok = decode_clip(self.wire())
+                self.assertTrue(ok)
+                self.assertTrue(all(abs(d - want) < 1500 for d in dec[400:]), (min(dec), max(dec)))
+
+    def test_the_audio_path_does_no_more_work_than_122_without_a_clip(self):
+        def cost(case, optin, probability):
+            case.setUp()
+            case.set_state(clip_optin=optin)
+            if isinstance(case, Recorder123):
+                case.hear(probability)
+                case.evaluate(probability)
+            else:
+                case.u.mem_write(SNORE, struct.pack("<I", 0))
+                case.call("yow_clip_feed", SAMPLES, BLOCK)
+            case.call("yow_clip_feed", SAMPLES, BLOCK)
+            self.assertFalse(case.started())
+            return case.count
+
+        Recorder122.setUpClass()
+        old = Recorder122("test_wrong_block_size_is_ignored")
+        theirs = cost(old, 0, 94)
+        off, idle = cost(self, 0, 900), cost(self, 1, 94)
+        print(f"\nmicrophone block without a clip: 122 {theirs}, 123 clips off {off}, clips on with a new evaluation {idle} instructions")
+        self.assertLessEqual(off, theirs)
+        self.assertLess(idle, theirs + 60)
+
+
+class AdminV123Image(AdminV122Image):
+    """123 changes nothing 122 does outside the recorder: every 122 test on the 123 image."""
+
+    VARIANT = "123"
+
+
 class BootMat:
     """The mat at one restart. The stock boot gate (0x7D1E), self test, microphone callback, result storage and
     the acquisition task's next steps run as built, with the stock motor, valve, pressure ADC and microphone
@@ -4422,6 +4684,7 @@ class BootMat:
 class BootSelftest122(unittest.TestCase):
     """The one pump that runs at every restart, on the stock boot path: 121 (stock behaviour) against 122."""
 
+    VARIANT = "122"
     REASONS = (10, 19, 21, 29)  # power restored, factory mode left, reboot or update, mic test confirmation
     ASKED = [(reason, 0) for reason in REASONS] + [(16, 1)]  # and a Bluetooth reconnect boot
 
@@ -4431,7 +4694,7 @@ class BootSelftest122(unittest.TestCase):
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
         cls.stock = B.read_pinned(B.STOCK_PATH)
         cls.old, cls.old_meta = B.build(cls.stock, "121")
-        cls.new, cls.new_meta = B.build(cls.stock, "122")
+        cls.new, cls.new_meta = B.build(cls.stock, cls.VARIANT)
 
     def assert_stock_pump(self, mat, start):
         calls, _ = mat.during_hook()
@@ -4610,6 +4873,29 @@ class BootSelftest122(unittest.TestCase):
         self.assertEqual(old[hook : hook + 4].hex(), C.BOOT_TEST_STOCK)
         self.assertNotEqual(new[hook : hook + 4], old[hook : hook + 4])
         print("\n122 console_d:", console_d["used"], "used,", console_d["size"] - console_d["used"], "free")
+
+
+class BootSelftest123(BootSelftest122):
+    """The same boot path on 123 against 121."""
+
+    VARIANT = "123"
+
+    def test_122_is_121_plus_the_hook(self):
+        """Replaced: 123 against 122. Only the recorder's holes, the calls into them, the version words and the
+        checksums differ; every other byte of the stock application is 122's."""
+        prior, prior_meta = B.build(self.stock, "122")
+        new, meta = self.new, self.new_meta
+        self.assertEqual(len(prior), len(new))
+        allowed = set(range(0x84)) | {C.APP_END - 4 + k for k in range(4)} | {C.APP_END + k for k in range(C.EXTRA)}
+        allowed |= set(range(len(new) - 4, len(new)))
+        for hole in meta["holes"]:
+            allowed |= set(range(C.app_offset(hole["start"]), C.app_offset(hole["start"]) + hole["size"]))
+        for va, length in ((C.CM_SYNC_HOOK_VA, 4), (C.BOOT_TEST_HOOK_VA, 4), (0x2EBD4, 12)):  # 0x2EBD8: 116's BLE save call
+            allowed |= set(range(C.app_offset(va), C.app_offset(va) + length))
+        self.assertEqual([hex(i) for i in range(len(new)) if prior[i] != new[i] and i not in allowed], [])
+        hook = next(h for h in meta["holes"] if h["name"] == C.BOOT_TEST_HOLE)
+        print("\n123 free bytes per hole:", {h["name"]: h["size"] - h["used"] for h in meta["holes"]},
+              "extension", C.EXTRA - 4 - meta["extensionUsedBeforeTail"], "boot hook in", hook["name"])
 
 
 if __name__ == "__main__":

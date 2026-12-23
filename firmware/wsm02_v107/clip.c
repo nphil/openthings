@@ -9,6 +9,10 @@
  * RAM only. One clip is encoded as IMA ADPCM into a single heap block, then uploaded through the
  * stock binary uploader during the next sync. Nothing is written to flash.
  *
+ * Start: up to 122, on the rising edge of the stock snoring flag, which the detector raises about
+ * three minutes after the snoring began. 123 (YOW_V123) starts from the detector's own live
+ * probability instead, keeps trying while it stays high, and picks the right shift per clip.
+ *
  * The clip length is chosen when the clip starts, from the heap that is really free: what a sync
  * needs (the larger of 11,264 bytes and the largest cost measured on this mat) plus a margin stay
  * free. Fewer than 8 blocks fit: no clip. The sample rate is halved (pairs of samples averaged), so
@@ -122,6 +126,21 @@ typedef struct {
 } v112_report_t;
 #endif
 
+#ifdef YOW_V123
+/* The stock snoring detector's buffers (context 0x1FFF2590, detector 0x45F00 in the processing task). */
+#define SNORE_AMP ((volatile const uint16_t *)0x1fff2590u) /* mean |sample| of each microphone block, about 30 s */
+#define SNORE_PROB ((volatile const int16_t *)0x1fff2734u) /* last 90 forest outputs, one each 1.9 s, 1024 = 100 % */
+#define SNORE_NEXT ((uint32_t)(uint16_t)SNORE_PROB[CLIP_PROB_SLOTS]) /* 0x1FFF27E8: slot of SNORE_PROB written next */
+_Static_assert(CLIP_SHIFT == 5, "clip_pick_shift returns 2 to 5");
+
+enum {
+    CLIP_AMP_SLOTS = 203,
+    CLIP_PROB_SLOTS = 90,
+    CLIP_LIVE_LEVEL = 512, /* 50 %: from here the hub counts snoring too */
+    CLIP_LIVE_RUN = 24,    /* evaluations in a row (about 45 s) before a clip starts: shorter highs are common in quiet nights */
+};
+#endif
+
 static const int16_t step_tab[89] = {
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
     50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
@@ -131,19 +150,23 @@ static const int16_t step_tab[89] = {
 };
 static const int8_t idx_tab[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
 
-CLIP_INLINE int32_t to_pcm16(int32_t sample24) {
-    int32_t s = sample24 >> CLIP_SHIFT;
+CLIP_INLINE int32_t to_pcm16(int32_t sample24, uint32_t shift) {
+#ifdef YOW_V123
+    return __builtin_arm_ssat(sample24 >> shift, 16); /* saturates; one instruction, the shift is in a register here */
+#else
+    int32_t s = sample24 >> shift;
     if (s > 32767) {
         s = 32767;
     } else if (s < -32768) {
         s = -32768;
     }
     return s;
+#endif
 }
 
 /* Average of two microphone samples, each already shifted to 16 bits. */
-CLIP_INLINE int32_t pair_avg(const int32_t *samples) {
-    return (to_pcm16(samples[0]) + to_pcm16(samples[1])) >> 1;
+CLIP_INLINE int32_t pair_avg(const int32_t *samples, uint32_t shift) {
+    return (to_pcm16(samples[0], shift) + to_pcm16(samples[1], shift)) >> 1;
 }
 
 CLIP_INLINE uint32_t ima_encode(int32_t *pred, int32_t *idx, int32_t s) {
@@ -191,6 +214,11 @@ CLIP_INLINE uint32_t ima_encode(int32_t *pred, int32_t *idx, int32_t s) {
 /* One microphone block: 1200 samples become 600 averaged samples, 300 bytes of half a wire block. */
 CLIP_FN void yow_clip_encode_half(clip_t *c, const int32_t *samples) {
     uint8_t *out = c->wire + CLIP_HEADER_BYTES + (uint32_t)c->nblocks * CLIP_BLOCK_BYTES;
+#ifdef YOW_V123
+    const uint32_t shift = c->wire[6];
+#else
+    const uint32_t shift = CLIP_SHIFT;
+#endif
     int32_t pred = c->pred;
     int32_t idx = c->idx;
     if (c->phase == 0u) {
@@ -203,8 +231,8 @@ CLIP_FN void yow_clip_encode_half(clip_t *c, const int32_t *samples) {
         out += 4 + CLIP_HALF_BYTES;
     }
     for (uint32_t i = 0; i < CLIP_MIC_SAMPLES; i += 4) {
-        uint32_t lo = ima_encode(&pred, &idx, pair_avg(samples + i));
-        uint32_t hi = ima_encode(&pred, &idx, pair_avg(samples + i + 2));
+        uint32_t lo = ima_encode(&pred, &idx, pair_avg(samples + i, shift));
+        uint32_t hi = ima_encode(&pred, &idx, pair_avg(samples + i + 2, shift));
         *out++ = (uint8_t)(lo | (hi << 4));
     }
     c->pred = (int16_t)pred;
@@ -239,6 +267,38 @@ CLIP_FN static uint32_t clip_sync_reserve(volatile yow_state_t *st) {
     return measured > (uint32_t)CLIP_SYNC_RESERVE_MIN ? measured : (uint32_t)CLIP_SYNC_RESERVE_MIN;
 }
 
+#ifdef YOW_V123
+/* True once per new detector evaluation while the last CLIP_LIVE_RUN are at the snoring level. */
+CLIP_FN static int clip_snoring_now(volatile yow_state_t *st) {
+    uint32_t next = SNORE_NEXT;
+    if (next == st->clip_eval) {
+        return 0;
+    }
+    st->clip_eval = (uint8_t)next;
+    for (uint32_t back = CLIP_LIVE_RUN; back != 0u; back--) {
+        next = (next != 0u ? next : CLIP_PROB_SLOTS) - 1u;
+        if (SNORE_PROB[next] < CLIP_LIVE_LEVEL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Right shift for a new clip, from the loudest block of the last 30 s: that level times 8 (the headroom for
+ * the peaks inside a block) still fits 16 bits. Below 16,383: 2; below 32,767: 3; below 65,535: 4. The stored
+ * levels stop at 65535: a sound that loud keeps 5 (CLIP_SHIFT). Anything beyond the headroom saturates. */
+CLIP_FN static uint32_t clip_pick_shift(void) {
+    uint32_t loud = 0u;
+    for (uint32_t i = 0u; i < CLIP_AMP_SLOTS; i++) {
+        uint32_t level = SNORE_AMP[i];
+        if (level > loud) {
+            loud = level;
+        }
+    }
+    return 20u - (uint32_t)__builtin_clz((loud + 1u) | 0x2000u);
+}
+#endif
+
 CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples) {
     if (st->clip_optin == 0u || (st->clip_flags & FL_MUTE_CLEAR) == 0u) {
         return;
@@ -272,6 +332,13 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
         blocks = CLIP_MAX_BLOCKS;
     }
     clip_t *c = (clip_t *)CALL_MALLOC((uint32_t)offsetof(clip_t, wire) + CLIP_HEADER_BYTES + blocks * CLIP_BLOCK_BYTES);
+#ifdef YOW_V123
+    /* The attempt is remembered whether it got memory or not: a null allocation waits out the gap like a clip
+     * instead of being asked again at every evaluation. A night that expired here stays reset; only a clip counts. */
+    st->clip_count = (uint8_t)(count + (c != 0 ? 1u : 0u));
+    st->clip_last_ms = now;
+    st->clip_flags |= FL_HAVE_LAST;
+#endif
     if (c == 0) {
         return;
     }
@@ -280,6 +347,11 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     HEAP_MIN_VAR = after;
     st->idle_last8 = (uint16_t)(after >> 3);
     uint8_t *w = c->wire;
+#ifdef YOW_V123
+    const uint32_t shift = clip_pick_shift();
+#else
+    const uint32_t shift = CLIP_SHIFT;
+#endif
     c->nblocks = 0u;
     c->aborted = 0u;
     c->attempts = 0u;
@@ -287,7 +359,7 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     c->cap = (uint8_t)blocks;
     c->phase = 0u;
     c->idx = 0u;
-    c->pred = (int16_t)pair_avg(samples);
+    c->pred = (int16_t)pair_avg(samples, shift);
     uint32_t epoch = CALL_EPOCH();
     w[0] = 'Y';
     w[1] = 'S';
@@ -295,7 +367,7 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     w[3] = 'C';
     w[4] = 1;
     w[5] = 1;
-    w[6] = CLIP_SHIFT;
+    w[6] = (uint8_t)shift;
     w[7] = 0;
     w[8] = (uint8_t)(CLIP_RATE & 0xFFu);
     w[9] = (uint8_t)(CLIP_RATE >> 8);
@@ -307,9 +379,11 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     w[15] = (uint8_t)(epoch >> 24);
     c->resp[0] = 0u;
     c->state = ST_RECORDING;
+#ifndef YOW_V123
     st->clip_count = (uint8_t)(count + 1u);
     st->clip_last_ms = now;
     st->clip_flags |= FL_HAVE_LAST;
+#endif
     yow_clip_encode_half(c, samples);
     __asm__ volatile("dmb" ::: "memory");
     st->clip_buf = (uint32_t)c;
@@ -321,6 +395,16 @@ CLIP_FN void yow_clip_feed(const int32_t *samples, int32_t count) {
     if (st->magic != Y101_MAGIC || count != CLIP_MIC_SAMPLES) {
         return;
     }
+#ifdef YOW_V123
+    clip_t *c = (clip_t *)st->clip_buf;
+    if (c == 0) {
+        /* level, not edge: a start refused by a gate is tried again at the next evaluation */
+        if (st->clip_optin != 0u && clip_snoring_now(st) != 0) {
+            clip_start(st, samples);
+        }
+        return;
+    }
+#else
     uint8_t snoring = (uint8_t)SNORE_VAR != 0u;
     uint8_t rising = (snoring != 0u && st->clip_prev_snore == 0u) ? 1u : 0u;
     st->clip_prev_snore = snoring;
@@ -331,6 +415,7 @@ CLIP_FN void yow_clip_feed(const int32_t *samples, int32_t count) {
         }
         return;
     }
+#endif
     if (c->state != ST_RECORDING) {
         return;
     }
