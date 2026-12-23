@@ -23,6 +23,7 @@ from .const import (
     EVENT_AWAKE,
     EVENT_IN_BED,
     EVENT_OUT_OF_BED,
+    LONG_AWAKE_S,
     MAX_STORED_NIGHTS,
     ROW_EXIT_GRACE_S,
     ROW_EXIT_LOST_EVENT_S,
@@ -1508,6 +1509,13 @@ class SleepEngine:
             # asleep (5,386 of 5,386 stored CSV minutes). An awake stage alone proves
             # nothing: it also occurs for 6-12 min runs with the flag still asleep.
             new_state = True
+        elif s.stage == 0 and self.push_asleep is True and (since := self._long_awake_since(night, s.t)):
+            # Most mornings the mat never takes its asleep push back, although its own
+            # stages read awake until the sleeper gets up. A run this long is believed.
+            self.push_ts, self.push_asleep, self.push_since = s.t, False, since
+            self.asleep_latch = False
+            self._set_bed_state(False, since, "awake_rows")
+            return True
         else:
             return False
         self.push_ts = s.t
@@ -1515,6 +1523,16 @@ class SleepEngine:
             self.push_asleep = new_state
             self.push_since = s.t
         return True
+
+    def _long_awake_since(self, night: NightSession, newest: int) -> int | None:
+        """Start of the unbroken run of awake minutes ending at ``newest``, if it is long enough.
+
+        Minutes up to the last push do not count: the mat said something newer about them.
+        """
+        since = newest
+        while (row := night.samples.get(since - 60)) is not None and row.stage == 0 and row.t > self.push_ts:
+            since -= 60
+        return since if newest - since >= LONG_AWAKE_S - 60 else None
 
     def tick(self, now: int) -> bool:
         """Advance the confirmed-asleep latch and the Bed state; True when anything changed."""
