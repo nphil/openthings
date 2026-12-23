@@ -150,11 +150,21 @@ def test_a_rewritten_minute_takes_a_long_awake_run_back_but_not_a_real_push() ->
         assert _state(eng) == ("asleep", "push", last) and eng.current_snapshot()["asleep"] is True
         assert eng.tick(last + 720) is False  # settled, no flapping
 
-    # An asleep push stamped with that minute is the mat's own word: the row does not undo it.
+    # The CSV confirms the minute as awake: nothing changes, however often it is looked at.
+    eng = woken()
+    _rows(eng, last, [0], still_awake=1)
+    assert eng.tick(last + 660) is False and eng.tick(last + 720) is False
+
+    # A push stamped with that minute is the mat's own word, either way: no row undoes it.
     eng = woken()
     eng.ingest_event(EVENT_ASLEEP, last)
     eng.tick(last + 660)
     assert eng.current_snapshot()["likely_asleep"] is True
+    eng = woken()
+    eng.ingest_event(EVENT_AWAKE, last)
+    _rows(eng, last, [2], still_awake=0)
+    assert eng.tick(last + 660) is False
+    assert _state(eng) == ("awake_in_bed", "awake_push", first)
 
 
 def test_a_long_awake_run_must_be_unbroken_and_newer_than_the_last_push() -> None:

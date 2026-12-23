@@ -1483,6 +1483,8 @@ class SleepEngine:
         if self.push_asleep is not asleep:
             self.push_asleep = asleep
             self.push_since = ts
+        if not asleep and self.bed_reason == "awake_rows":
+            self.bed_reason = "awake_push"  # the mat says so itself now: no minute row undoes it
         self._bump_rev()
 
     def _heal_push_from_samples(self) -> bool:
@@ -1491,9 +1493,15 @@ class SleepEngine:
         if night is None or not night.samples:
             return False
         s = night.samples[max(night.samples)]
-        # The 6-hourly CSV may rewrite the very minute that ended a long awake run (see below).
-        rewritten = s.t == self.push_ts and self.push_asleep is False and self.bed_reason == "awake_rows"
-        if s.stage == 15 or (s.t <= self.push_ts and not rewritten) or s.t < self.last_presence_ts - 60:
+        # The 6-hourly CSV may turn the very minute that ended a long awake run into sleep.
+        corrected = (
+            s.t == self.push_ts
+            and s.stage in (1, 2, 3)
+            and s.still_awake != 1
+            and self.push_asleep is False
+            and self.bed_reason == "awake_rows"
+        )
+        if s.stage == 15 or (s.t <= self.push_ts and not corrected) or s.t < self.last_presence_ts - 60:
             return False
         if s.t < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
             # Rows of an earlier stay, or of the settling minutes of this one (the mat
