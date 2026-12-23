@@ -5,8 +5,9 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121}
-V119 = ("119", "121")  # 121 is 119 plus radio power save: same holes, state layout and reserve
+VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122}
+V121 = ("121", "122")  # 122 is 121 plus the boot self-test hook (boot_v122.c): everything else is 121's
+V119 = ("119", *V121)  # 121 is 119 plus radio power save: same holes, state layout and reserve
 V115 = ("115", "116", *V119)
 V116 = ("116", *V119)
 BOOTLOADER = 6
@@ -86,6 +87,11 @@ LED_SET_STOCK = 0x32815
 
 MIC_BLOCK_HOOK_VA = 0x080AE
 MIC_BLOCK_STOCK = 0x5A3CB
+
+# v122: the acquisition task's call of the microphone self test (0x9380), which runs the pump at restart
+BOOT_TEST_HOOK_VA = 0x7D32
+BOOT_TEST_STOCK = "01f025fb"
+BOOT_TEST_HOLE = "console_d"  # boot_v122.c is linked behind the other code in this hole
 
 HIGHFREQSYNC_PERIOD_VA = 0x4D2E0
 
