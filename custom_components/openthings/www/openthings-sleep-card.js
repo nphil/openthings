@@ -833,7 +833,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     const snap = this._data?.current;
     if (!snap?.empty_pressure_high || matFreshness(this._latestDeviceSummary(dev.mac) || dev) !== "fresh") return "";
     const mmhg = Math.round(Number(snap.idle_baseline_pressure) / 100);
-    return `<div class="ot-alert-mini">This mat is very firm: ${mmhg} mmHg with the bed empty, usually 30 to 50. Restarting it can pump in more air. It loses about 1 mmHg an hour on its own, so just leave it running.</div>`;
+    return `<div class="ot-alert-mini">This mat is very firm: ${mmhg} mmHg with the bed empty, usually 30 to 50. To let the extra air out, unplug it for 10 seconds with nobody in the bed, plug it back in and stay off the bed for 10 minutes. <strong>Reboot Mat</strong> does not do this and can pump in more air.</div>`;
   }
 
   _renderWifiPanel(dev) {

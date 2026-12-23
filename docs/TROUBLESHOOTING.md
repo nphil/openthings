@@ -124,9 +124,9 @@ The mat holds much more air than usual: 65 mmHg or more with the bed empty, wher
 
 A very firm mat can miss that you got up, because it stays firmer after a night than it was before. OpenThings then sees it in the mat's minute data, about 5 minutes later.
 
-Leave the mat running and avoid **Reboot Mat** until the note is gone. It loses about 1 mmHg an hour with nobody on it, and when it is below 30 mmHg at noon it refills itself to about 40.
+To let the extra air out, with nobody in the bed: unplug the mat for 10 seconds, plug it back in and stay off the bed for 10 minutes. When power returns, the mat's own firmware checks the level and, above 45 mmHg, lets air out in short pulses down to about 40. On the test bed this took a mat from 81 to 42 mmHg in under 5 minutes (2026-12-23, firmware `122`). Stay off the bed meanwhile, because weight on the mat makes it let out more.
 
-Unplugging the mat should bring it down faster: when power returns, its firmware checks the level and, above 45 mmHg, lets air out in short pulses down to about 40. This was read in the firmware and has not been tried on a mat yet. Do it with nobody in the bed, and stay off the bed until the pressure has settled, because weight on the mat makes it let out more.
+**Reboot Mat** does not do this, and before firmware `122` it adds air. You can also just wait: the mat loses about 1 mmHg an hour with nobody on it. Below 30 mmHg at noon it refills itself to about 40.
 
 ### A Snoring Clip Is Silent or Very Faint
 
