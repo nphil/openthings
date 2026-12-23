@@ -300,6 +300,10 @@ def build_support_report(
         ]
         if dev.model == MODEL_WSM02:
             facts += [f"bed side {dev.bed_side}", f"{len(dev.engine.nights)} nights stored"]
+            empty = dev.engine.empty_bed_reference()
+            if empty is not None:
+                high = " (unusually high)" if dev.engine.empty_pressure_high() else ""
+                facts.append(f"empty pressure {empty / 100:.0f} mmHg{high}")
         rekey = hub.rekey.status(dev.mac)["state"] if hasattr(hub, "rekey") else "none"
         if rekey != "none":
             facts.append(f"Bluetooth key change {rekey}")

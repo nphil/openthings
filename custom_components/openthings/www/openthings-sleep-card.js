@@ -827,6 +827,13 @@ export class OpenThingsSleepCard extends HTMLElement {
     }
   }
 
+  // Shown on the Placement tab and next to "Reboot Mat": a restart pumps in more air.
+  _firmMatNote(snap) {
+    if (!snap?.empty_pressure_high) return "";
+    const mmhg = Math.round(Number(snap.idle_baseline_pressure) / 100);
+    return `<div class="ot-alert-mini">This mat is very firm: ${mmhg} mmHg with the bed empty, usually 30 to 50. Restarting it can pump in more air. It loses about 1 mmHg an hour on its own, so just leave it running.</div>`;
+  }
+
   _renderWifiPanel(dev) {
     const w = this._wifi;
     if (!w.open) return "";
@@ -4395,6 +4402,8 @@ export class OpenThingsSleepCard extends HTMLElement {
         ? { label: matFr === "never_seen" ? "Not seen yet" : "Offline", tone: "muted" }
         : pressMmhg === null
           ? { label: "Waiting", tone: "muted" }
+          : snap.empty_pressure_high
+          ? { label: "Very Firm", tone: "warn" }
           : pressMmhg < 15
           ? { label: "Too Loose", tone: "warn" }
           : pressMmhg > 95
@@ -4467,6 +4476,7 @@ export class OpenThingsSleepCard extends HTMLElement {
               <span>(&gt;95 Compressed) 110</span>
             </div>
           </div>
+          ${this._firmMatNote(snap)}
           <div class="ot-calib-grid num">
             <div class="ot-calib-card">
               <small>Occupancy & Stage</small>
@@ -4638,6 +4648,7 @@ export class OpenThingsSleepCard extends HTMLElement {
             <div><span>Local Hub</span><strong>${esc(this._deviceList?.hub?.lan_host || "--")}:${esc(this._deviceList?.hub?.tls_port || 8445)}</strong></div>
           </div>
           ${curFull.supports_sleep_push === false ? `<div class="ot-muted-text">Instant sleep detection needs mat firmware v105</div>` : ""}
+          ${this._firmMatNote(this._data?.current)}
           <div class="ot-foot">
             <button class="ot-btn ot-btn-soft" data-action="cmd-ble">Enable BLE Mode (65s)</button>
             <button class="ot-btn ot-btn-soft" data-action="cmd-reboot">Reboot Mat</button>

@@ -118,6 +118,12 @@ On a bed with two mats, a mat that carries little of its sleeper's weight (sitti
 
 Signs: the mat pumps itself up while the bed is empty, a night has a gap of a few minutes, or the log shows `Debug upload kept ... type=5`. After every restart (a firmware update included) the mat sends a small debug file, and OpenThings keeps the last five per mat in `openthings_data/mat_reports/`. One file right after an update is normal. A file at any other time means the mat crashed or lost power: use **Copy report for GitHub** (it states how many files exist and how old the newest is, never their contents) and attach the newest `.bin` file to the issue if you are comfortable sharing it. If it started after a firmware update, install the previous build again from the mat's `Firmware` update entity.
 
+### The Card Says a Mat Is "Very Firm"
+
+The mat holds much more air than usual: 65 mmHg or more with the bed empty, where 30 to 50 is normal. Every restart of a mat (firmware update, reboot, power cut) pumps in about 10 mmHg, whatever the pressure already is, so several restarts close together add up. With 88 mmHg empty, the highest seen so far, the test bed still detected people, heart rate and breathing normally.
+
+Leave the mat running. It loses about 1 mmHg an hour with nobody on it, and once it has dropped below about 28 mmHg it refills itself to about 40 at noon. Avoid **Reboot Mat** and unplugging until the note is gone.
+
 ### A Snoring Clip Is Silent or Very Faint
 
 Clips are played back louder than they were recorded, so a clip that still sounds like soft hiss holds almost no sound. `openthings/list_snore_clips` gives each clip's recorded `peak` and `rms` (of 32,768): a peak below about 100 is near silence. Firmware `109` records much too quietly for snoring; a build with a higher recording level is under test (see Firmware Status in [ONBOARDING.md](ONBOARDING.md#firmware-status)).

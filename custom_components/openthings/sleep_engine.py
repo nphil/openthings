@@ -58,6 +58,9 @@ def _nap_break(stay_s: int, sleep_before_s: int, break_s: int, sleep_after_s: in
 
 
 EVENT_EPOCH_SKEW_S = 300  # a mat's clock may run a little ahead; more than this is not "now"
+# An empty mat normally sits between about 30 and 50 mmHg (its own daily refill stops near 40).
+# At or above this level several restarts have each pumped in more air. Unit of the rows: mmHg * 100.
+HIGH_EMPTY_PRESS = 6500
 
 
 def clamp_event_epoch(epoch: int, now: float | None = None) -> int:
@@ -2274,6 +2277,11 @@ class SleepEngine:
             return self.stay_empty_press
         return min(self._empty_press_recent) if self._empty_press_recent else None
 
+    def empty_pressure_high(self) -> bool:
+        """The mat holds far more air than its own target; a body's load never counts."""
+        reference = self.empty_bed_reference()
+        return reference is not None and reference >= HIGH_EMPTY_PRESS
+
     def current_snapshot(self) -> dict[str, Any]:
         """Return flat current biometric snapshot for HA sensors (version-cached)."""
         if self._snapshot_cache is not None and self._snapshot_cache_rev == self._rev:
@@ -2301,6 +2309,7 @@ class SleepEngine:
                     else None
                 ),
                 "idle_baseline_pressure": self.empty_bed_reference(),
+                "empty_pressure_high": self.empty_pressure_high(),
                 "hrrr_gain": None,
                 "hrv_quality_score": None,
                 "mat_temperature": self.last_idle_temp,
@@ -2457,6 +2466,7 @@ class SleepEngine:
                 round(press_level / 100.0, 1) if press_level is not None else None
             ),
             "idle_baseline_pressure": self.empty_bed_reference(),
+            "empty_pressure_high": self.empty_pressure_high(),
             "hrrr_gain": _latest_attr("hrrr_gain"),
             "hrv_quality_score": _latest_attr("hrv_quality"),
             "mat_temperature": temp_level,

@@ -95,6 +95,17 @@ def test_report_says_when_a_mat_left_a_debug_upload(tmp_path: Path) -> None:
     assert "2 debug uploads kept, newest 10 min ago (type 5, 6440 B; type 5 usually follows a restart)" in text
 
 
+def test_report_gives_the_empty_pressure_and_says_when_it_is_too_high(tmp_path: Path) -> None:
+    hub = _hub(tmp_path)
+    assert "empty pressure" not in build_support_report(hub, ha_version="2026.12.2", now=NOW)  # never measured
+    engine = hub.devices[MAT_MAC].engine
+    engine._empty_press_recent = [4120, 4080, 4090]
+    text = build_support_report(hub, ha_version="2026.12.2", now=NOW)
+    assert "empty pressure 41 mmHg" in text and "unusually high" not in text
+    engine._empty_press_recent = [8860, 8840, 8850]
+    assert "empty pressure 88 mmHg (unusually high)" in build_support_report(hub, ha_version="2026.12.2", now=NOW)
+
+
 def test_report_keeps_what_helps_and_removes_what_is_private(tmp_path: Path) -> None:
     text = build_support_report(
         _hub(tmp_path), ha_version="2026.12.2", entries=ENTRIES, ble_address=NEW_BLE,
