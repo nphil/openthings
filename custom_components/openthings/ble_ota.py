@@ -21,6 +21,7 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from .const import (
     EVENT_OTA_PROGRESS,
+    MODEL_WSM02,
     WITHINGS_UUID_MARK,
     WPP_CHAR_UUIDS,
     normalize_mac,
@@ -63,6 +64,10 @@ NON_SLEEP_WITHINGS_HINTS = (
     "move",
     "steel",
 )
+WITHINGS_ADDRESS_BLOCKS = ("00:24:E4:", "A4:7E:FA:")
+# Withings' own service data, whose second byte is the model number. It is all a passive scan gets:
+# the name and the service UUIDs come only with the answer to an active scan.
+WITHINGS_SERVICE_DATA_UUID = "0000fd77-0000-1000-8000-00805f9b34fb"
 
 
 class BleAuthRequiredError(RuntimeError):
@@ -562,18 +567,27 @@ def _collect_proxy_health(hass: HomeAssistant) -> dict[str, dict[str, Any]]:
     return proxies
 
 
+def _advertised_model(sinfo: Any) -> int | None:
+    """Model number in Withings' service data; None when the advertisement carries none."""
+    data = (getattr(sinfo, "service_data", None) or {}).get(WITHINGS_SERVICE_DATA_UUID)
+    return data[1] if data and len(data) > 1 else None
+
+
 def _looks_like_sleep_mat(sinfo: Any, *, include_all: bool = False) -> bool:
     addr = str(getattr(sinfo, "address", "") or "").strip().upper()
     name = str(getattr(sinfo, "name", "") or "").strip()
     lname = name.lower()
+    model = _advertised_model(sinfo)
+    if model is not None and (include_all or model == MODEL_WSM02):
+        return True
     if (
         not include_all
-        and any(tok in lname for tok in NON_SLEEP_WITHINGS_HINTS)
+        and (model is not None or any(tok in lname for tok in NON_SLEEP_WITHINGS_HINTS))
         and "sleep" not in lname
         and "wsm02" not in lname
     ):
         return False
-    if addr.startswith("00:24:E4:"):
+    if addr.startswith(WITHINGS_ADDRESS_BLOCKS):
         return True
     mfg = getattr(sinfo, "manufacturer_data", None) or {}
     if 1023 in mfg:
@@ -688,10 +702,13 @@ def discover_ble_mats(
 
         proxy_meta = proxy_map.get(best_src, {})
         age_s = round(max(0.0, now_mono - last_seen_ts), 1) if last_seen_ts > 0 else None
+        name = str(getattr(sinfo, "name", "") or addr)
+        if name.upper() == addr and _advertised_model(sinfo) == MODEL_WSM02:
+            name = "Sleep mat"  # a passive scan brings no name; Home Assistant then gives the address
         candidates.append(
             {
                 "address": addr,
-                "name": str(getattr(sinfo, "name", "") or addr),
+                "name": name,
                 "derived_wifi_mac": derived_wifi,
                 "rssi": best_rssi,
                 "source": best_src,

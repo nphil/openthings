@@ -12,7 +12,7 @@ Private details are replaced before the text is shown: device and network addres
 
 ## Home Assistant Bluetooth Cannot Find or Connect to Sleep Mat
 
-1. **Check Home Assistant Bluetooth**: Confirm Home Assistant's built-in **Bluetooth** integration is configured and healthy under **Settings > Devices & Services**. If you are using an optional ESPHome Bluetooth proxy, ensure its YAML sets `bluetooth_proxy: { active: true }` so GATT connections succeed.
+1. **Check Home Assistant Bluetooth**: Confirm Home Assistant's built-in **Bluetooth** integration is configured and healthy under **Settings > Devices & Services**. If you are using an optional ESPHome Bluetooth proxy, ensure its YAML sets `bluetooth_proxy: { active: true }` so GATT connections succeed. The adapter's scanning mode can stay on automatic: OpenThings recognises the mat from what it broadcasts by itself, and lists it as "Sleep mat" when the adapter did not ask for its name.
 2. **Distance & RSSI**: Values weaker than `-85 dBm` frequently stall during large BLE OTA transfers. Move the adapter or mat within the same room during initial flashing.
 3. **Clear Busy Connection Slots**: Bluetooth stacks only allow a few simultaneous active GATT links. If a connection stalls or reports slots full after an interrupted flash, wait 30 seconds for the GATT timeout to clear (or power-cycle the mat / Bluetooth dongle / ESPHome proxy), then click **Retry**.
 
