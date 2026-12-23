@@ -117,7 +117,10 @@ typedef struct {
     uint32_t clip_buf;     /* heap block of the clip in progress or waiting for upload, 0 = none */
     uint32_t clip_last_ms; /* tick of the last clip start */
 #endif
-    uint8_t clip_prev_snore;
+    union {
+        uint8_t clip_prev_snore;
+        uint8_t clip_eval; /* 123: the detector's ring slot at the last evaluation the recorder looked at */
+    };
     uint8_t clip_cmd; /* 1 = clips_on and 2 = clips_off received, not yet written to NVRAM */
 #ifdef YOW_CLIP
     uint8_t clip_dropped; /* v109: finished clips freed at sync start because too little heap was free (saturates at 255) */

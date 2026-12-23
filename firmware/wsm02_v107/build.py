@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 firmware variants 106 through 122 from stock v6201."""
+"""Build WSM02 firmware variants 106 through 123 from stock v6201."""
 
 import argparse
 import hashlib
@@ -200,7 +200,9 @@ def build(source, variant="109"):
     empty-bed sync that keeps Wi-Fi: the mat stays associated and the radio naps between its own transmissions. The
     connect path is 119's (120 was built and reviewed but never released);
     "122": 121 plus one hook (boot_v122.c): the microphone self test that runs the pump after a restart is skipped
-    once the mat is set up (first pump-up finished) and its stored test result is settled.
+    once the mat is set up (first pump-up finished) and its stored test result is settled;
+    "123": 122 with the snoring clip recorder started by the detector's live probability (clip.c, YOW_V123) instead
+    of the stock flag, a new clip after the gap while the snoring goes on, and the right shift picked per clip.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -232,6 +234,8 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V119")
             if variant in C.V121:
                 v112.append("-DYOW_V121")
+            if variant in C.V123:
+                v112.append("-DYOW_V123")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [(start, end) for _, start, end, _ in holes],
@@ -527,7 +531,7 @@ def build(source, variant="109"):
         for address, blob in hole_blobs.items():
             patch(address, blob)
     boot_test_va = None
-    if variant == "122":
+    if variant in C.V122:
         # linked behind the recorder code rather than packed with it, so that no 121 function moves
         index = next(i for i, hole in enumerate(holes) if hole[0] == C.BOOT_TEST_HOLE)
         _, start, end, _ = holes[index]

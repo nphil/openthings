@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Firmware
+- **Test build 123** (not flashed): snoring clips are meant to hold the snoring. So far a clip started about 3 minutes after the snoring did, and could miss it. 123 starts once the mat has rated the sound as snoring for about 45 seconds without a break (shorter spells are too often other noise), takes another after 10 minutes if it goes on (still at most 6 a night), and records quiet snoring louder, choosing the level for each clip. A start that has to wait (the mat is online, or the last clip was under 10 minutes ago) is tried again instead of lost. Whether real snoring triggers it as intended needs a night on a mat. Everything else is 122. It is not offered; it is only installed when you name it.
+
 ## 0.11.5
 
 ### Added
