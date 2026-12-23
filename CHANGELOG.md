@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.11.5
 
 ### Added
 - **A mat with too much air says so.** Each restart of a mat pumps in about 10 mmHg on top of what is there, so several restarts add up. At 65 mmHg or more with the bed empty (30 to 50 is usual) the Placement tab shows "Very Firm" and, like the Firmware tab next to **Reboot Mat**, a note to leave the mat running: it loses about 1 mmHg an hour by itself. The support report lists each mat's empty pressure.
+
+### Firmware
+- **Test build 122** (not flashed): the mat no longer pumps itself harder at every restart. Stock runs the pump for 3 seconds after a restart to test the microphone, whatever the pressure, which adds about 10 mmHg each time. 122 skips that test once the mat is set up and its last test is settled, so **a mat no longer tests its microphone at every restart**: a broken microphone or pump is not noticed there, and a soft mat no longer gets that extra air (stock's own pressure control still fills it). A mat not yet set up, or with a failed test still to be confirmed, behaves as before. Everything else is 121. It is not offered; it is only installed when you name it. Going back to an older version brings the pump at restart back. A mat that is already hard is not softened by installing it.
 
 ## 0.11.4
 

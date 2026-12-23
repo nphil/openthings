@@ -593,7 +593,7 @@ class AppMachine:
         self.stop_addrs = {STOP}
         self.track_sp = False
         self.min_sp = None
-        self.uc.hook_add(UC_HOOK_CODE, self._dispatch_hook)
+        self.hook = self.uc.hook_add(UC_HOOK_CODE, self._dispatch_hook)
         # v107: the recorder reads db items in the minute hook; default "not found" keeps it off.
         self.stub_return(0x5308E, lambda uc: 1)
 

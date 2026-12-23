@@ -120,9 +120,11 @@ Signs: the mat pumps itself up while the bed is empty, a night has a gap of a fe
 
 ### The Card Says a Mat Is "Very Firm"
 
-The mat holds much more air than usual: 65 mmHg or more with the bed empty, where 30 to 50 is normal. Every restart of a mat (firmware update, reboot, power cut) pumps in about 10 mmHg, whatever the pressure already is, so several restarts close together add up. With 88 mmHg empty, the highest seen so far, the test bed still detected people, heart rate and breathing normally.
+The mat holds much more air than usual: 65 mmHg or more with the bed empty, where 30 to 50 is normal. The usual reason is several restarts close together. After a firmware update or a reboot the mat runs its air pump for 3 seconds to test its microphone, whatever the pressure already is, and that adds about 10 mmHg each time (firmware before `122`). With 88 mmHg empty, the highest seen so far, the test bed still detected people, heart rate and breathing normally. The mat's own firmware also has limits: around noon it lets air out above 100 mmHg with nobody on it, and above 200 mmHg it opens its valve at any time.
 
-Leave the mat running. It loses about 1 mmHg an hour with nobody on it, and once it has dropped below about 28 mmHg it refills itself to about 40 at noon. Avoid **Reboot Mat** and unplugging until the note is gone.
+Leave the mat running and avoid **Reboot Mat** until the note is gone. It loses about 1 mmHg an hour with nobody on it, and when it is below 30 mmHg at noon it refills itself to about 40.
+
+Unplugging the mat should bring it down faster: when power returns, its firmware checks the level and, above 45 mmHg, lets air out in short pulses down to about 40. This was read in the firmware and has not been tried on a mat yet. Do it with nobody in the bed, and stay off the bed until the pressure has settled, because weight on the mat makes it let out more.
 
 ### A Snoring Clip Is Silent or Very Faint
 
