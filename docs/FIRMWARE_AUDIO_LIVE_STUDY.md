@@ -98,7 +98,7 @@ The hook already gets a 1,200-sample pointer 6.8 times a second, so capturing au
 - **Result: a single flag at `0x1FFF2730`** (inferred from the ctx arithmetic; consistent with the reader at `0xA5D2` via `0x5A428`). Latency from the start of snoring to flag = tens of seconds, because the vote needs a 30 s window.
 - The minute record writes this flag as the byte at record `+0xA` (`0x307CC`), forced to 0 when `mic_mute` is set (DB item `0xF4`, read at `0x307F0`).
 
-So a clip recorder can trigger on that flag without any new detector. Because the flag lags, a clip started on the rising edge records the **continuation** of snoring, not its start. A pre-roll would need a standing ring (6 s of ADPCM is about 24 KB, too much RAM); not recommended.
+So a clip recorder can trigger on that flag without any new detector. Because the flag lags (about 3 minutes, not tens of seconds: measured on real clips, and `123` therefore starts from the forest's live value, see "v123" in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md)), a clip started on the rising edge records the **continuation** of snoring, not its start. A pre-roll would need a standing ring (6 s of ADPCM is about 24 KB, too much RAM); not recommended.
 
 ### 2.3 Privacy hooks that already exist (verified)
 

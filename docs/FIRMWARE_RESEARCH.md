@@ -162,7 +162,7 @@ Consequence: the fastest trustworthy sleep signal is the real-time `still_awake`
 - **Extension.** `107t`: 9,026 B used, 186 B free (the 4-byte stub). `109`: 9,082 B used, **130 B free** (call sites and the stub; the recorder's own code is in the holes).
 - **Builder.** `build.py --variant v106|107t|108|109`. Hole code is compiled with one section per function, packed first-fit-decreasing into the holes, linked with a generated script, and every unused hole byte is `FF DE` (`udf #0xFF`). `--variant v106` reproduces the v106 image byte for byte.
 - **Where it hooks.** Microphone block hook `0x80AE` (the v106 extension code calls `yow_clip_feed` first); minute record hook (reads the stock mic-mute item `0xF4` itself, loads the opt-in); `bl 0x1F3A0` at `0x1A8AC` (once per sync, right after the session starts) is redirected to `yow_clip_sync_hook`, which calls the stock function then uploads a ready clip; the end-of-sync cleanup persists a pending opt-in change; the response header scanner passes `X-Yow-Cmd: clips_on|clips_off` on.
-- **Gates (all must hold to start a clip).** Opt-in on; mic-mute item `0xF4` read back as clear (an unreadable item counts as muted; refreshed every minute, and read again live just before any upload); snoring flag rising edge; in bed; Wi-Fi manager state below 2 and no microphone blanking tail; at least 10 min since the last clip start; at most 6 clips per night (after the 6th, wait 8 h from the last start); free heap enough. Mid-clip: opt-out or mute discards the clip, Wi-Fi coming up or leaving bed ends it early with the abort flag.
+- **Gates (all must hold to start a clip).** Opt-in on; mic-mute item `0xF4` read back as clear (an unreadable item counts as muted; refreshed every minute, and read again live just before any upload); snoring flag rising edge; in bed (123 replaces the flag edge, see "v123"); Wi-Fi manager state below 2 and no microphone blanking tail; at least 10 min since the last clip start; at most 6 clips per night (after the 6th, wait 8 h from the last start); free heap enough. Mid-clip: opt-out or mute discards the clip, Wi-Fi coming up or leaving bed ends it early with the abort flag.
 - **Opt-in.** `X-Yow-Cmd: clips_on` / `clips_off` (case-insensitive, exact). The RAM flag changes at once; the value is written to new NVRAM item `0x1F3` (`'YLC1'`, on, 3 pad) at the end of the sync. No item or a wrong magic means off. Residual risk: a reboot between an `off` command and the end of that sync can revert to the stored value.
 - **Wire format (contract with the hub).** `maint?action=store&source=1&type=9&format=bin` via the stock binary uploader (`0x31A0C`), `Session-Id` header as usual. Body: 16-byte header (little endian) then blocks.
 
@@ -171,7 +171,7 @@ Consequence: the fastest trustworthy sleep signal is the real-time `still_awake`
 | 0-3 | `YSNC` |
 | 4 | version = 1 |
 | 5 | codec = 1 (IMA ADPCM, 4 bit, mono) |
-| 6 | right shift applied to the 24-bit samples (per build, `CLIP_SHIFTS` in `constants.py`: 8 in `109`, 5 in `110`; out-of-range samples saturate) |
+| 6 | right shift applied to the 24-bit samples (per build, `CLIP_SHIFTS` in `constants.py`: 8 in `109`, 5 in `110`; `123` picks 2 to 5 per clip; out-of-range samples saturate) |
 | 7 | flags, bit 0 = aborted early |
 | 8-9 | sample rate 4076 (the 8,152 Hz microphone rate halved) |
 | 10-11 | samples per block 1200 |
@@ -464,6 +464,34 @@ The noon window needs the mat's clock, and on real mats it opens at **local** no
 
 **Only hardware can show:** that the pressure sensor and the microphone start cleanly without the 9 s of the test before them, that `0x144` and `0xE7` are present on the mats in the field (if one is missing, the mat pumps as before), and that the pressure history stays flat across a restart.
 
+### v123: a snoring clip starts while the snoring is happening
+
+`--variant 123` is 122 with a new start rule and recording level for snoring clips (bug B9). Built and emulator tested, not flashed.
+
+**Why a clip started late.** The stock detector `0x45F00` (context `0x1FFF2590`; arguments: one microphone block level, heart rate x10) runs in the processing task, once per block level (about 147 ms). Every 13th level (about 1.9 s) its forest (`0x59112`) rates the last 203 levels (about 30 s) from 0 to 1024. `0x46080` stores that value, `0x46084` adds it to a ring of 90 at `0x1FFF2734`, `0x46094` advances the slot number at `0x1FFF27E8`. The snoring flag `0x1FFF2730` (`0x460D8`) is a vote over all 90, about 3 minutes: it switches on only when the running sum of `value - 512` over them, oldest first, never drops below zero, switches off by the mirror rule, and then holds for 89 evaluations. So it rises about 3 minutes after snoring starts. The report hides this: the minute record code at `0x30912` to `0x30934` writes the flag into the record **3 minutes before** the newest one. Each of the three real clips started 3 minutes and some seconds after its first flagged minute began, which is the flag's own rising edge.
+
+**The start rule** (`clip.c`, `clip_snoring_now`): a clip starts when the newest **24 evaluations in a row** (about 45 s) are 512 (50 %) or more, checked once per new evaluation in the microphone block hook. The flag is not read.
+
+- The hook only reads the ring and the slot number. The value is written before the slot moves and both are single halfwords, so the task reading them needs no lock. No new hook, no blocking, the detector and its task are unchanged. It writes one value every 13 block levels on every path, and its 30 s window slides without restarting.
+- **Why 24.** Stored detail data of two mats (13 nights, 5,317 in-bed minutes, one live value per minute): in the minutes the report flags as snoring (21 with samples) 81 % of values are 512 or more; in all other minutes 1.76 %, 4 to 18 a night on every night, half of them with a snoring intensity of 0, and after such a value the next minute's is high again only about 9 % of the time. From these two figures, assuming exponential lengths, lone highs last about 24 s on average and come about 18 times in a 400 minute night. A run of 5.7 s (4 in a row) would then start about 14 clips of noise a night, using all 6 before any snoring; 45 s about 2.7; 60 s about 1.5. These are estimates from one sample a minute. The snoring episodes recorded so far lasted 3 minutes or more, so a clip still starts inside them.
+- One value below 512 starts the count again. How often that happens inside real snoring is not known (one value a minute cannot show it).
+- It is a level, not an edge: a start that a gate refuses (Wi-Fi up, microphone blanked, gap, too little free memory in total) is tried again at each new evaluation while the values stay high and is dropped when one falls.
+- When there is enough memory in total but the allocator still returns nothing, the attempt counts as the last one: the next comes after the 10 minute gap, not 1.9 s later. It does not use up one of the 6 clips, and a night count that had expired stays reset.
+- The ring is the detector's own, so the 24 estimates may include ones from just before getting into bed or switching clips on. The recording holds the sound from the start of the clip only.
+- A continuing episode gets its next clip after the 10 minute gap, as soon as the newest 24 values are high: an 18 minute one gets at most 2, and only about an hour of nearly unbroken snoring uses all 6.
+- Snoring rated high for less than about 45 s gets no clip. Between that and about a minute and a half it can get a clip without a flagged minute in the report.
+- All other gates are as before.
+
+**The recording level** is chosen at the start of each clip from the loudest of the 203 block levels (mean of the absolute 24-bit samples, at most 65,535): right shift 2 below 16,383, 3 below 32,767, 4 below 65,535, and 5 (as in 110 to 122) when a level is at the 65,535 limit. That leaves room for peaks of 8 times the loudest block; anything louder saturates and does not wrap. The shift travels in header byte 6, which the hub already stores, so the hub needs no change. Raw levels of two clips compare as `peak << shift`.
+
+**Cost and space.** A microphone block without a clip takes 16 instructions with clips off and 37 when a new quiet evaluation arrives (122: 22); while the values are high each new evaluation reads up to 24 of them. Starting adds one pass over 203 halfwords. Static RAM none: state byte 188 now holds the last slot number seen. Extension 42 B free; holes free: wifi 2, spiflash 2, pressure 2, console_a 4, console_b 14, console_c 0, console_d 0. **The holes are full**: the next recorder change has to free space first.
+
+`wsm02_yow_123.bin` SHA-256 `83b2849593f1fc9d83081b0053e6030c105da6017983349a2b8b69bc0521d494`; shipped compact recipe `wsm02_yow_123.recipe.json` SHA-256 `3ddee86f34c76b7328cf89f13da1744f09f2b0d2315ddc0f472475d66ada7798`. 122 and older stay byte-identical.
+
+**Evidence.** `Recorder123` in `test_v107.py` repeats the 122 recorder tests and adds the trigger's own. One runs the stock detector on a synthetic sound until it rates it above 50 %, carries its buffers into the recorder's machine and sees the clip start 23 evaluations (about 44 s) later, about a minute after the sound began. `AdminV123Image`, `BootSelftest123` and `RecorderImage123` repeat the other 122 tests on the 123 image.
+
+**Only a real night can show:** that real snoring gives 24 high evaluations in a row (the flag's vote tolerates a flickering value, this rule does not), how often other sounds do, whether the clip holds snoring, and whether the chosen level is loud enough.
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column only; not in the live `storewamhf` row): collected and stored since the start; shown from integration `0.5.0`. In every CSV minute of the 15 nights stored on 2026-12-14 (both mats, all stages) it is `0`. The 75-99 values seen before `0.9.1` were HRV quality from the live row under the wrong type table. Only asleep minutes are counted.
@@ -530,6 +558,9 @@ python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 121 
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 122 --output wsm02_yow_122.bin
 # Expected output SHA-256: 5aeb0378e42e26f4bdbab8f075df31865191221212de9b9ee8ffce962b0a2f90
 # (122 is 121 without the pump at restart once the mat is set up, see "v122" above)
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 123 --output wsm02_yow_123.bin
+# Expected output SHA-256: 83b2849593f1fc9d83081b0053e6030c105da6017983349a2b8b69bc0521d494
+# (123 is 122 with snoring clips that start while the snoring is happening, see "v123" above)
 # (--variant v106 rebuilds the exact v106 image)
 python3 firmware/wsm02_v107/test_v107.py
 
