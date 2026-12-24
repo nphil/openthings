@@ -5,6 +5,9 @@
 ### Changed
 - **The note on a very firm mat now says how to fix it.** Unplug the mat for 10 seconds with nobody in the bed, plug it back in and stay off the bed for 10 minutes: its own firmware then lets the extra air out, down to about 40 mmHg. Tried on the test bed: 81 to 42 mmHg in under 5 minutes. Until now the note only said to wait.
 
+### Fixed
+- **`Bed state` said the wrong time for `away`.** Its `since` attribute moved forward with every upload of the empty mat. It now stays at the moment you got up.
+
 ## 0.11.6
 
 ### Fixed
