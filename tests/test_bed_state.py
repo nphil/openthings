@@ -62,6 +62,17 @@ def test_push_confirms_after_three_minutes_and_exit_is_away() -> None:
     assert _state(eng) == ("awake_in_bed", "entry", T0 + 6000)
 
 
+def test_away_since_is_the_exit_not_the_newest_empty_minute() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_OUT_OF_BED, T0 + 900)
+    eng._apply_row_presence(T0 + 1800, 15, eng._latest_night())  # the empty mat keeps uploading
+    assert eng.last_presence_ts == T0 + 1800
+    assert _state(eng) == ("away", "out_of_bed", T0 + 900)
+    eng.ingest_event(EVENT_OUT_OF_BED, T0 + 2400)  # the mat says it again, late
+    assert _state(eng)[2] == T0 + 900
+    assert _state(SleepEngine.from_storage_dict(eng.to_storage_dict()))[2] == T0 + 900
+
+
 def test_a_mat_never_seen_is_away() -> None:
     assert SleepEngine().current_snapshot()["bed_state"] == "away"
 

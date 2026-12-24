@@ -1162,7 +1162,7 @@ class SleepEngine:
         self.bed_entry_ts: int = 0  # epoch of the in_bed event that started this stay
         # Bed state sensor: asleep or awake while in bed (away is not being in bed).
         self.bed_asleep: bool = False
-        self.bed_since: int = 0  # epoch the current awake/asleep state began
+        self.bed_since: int = 0  # epoch the current state (away, awake, asleep) began, 0 = unknown
         self.bed_reason: str = ""  # why: entry, push, rows, awake_push, awake_rows, partner
         self.bed_partner_ts: int = 0  # newest minute that described the partner, not this sleeper
         # Shared-bed check that the mat really carries its own sleeper (see
@@ -1396,7 +1396,7 @@ class SleepEngine:
                 self.stay_event_ts = 0
                 if self.in_bed and (empty_ts := self._newest_row_if_empty()):
                     self.last_presence_ts = max(self.last_presence_ts, empty_ts)
-                    self._end_stay()
+                    self._end_stay(ts)
                     self.in_bed = False
                     self._bump_rev()
             return
@@ -1408,7 +1408,7 @@ class SleepEngine:
             and self._newest_row_if_empty()
         ):
             # The mat announces a second entry only after an exit: that event was lost.
-            self._end_stay()
+            self._end_stay(ts)
             self.in_bed = False
         prev_in_bed = self.in_bed
         prev_ts = self.last_presence_ts
@@ -1427,7 +1427,7 @@ class SleepEngine:
             self._active_night_id = night.night_id
             self._recompute_night(night)
         elif event_type == EVENT_OUT_OF_BED:
-            self._end_stay()
+            self._end_stay(ts)
             self.in_bed = False
             night = self._latest_night()
             if night is not None and ts >= night.start_ts:
@@ -1676,7 +1676,7 @@ class SleepEngine:
         if not self.in_bed:
             return {
                 "bed_state": "away",
-                "bed_state_since_ts": self.last_presence_ts or None,
+                "bed_state_since_ts": self.bed_since or self.last_presence_ts or None,
                 "bed_state_reason": "out_of_bed",
             }
         return {
@@ -1735,8 +1735,8 @@ class SleepEngine:
         self.partner_signal = False
         self.bed_asleep, self.bed_since, self.bed_reason, self.bed_partner_ts = False, ts, "entry", 0
 
-    def _end_stay(self) -> None:
-        """End of a stay, from an event, a sample row or a completed activity.
+    def _end_stay(self, ts: int) -> None:
+        """End of a stay at ``ts``, from an event, a sample row or a completed activity.
 
         Keeps the full load of a long stay as a reference for later nights.
         """
@@ -1746,7 +1746,9 @@ class SleepEngine:
         if full is not None and full > 0:
             self.load_ref_hist = [*self.load_ref_hist[-6:], full]
         self.partner_signal = False
-        self.bed_asleep, self.bed_since, self.bed_reason, self.bed_partner_ts = False, 0, "", 0
+        if self.in_bed:  # a second exit of the same stay does not move it
+            self.bed_since = ts
+        self.bed_asleep, self.bed_reason, self.bed_partner_ts = False, "", 0
 
     def stay_loads(self) -> list[tuple[int, int]]:
         """(minute, pressure above the empty bed) for occupied minutes of this stay."""
@@ -1812,7 +1814,7 @@ class SleepEngine:
             if self._empty_row_ends_stay(ts, had_occupied_since_event, night):
                 self.last_presence_ts = ts
                 if self.in_bed:
-                    self._end_stay()
+                    self._end_stay(ts)
                 self.in_bed = False
 
     def ingest_maint_csv(self, csv_text: str) -> int:
@@ -2147,7 +2149,7 @@ class SleepEngine:
         ):
             self.last_presence_ts = end_ts
             if self.in_bed:
-                self._end_stay()
+                self._end_stay(end_ts)
             self.in_bed = False
 
         self._recompute_night(target)
@@ -2928,7 +2930,7 @@ class SleepEngine:
                     for t, s in latest_night.samples.items()
                 )
                 if self._empty_row_ends_stay(max_ts, had_occ, latest_night):
-                    self._end_stay()
+                    self._end_stay(max_ts)
                     self.in_bed = False
                     self.last_presence_ts = max_ts
 
