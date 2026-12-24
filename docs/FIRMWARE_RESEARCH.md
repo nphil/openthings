@@ -466,7 +466,7 @@ The noon window needs the mat's clock, and on real mats it opens at **local** no
 
 ### v123: a snoring clip starts while the snoring is happening
 
-`--variant 123` is 122 with a new start rule and recording level for snoring clips (bug B9). Built and emulator tested, not flashed.
+`--variant 123` is 122 with a new start rule and recording level for snoring clips (bug B9). Emulator tested; on one mat since 2026-12-24.
 
 **Why a clip started late.** The stock detector `0x45F00` (context `0x1FFF2590`; arguments: one microphone block level, heart rate x10) runs in the processing task, once per block level (about 147 ms). Every 13th level (about 1.9 s) its forest (`0x59112`) rates the last 203 levels (about 30 s) from 0 to 1024. `0x46080` stores that value, `0x46084` adds it to a ring of 90 at `0x1FFF2734`, `0x46094` advances the slot number at `0x1FFF27E8`. The snoring flag `0x1FFF2730` (`0x460D8`) is a vote over all 90, about 3 minutes: it switches on only when the running sum of `value - 512` over them, oldest first, never drops below zero, switches off by the mirror rule, and then holds for 89 evaluations. So it rises about 3 minutes after snoring starts. The report hides this: the minute record code at `0x30912` to `0x30934` writes the flag into the record **3 minutes before** the newest one. Each of the three real clips started 3 minutes and some seconds after its first flagged minute began, which is the flag's own rising edge.
 
