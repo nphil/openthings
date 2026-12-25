@@ -494,7 +494,7 @@ The noon window needs the mat's clock, and on real mats it opens at **local** no
 
 ### v124: someone on the edge of the mat stays in bed
 
-`--variant 124` is 123 with one more condition in the presence exit (bug B38). Emulator tested, not flashed.
+`--variant 124` is 123 with one more condition in the presence exit (bug B38). Emulator tested; on one mat since 2026-12-25.
 
 **Why the stay ended.** Since `111` a stay ends when less than a quarter of the lying weight (at least 4 mmHg) is left for 24 to 32 s. On 2026-12-25 a sleeper lay awake on the outer edge: 34.8 mmHg against 66.3 before and about 30 empty.
 
