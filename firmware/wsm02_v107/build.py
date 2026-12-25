@@ -202,7 +202,9 @@ def build(source, variant="109"):
     "122": 121 plus one hook (boot_v122.c): the microphone self test that runs the pump after a restart is skipped
     once the mat is set up (first pump-up finished) and its stored test result is settled;
     "123": 122 with the snoring clip recorder started by the detector's live probability (clip.c, YOW_V123) instead
-    of the stock flag, a new clip after the gap while the snoring goes on, and the right shift picked per clip.
+    of the stock flag, a new clip after the gap while the snoring goes on, and the right shift picked per clip;
+    "124": 123 whose presence exit also needs the heartbeat score of an empty mat (presence_v111.h, YOW_V124), so
+    someone lying on the edge with little weight on the mat stays in bed.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -236,14 +238,19 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V121")
             if variant in C.V123:
                 v112.append("-DYOW_V123")
+            if variant in C.V124:
+                v112.append("-DYOW_V124")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
-            [(start, end) for _, start, end, _ in holes],
+            [
+                (start, end - (C.BOOT_TEST_RESERVE if variant in C.V124 and name == C.BOOT_TEST_HOLE else 0))
+                for name, start, end, _ in holes
+            ],
             cflags=["-DYOW_CLIP", f"-DCLIP_SHIFT={C.CLIP_SHIFTS[variant]}", f"-DCLIP_HEAP_MARGIN={C.CLIP_HEAP_MARGIN}u", *presence, *v112],
         )
         names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook", "yow_clip_idle")
         if presence:
-            names += C.PRESENCE_V111_SYMBOLS
+            names += tuple(n for n in C.PRESENCE_V111_SYMBOLS if variant not in C.V124 or n not in C.V124_HOOK_FILE)
         if v112:
             names += C.V112_SYMBOLS
             if variant in C.V115:

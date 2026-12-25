@@ -45,6 +45,7 @@ PINNED_IMAGES = {
     "121": "3853a998dbff6f24d4f294ebf14fb99cae1059538fc787d92a4a0037b1006fc7",
     "122": "5aeb0378e42e26f4bdbab8f075df31865191221212de9b9ee8ffce962b0a2f90",
     "123": "83b2849593f1fc9d83081b0053e6030c105da6017983349a2b8b69bc0521d494",
+    "124": "0a29157831303f77a4f0fb5817b1a3a9163592652ef381219f0216e8dc02e937",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -1675,14 +1676,141 @@ class PresenceExit111(unittest.TestCase):
         self.assertEqual(self.sim.sim_sleep_sent(), 1)
 
 
+class PresenceExit124(PresenceExit111):
+    """124 keeps someone lying on the edge of the mat. Every 111 test, plus score readings stored by real mats
+    (one a minute, played here as 30 ticks each)."""
+
+    # 2026-12-22 10:29 to 10:42: lying on the edge, 1.5 mmHg over the empty mat
+    EDGE = (193, 313, 313, 205, 61, 205, 313, 205, 313, 313, 313, 313, 313, 313)
+    EDGE_LOAD = 150
+    # 2026-12-25 08:03 to 08:35: awake on the outer edge, about 5 mmHg over the empty mat
+    EDGE_25 = (102, 102, 119, 147, 147, 147, 151, *(147,) * 15, 313, 313, 313, 70, 313, 163, 313, 313, 190, 100, 341)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.prior = cls.new  # build 111, whose exit rule every build up to 123 has
+        cls.prior_dir = cls.new_dir
+        cls.new_dir, cls.new = B.compile_host_sim(("-DYOW_PRESENCE_V111", "-DYOW_V124"))
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        for p in Path(cls.prior_dir).iterdir():
+            p.unlink(missing_ok=True)
+        Path(cls.prior_dir).rmdir()
+
+    def play(self, load, scores, ticks_each=30):
+        """Ticks until the mat reported out of bed (None: never)."""
+        done = 0
+        for score in scores:
+            left = self.ticks(self.EMPTY + load, score, ticks_each)
+            if left is not None:
+                return done + left
+            done += ticks_each
+        return None
+
+    def in_bed(self, sim):
+        self.start(sim)
+        self.idle(self.EMPTY, 0, 40)
+        self.lie_down()
+
+    def test_lying_on_the_edge_stays_in_bed(self):
+        self.in_bed(self.prior)
+        self.assertIsNotNone(self.play(self.EDGE_LOAD, self.EDGE), "control: up to 123 he is called away")
+        self.in_bed(self.new)
+        self.assertIsNone(self.play(self.EDGE_LOAD, self.EDGE * 5), "70 minutes on the edge")
+
+    def test_lying_on_the_edge_stays_in_bed_with_the_baseline_at_the_empty_level(self):
+        # delta_p stays under the "strong presence" limit, so every minute goes through the new rule
+        for sim in (self.prior, self.new):
+            self.start(sim)
+            sim.sim_set_dc_range(0, self.EMPTY - 10, self.DC_MAX)
+            self.idle(self.EMPTY, 0, 40)
+            self.lie_down()
+            left = self.play(self.EDGE_LOAD, self.EDGE * 5)
+            if sim is self.prior:
+                self.assertIsNotNone(left, "control")
+            else:
+                self.assertIsNone(left)
+
+    def test_the_score_limit_of_an_empty_mat(self):
+        for score, stays in ((49, False), (50, True)):
+            self.in_bed(self.new)
+            self.assertEqual(self.ticks(self.EMPTY + self.EDGE_LOAD, score, 100) is None, stays, score)
+
+    def test_half_an_hour_on_the_edge_with_no_clear_score_stays_in_bed(self):
+        for load in (490, 440):
+            self.in_bed(self.prior)
+            self.assertLessEqual(self.play(load, self.EDGE_25), 60, "control: called away within 2 minutes")
+            self.in_bed(self.new)
+            self.assertIsNone(self.play(load, self.EDGE_25))
+            self.assertLessEqual(self.ticks(self.EMPTY + 210, 0, 40), 16)  # 08:41, getting up
+
+    def test_propped_up_with_dips_in_the_weight_stays_for_an_hour(self):
+        # every sixth tick falls under the weight limit for a moment, no heartbeat shows; before 124 the dips did not
+        # count, so the hour lasted longer
+        left = {}
+        for sim in (self.prior, self.new):
+            self.in_bed(sim)
+            for i in range(4000):
+                if self.ticks(self.EMPTY + (300 if i % 6 == 0 else 1600), 100, 1):
+                    left[sim is self.new] = i
+                    break
+        self.assertGreater(left[False], 1700)
+        self.assertGreater(left[True], 1700)
+
+    def test_asleep_is_not_taken_back_from_someone_lying_normally(self):
+        for sim in (self.prior, self.new):
+            self.in_bed(sim)
+            sim.sim_sleep_hook(0, 100)
+            self.assertEqual(sim.sim_sleep_sent(), 1)
+            self.assertIsNone(self.ticks(self.EMPTY + self.LIE, 180, 30))
+            sim.sim_sleep_hook(0, 160)
+            self.assertEqual(sim.sim_sleep_sent(), 1)
+
+    def test_getting_up_from_the_edge_ends_the_stay(self):
+        self.in_bed(self.new)
+        self.assertIsNone(self.play(self.EDGE_LOAD, self.EDGE))
+        self.assertLessEqual(self.ticks(self.EMPTY, 0, 40), 16)
+
+    def test_real_exits_end_while_the_score_fades(self):
+        # stored minutes after getting up with the bed then empty (left mat, 2026-12-16, 12-19, 12-20, 12-21)
+        for fade in ((312, 2, 0), (396, 312, 26, 0), (61, 35, 60, 1), (251, 0, 2)):
+            self.in_bed(self.new)
+            self.assertLessEqual(self.play(300, fade), 4 * 30, fade)
+
+    def test_a_partner_felt_through_the_bed_holds_the_stay_until_they_leave_or_an_hour(self):
+        # a partner's heartbeat reads like someone on the edge: 181 now, 39 the next moment
+        def flicker(n):
+            for i in range(n):
+                if self.ticks(self.EMPTY + 300, 181 if i % 2 else 39, 1):
+                    return i + 1
+            return None
+
+        self.in_bed(self.new)
+        self.assertIsNone(flicker(600))
+        self.assertLessEqual(self.ticks(self.EMPTY + 300, 0, 40), 16)
+        self.in_bed(self.new)
+        self.assertLessEqual(flicker(2000), 1792 + 60)
+
+    def test_a_partner_felt_now_and_then_does_not_delay_the_exit(self):
+        # 2026-12-23 and 2026-12-22, left mat: quiet half minutes come soon after getting up
+        for scores in ((136, 19, 19), (107, 5, 5), (136, 25, 25, 181), (136, 39, 181, 181)):
+            self.in_bed(self.new)
+            self.assertLessEqual(self.play(300, scores), 60, scores)
+
+
 class PresenceImage111(unittest.TestCase):
     """The same exit rule through the real build 111 image: the hook in the extension calls the code linked into the holes."""
+
+    VARIANT = "111"
 
     @classmethod
     def setUpClass(cls):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
-        cls.image, cls.meta = B.build(B.read_pinned(B.STOCK_PATH), "111")
+        cls.image, cls.meta = B.build(B.read_pinned(B.STOCK_PATH), cls.VARIANT)
 
     def machine(self):
         am = B.AppMachine(self.image)
@@ -1742,6 +1870,26 @@ class PresenceImage111(unittest.TestCase):
             if step(8700, 720):
                 break
         self.assertEqual(step(8700, 720), 1)
+
+
+class PresenceImage124(PresenceImage111):
+    """The 124 exit rule through the real image."""
+
+    VARIANT = "124"
+
+    def test_the_edge_of_the_mat_stays_and_a_real_exit_leaves(self):
+        step = self.machine()
+        for _ in range(40):
+            self.assertEqual(step(4700, 0), 0)
+        for _ in range(5):
+            if step(8700, 720):
+                break
+        for _ in range(40):
+            self.assertEqual(step(8700, 720), 1)
+        for score in PresenceExit124.EDGE:
+            for _ in range(30):
+                self.assertEqual(step(4700 + PresenceExit124.EDGE_LOAD, score), 1, score)
+        self.assertIn(0, [step(4700, 0) for _ in range(16)])
 
 
 class AdminV112Host(unittest.TestCase):
@@ -3174,6 +3322,10 @@ class RecorderImage123(RecorderImage):
     VARIANT = "123"
 
 
+class RecorderImage124(RecorderImage):
+    VARIANT = "124"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -4494,6 +4646,16 @@ class AdminV123Image(AdminV122Image):
     VARIANT = "123"
 
 
+class Recorder124(Recorder123):
+    """124 changes nothing in the recorder: every 123 test on the 124 image."""
+
+    VARIANT = "124"
+
+
+class AdminV124Image(AdminV123Image):
+    VARIANT = "124"
+
+
 class BootMat:
     """The mat at one restart. The stock boot gate (0x7D1E), self test, microphone callback, result storage and
     the acquisition task's next steps run as built, with the stock motor, valve, pressure ADC and microphone
@@ -4878,24 +5040,40 @@ class BootSelftest122(unittest.TestCase):
 class BootSelftest123(BootSelftest122):
     """The same boot path on 123 against 121."""
 
-    VARIANT = "123"
+    VARIANT, PRIOR, HOOK_IN = "123", "122", "console_d"
+    MOVED = ()  # further calls and pointers into this firmware's own code, which sits elsewhere than in PRIOR
 
     def test_122_is_121_plus_the_hook(self):
-        """Replaced: 123 against 122. Only the recorder's holes, the calls into them, the version words and the
-        checksums differ; every other byte of the stock application is 122's."""
-        prior, prior_meta = B.build(self.stock, "122")
+        """Replaced: 123 against 122 (124 against 123). Only the holes, the calls into them, the version words and
+        the checksums differ; every other byte of the stock application is the earlier build's."""
+        prior, prior_meta = B.build(self.stock, self.PRIOR)
         new, meta = self.new, self.new_meta
         self.assertEqual(len(prior), len(new))
         allowed = set(range(0x84)) | {C.APP_END - 4 + k for k in range(4)} | {C.APP_END + k for k in range(C.EXTRA)}
         allowed |= set(range(len(new) - 4, len(new)))
         for hole in meta["holes"]:
             allowed |= set(range(C.app_offset(hole["start"]), C.app_offset(hole["start"]) + hole["size"]))
-        for va, length in ((C.CM_SYNC_HOOK_VA, 4), (C.BOOT_TEST_HOOK_VA, 4), (0x2EBD4, 12)):  # 0x2EBD8: 116's BLE save call
+        moved = tuple((va, 4) for va in self.MOVED)
+        for va, length in ((C.CM_SYNC_HOOK_VA, 4), (C.BOOT_TEST_HOOK_VA, 4), (0x2EBD4, 12), *moved):  # 0x2EBD8: 116's BLE save call
             allowed |= set(range(C.app_offset(va), C.app_offset(va) + length))
         self.assertEqual([hex(i) for i in range(len(new)) if prior[i] != new[i] and i not in allowed], [])
-        hook = next(h for h in meta["holes"] if h["name"] == C.BOOT_TEST_HOLE)
-        print("\n123 free bytes per hole:", {h["name"]: h["size"] - h["used"] for h in meta["holes"]},
-              "extension", C.EXTRA - 4 - meta["extensionUsedBeforeTail"], "boot hook in", hook["name"])
+        va = meta["bootTestVa"]
+        where = next((h["name"] for h in meta["holes"] if h["start"] <= va < h["end"]), "extension")
+        self.assertEqual(where, self.HOOK_IN)
+        print(f"\n{self.VARIANT} free bytes per hole:", {h["name"]: h["size"] - h["used"] for h in meta["holes"]},
+              "extension", C.EXTRA - 4 - meta["extensionUsedBeforeTail"], "boot hook in", where)
+
+
+class BootSelftest124(BootSelftest123):
+    """The same boot path on 124."""
+
+    VARIANT, PRIOR, HOOK_IN = "124", "123", "console_d"
+    # the hook file has another length, so its functions and the stub of the switched-off console commands moved
+    MOVED = (
+        C.PRESENCE_STEP_HOOK_VA, C.PRESENCE_GET_HOOK_VA, C.MIC_BLOCK_HOOK_VA, C.SLEEP_HOOK_VA, C.EVENT_BODY_HOOK_VA,
+        C.WIFIM_REQ_HOOK_VA, C.WIFIM_CONN_HOOK_VA, C.WIFIM_CLEANUP_HOOK_VA, C.BLE_START_HOOK_VA,
+        *(va for _, va, _ in C.hole_commands_for("124")),
+    )
 
 
 if __name__ == "__main__":

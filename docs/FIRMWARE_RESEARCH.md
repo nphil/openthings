@@ -492,6 +492,35 @@ The noon window needs the mat's clock, and on real mats it opens at **local** no
 
 **Only a real night can show:** that real snoring gives 24 high evaluations in a row (the flag's vote tolerates a flickering value, this rule does not), how often other sounds do, whether the clip holds snoring, and whether the chosen level is loud enough.
 
+### v124: someone on the edge of the mat stays in bed
+
+`--variant 124` is 123 with one more condition in the presence exit (bug B38). Emulator tested, not flashed.
+
+**Why the stay ended.** Since `111` a stay ends when less than a quarter of the lying weight (at least 4 mmHg) is left for 24 to 32 s. On 2026-12-25 a sleeper lay awake on the outer edge: 34.8 mmHg against 66.3 before and about 30 empty.
+
+**What tells the edge from an empty mat** is the stock heartbeat score `p_forest` (`presence_forest_proba` in the detail record, 0 to 1024, one stored value a minute, 2026-12-13 to 2026-12-25):
+
+| Mat | Minutes | Score |
+|---|---|---|
+| Empty, partner not in bed (both mats) | 14,468 | 95 % at most 2, 99 % at most 43 |
+| Empty, partner in bed (left mat) | 744 | 75 % at most 34, 95 % at most 181, highest 181 |
+| Sleeper on the edge (right mat, 2026-12-22 10:29 to 10:42, about 1.5 mmHg over empty) | 14 | 61 to 313 |
+| Sleeper on the edge, awake (right mat, 2026-12-25 08:05 to 08:35, 3 to 5 mmHg over empty) | 31 | 70 to 341, 147 to 151 for 18 minutes without a break; 0 a minute after getting up |
+
+After the stored real exits the score fell under 50 within one to three minutes: 6 with the bed then empty, 11 with the partner still in it.
+
+**A partner cannot be told from someone on the edge.** In 173 of 940 partner-only minutes the empty mat read 50 or more, and no stored signal (movement, breathing, frequency, pressure change) separates those from the edge minutes. A first version ended the hold after 5 minutes without a score above 200; the record of 2026-12-25 showed that this would have called the sleeper away too, so it was dropped.
+
+**The rule** (`presence_v111.h`, `yow_v111_stay_tick`). Under the weight limit the stay is held while the score is 50 or more, for at most an hour since the last score above 200, the same limit as for someone propped up with weight on the mat. A score under 50 lets the older 24 to 32 s count run. Above the weight limit everything is as in 123, except that the one hour hold is 1,792 ticks instead of 1,800 (less code).
+
+**Limits.** (1) With the partner still in bed an exit can come late: it needs 24 to 32 s in a row under 50, which every stored exit reached within three minutes, but a partner close to the empty mat can hold it until they move or leave (`Anyone in bed` is right all along). (2) The edge evidence is two episodes on one mat. (3) Getting in and lying down on the edge at once is still reported late, because the entry needs a score of 580. (4) The stock "presence fell" exit does not act during a hold.
+
+**Space.** `yow_v111_stay_end` and `yow_v111_no_pulse` moved from the holes into the hook's own file (`V124_HOOK_FILE`). Extension 54 B free (tests keep at least 16). Holes free: wifi 2, spiflash 2, pressure 2, console_a 4, console_b 0, console_c 0, console_d 40 (its last 40 B are reserved for the restart hook of 122, `BOOT_TEST_RESERVE`).
+
+`wsm02_yow_124.bin` SHA-256 `0a29157831303f77a4f0fb5817b1a3a9163592652ef381219f0216e8dc02e937`; shipped compact recipe `wsm02_yow_124.recipe.json` SHA-256 `a03605b8c2ff316844740f644dfc0025e1854e90860d9f699e6aef3698769d1b`. 123 and older stay byte-identical.
+
+**Evidence.** `PresenceExit124` and `PresenceImage124` play the stored scores through the rule and the real image, next to the 111 rule as a control. The other `124` classes repeat every 123 test on the new image.
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column only; not in the live `storewamhf` row): collected and stored since the start; shown from integration `0.5.0`. In every CSV minute of the 15 nights stored on 2026-12-14 (both mats, all stages) it is `0`. The 75-99 values seen before `0.9.1` were HRV quality from the live row under the wrong type table. Only asleep minutes are counted.
@@ -561,6 +590,8 @@ python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 122 
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 123 --output wsm02_yow_123.bin
 # Expected output SHA-256: 83b2849593f1fc9d83081b0053e6030c105da6017983349a2b8b69bc0521d494
 # (123 is 122 with snoring clips that start while the snoring is happening, see "v123" above)
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 124 --output wsm02_yow_124.bin
+# (124 is 123 with someone on the edge of the mat staying in bed, see "v124" above)
 # (--variant v106 rebuilds the exact v106 image)
 python3 firmware/wsm02_v107/test_v107.py
 

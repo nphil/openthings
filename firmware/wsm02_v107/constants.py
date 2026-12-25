@@ -5,8 +5,9 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122, "123": 123}
-V123 = ("123",)  # 122 plus live snoring clips (clip.c, YOW_V123)
+VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122, "123": 123, "124": 124}
+V124 = ("124",)  # 123 plus an exit rule that keeps someone lying on the edge of the mat (presence_v111.h, YOW_V124)
+V123 = ("123", *V124)  # 122 plus live snoring clips (clip.c, YOW_V123)
 V122 = ("122", *V123)  # 121 plus the boot self-test hook (boot_v122.c)
 V121 = ("121", *V122)
 V119 = ("119", *V121)  # 121 is 119 plus radio power save: same holes, state layout and reserve
@@ -94,6 +95,7 @@ MIC_BLOCK_STOCK = 0x5A3CB
 BOOT_TEST_HOOK_VA = 0x7D32
 BOOT_TEST_STOCK = "01f025fb"
 BOOT_TEST_HOLE = "console_d"  # boot_v122.c is linked behind the other code in this hole
+BOOT_TEST_RESERVE = 40  # 124: bytes of that hole kept free for it (before, they were left over)
 
 HIGHFREQSYNC_PERIOD_VA = 0x4D2E0
 
@@ -173,6 +175,7 @@ CM_SYNC_HOOK_STOCK = "04f078fd"
 CLIP_HEAP_MARGIN = 4096  # free heap kept on top of the sync reserve when a clip block is allocated (see clip.c)
 PRESENCE_V111 = ("111", "112", "113", "114", *V115)  # weight-based presence exit
 PRESENCE_V111_SYMBOLS = ("yow_v111_idle_track", "yow_v111_alive", "yow_v111_stay_begin", "yow_v111_stay_tick", "yow_v111_stay_end", "yow_v111_no_pulse")
+V124_HOOK_FILE = ("yow_v111_stay_end", "yow_v111_no_pulse")  # 124 compiles these with the presence hook, not into a hole
 CLIP_SHIFTS = {"109": 8, "110": 5, **dict.fromkeys(PRESENCE_V111, 5)}  # right shift before ADPCM
 
 # v112: instant Bluetooth wake over UDP (op 6) and the re-key header, in admin_v112.h (linked into the holes with clip.c).

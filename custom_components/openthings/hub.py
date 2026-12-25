@@ -75,6 +75,7 @@ from .const import (
     SIGNAL_DEVICE_NEW,
     SLEEP_PUSH_MIN_FIRMWARE,
     SIGNAL_DEVICE_UPDATE,
+    EDGE_HOLD_MIN_FIRMWARE,
     STAY_END_EVENT_MIN_FIRMWARE,
     STORAGE_KEY,
     THERMO_MEASURE_TYPES,
@@ -1293,6 +1294,7 @@ class OpenThingsHub:
             firmware_at_least(dev.firmware_version, SLEEP_PUSH_MIN_FIRMWARE)
         )
         dev.engine.mat_ends_stay = firmware_at_least(dev.firmware_version, STAY_END_EVENT_MIN_FIRMWARE)
+        dev.engine.mat_holds_edge = firmware_at_least(dev.firmware_version, EDGE_HOLD_MIN_FIRMWARE)
         changed = self._refresh_partner_signal(dev)
         return dev.engine.tick(int(time.time())) or changed
 

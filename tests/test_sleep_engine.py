@@ -493,6 +493,29 @@ def test_a_firm_mat_that_misses_the_exit_is_empty_after_three_still_minutes(monk
 
 
 @pytest.mark.parametrize(
+    ("holds_edge", "empty", "lying", "left", "in_bed"),
+    [
+        (True, 2980, 6632, 3460, True),  # on the edge (2026-12-25, the rows say 0 movement): the mat decides
+        (False, 2980, 6632, 3460, False),  # older firmware cannot tell this from an empty mat
+        (True, 7450, 9120, 8240, False),  # a mat that stays firm after an exit still needs the rows
+    ],
+)
+def test_still_minutes_with_little_weight_are_left_to_a_mat_that_feels_the_edge(
+    holds_edge, empty, lying, left, in_bed
+) -> None:
+    eng = SleepEngine()
+    eng.mat_ends_stay, eng.mat_holds_edge = True, holds_edge
+    t0 = 1796700000
+    _feed_minutes(eng, [(t0 - 60 * i, 15, empty, 0) for i in range(5, 0, -1)])
+    eng.ingest_event(74, t0)
+    _feed_minutes(eng, [(t0 + 60 * i, 1, lying, 3) for i in range(1, 31)])
+    assert eng.stay_empty_press == empty
+    eng = SleepEngine.from_storage_dict(eng.to_storage_dict())
+    _feed_minutes(eng, [(t0 + 1800 + 60 * i, 15, left, 0) for i in range(1, 6)])
+    assert eng.in_bed is in_bed
+
+
+@pytest.mark.parametrize(
     "rows",
     [
         [(7640, 1), (7640, 1), (7640, 1), (7640, 1), (7640, 0)],  # lying lightly, moving a little
