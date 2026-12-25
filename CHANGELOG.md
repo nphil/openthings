@@ -9,7 +9,7 @@
 - **`Bed state` said the wrong time for `away`.** Its `since` attribute moved forward with every upload of the empty mat. It now stays at the moment you got up.
 
 ### Firmware
-- **Test build 124** (not flashed): lying awake on the edge of the mat no longer counts as getting up. With little weight left on it, a mat now also has to stop feeling a heartbeat before it reports the bed empty, and OpenThings leaves that decision to it. Getting up works as before when the bed is then empty; while your partner is still in bed and lies close to your side, your side can take longer to show empty. Everything else is 123. It is not offered; it is only installed when you name it.
+- **Test build 124**: lying awake on the edge of the mat no longer counts as getting up. With little weight left on it, a mat now also has to stop feeling a heartbeat before it reports the bed empty, and OpenThings leaves that decision to it. Getting up works as before when the bed is then empty; while your partner is still in bed and lies close to your side, your side can take longer to show empty. Everything else is 123. It is not offered; it is only installed when you name it.
 
 ## 0.11.6
 
