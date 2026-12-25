@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.11.7
 
 ### Changed
 - **The note on a very firm mat now says how to fix it.** Unplug the mat for 10 seconds with nobody in the bed, plug it back in and stay off the bed for 10 minutes: its own firmware then lets the extra air out, down to about 40 mmHg. Tried on the test bed: 81 to 42 mmHg in under 5 minutes. Until now the note only said to wait.
 
 ### Fixed
 - **`Bed state` said the wrong time for `away`.** Its `since` attribute moved forward with every upload of the empty mat. It now stays at the moment you got up.
+
+### Firmware
+- **Test build 124** (not flashed): lying awake on the edge of the mat no longer counts as getting up. With little weight left on it, a mat now also has to stop feeling a heartbeat before it reports the bed empty, and OpenThings leaves that decision to it. Getting up works as before when the bed is then empty; while your partner is still in bed and lies close to your side, your side can take longer to show empty. Everything else is 123. It is not offered; it is only installed when you name it.
 
 ## 0.11.6
 
