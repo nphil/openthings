@@ -196,8 +196,13 @@ extern void yow_v111_idle_track(int32_t p_dc, int16_t p_forest);
 extern void yow_v111_stay_begin(int32_t base_p, int32_t p_dc);
 extern void yow_v111_alive(int32_t p_dc);
 extern uint8_t yow_v111_stay_tick(int32_t p_dc, int16_t p_forest);
+#ifdef YOW_V124
+#define V124_HOOK_FILE
+#include "presence_v111.h"
+#else
 extern void yow_v111_stay_end(void);
 extern uint8_t yow_v111_no_pulse(void);
+#endif
 #endif
 #endif
 

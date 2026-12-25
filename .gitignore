@@ -25,3 +25,4 @@ htmlcov/
 
 # Local-only archive of the vendor stock firmware (never committed)
 firmware_archive/
+.stock/

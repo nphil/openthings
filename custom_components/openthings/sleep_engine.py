@@ -25,6 +25,7 @@ from .const import (
     EVENT_OUT_OF_BED,
     LONG_AWAKE_S,
     MAX_STORED_NIGHTS,
+    EMPTY_LOAD_PRESS,
     ROW_EXIT_DROP_PRESS,
     ROW_EXIT_GRACE_S,
     ROW_EXIT_LOST_EVENT_S,
@@ -1154,6 +1155,8 @@ class SleepEngine:
         self.push_supported: bool = False
         # The mat ends a stay itself, with an out_of_bed event (firmware >= 111).
         self.mat_ends_stay: bool = False
+        # The mat keeps someone lying on its edge in bed (firmware >= 124).
+        self.mat_holds_edge: bool = False
         self.stay_event_ts: int = 0  # epoch of the in_bed event holding this stay; 0 = none
         self.push_asleep: bool | None = None  # None = no push since last bed exit
         self.push_ts: int = 0  # epoch of the newest push event (stale-order gate)
@@ -1472,7 +1475,8 @@ class SleepEngine:
         """Whether the minutes up to ``ts`` show the sleeper getting up, though the mat did not say so.
 
         The pressure fell from the last lying minutes and nothing has moved since. Someone lying
-        lightly on the mat also reads empty, but keeps moving it a little.
+        lightly on the mat also reads empty, but keeps moving it a little. A mat that can tell the two
+        apart decides itself while little weight is left.
         """
         left = self._last_occupied_ts(night)
         if left is None or left < self.stay_event_ts or ts > left + ROW_EXIT_GRACE_S:
@@ -1488,10 +1492,16 @@ class SleepEngine:
             for i in range(5)
             if (s := night.samples.get(left - 60 * i)) and s.stage != 15 and s.press_mean is not None
         ]
+        if len(lying) < 3:
+            return False
+        lying_press = statistics.median(lying)
+        empty = self.stay_empty_press
+        if self.mat_holds_edge and empty is not None:
+            if max(still) - empty < max(EMPTY_LOAD_PRESS, (lying_press - empty) / 4):
+                return False
         return (
-            len(lying) >= 3
-            and max(still) - min(still) <= ROW_EXIT_STILL_PRESS
-            and statistics.median(lying) - max(still) >= ROW_EXIT_DROP_PRESS
+            max(still) - min(still) <= ROW_EXIT_STILL_PRESS
+            and lying_press - max(still) >= ROW_EXIT_DROP_PRESS
         )
 
     def _clear_push_state(self) -> None:
@@ -2637,6 +2647,7 @@ class SleepEngine:
             "active_night_id": self._active_night_id,
             "next_activity_id": self._next_activity_id,
             "mat_ends_stay": self.mat_ends_stay,
+            "mat_holds_edge": self.mat_holds_edge,
             "stay_event_ts": self.stay_event_ts,
             "push_asleep": self.push_asleep,
             "push_ts": self.push_ts,
@@ -2981,6 +2992,7 @@ class SleepEngine:
         eng._active_night_id = raw.get("active_night_id")
         eng._next_activity_id = int(raw.get("next_activity_id", 1000))
         eng.mat_ends_stay = bool(raw.get("mat_ends_stay", False))
+        eng.mat_holds_edge = bool(raw.get("mat_holds_edge", False))
         eng.stay_event_ts = int(raw.get("stay_event_ts", 0) or 0)
         pa = raw.get("push_asleep")
         eng.push_asleep = None if pa is None else bool(pa)

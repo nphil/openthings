@@ -8,7 +8,7 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.11.6"
+VERSION = "0.11.7"
 # The build the `Firmware` update entity offers to a mat that already runs OpenThings.
 TARGET_YOW_FIRMWARE_VERSION = 119
 # The build the setup wizard puts on a new mat over Bluetooth. Its Bluetooth Wi-Fi step is proven on
@@ -125,6 +125,10 @@ ROW_EXIT_LOST_EVENT_S = 3600
 ROW_EXIT_STILL_ROWS = 3
 ROW_EXIT_STILL_PRESS = 60  # largest spread of those minutes (0.01 mmHg)
 ROW_EXIT_DROP_PRESS = 500  # smallest fall from the last lying minutes (0.01 mmHg)
+# Firmware >= 124 tells someone lying on the edge from an empty mat by the heartbeat. Its rows can read still and
+# empty there, so they end a stay only while more weight shows than the mat itself accepts as empty.
+EDGE_HOLD_MIN_FIRMWARE = 124
+EMPTY_LOAD_PRESS = 400  # the mat's limit: this (0.01 mmHg) or a quarter of the lying weight, the larger
 
 MAX_STORED_NIGHTS = 365
 HA_STORAGE_MIRROR_NIGHTS = 30
