@@ -198,7 +198,7 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
                 if m in self.hub.devices
             ]
         else:
-            states = [bool(self.hub.devices[m].engine.in_bed) for m in macs if m in self.hub.devices]
+            states = [bool(self.hub.devices[m].engine.occupied) for m in macs if m in self.hub.devices]
         return shared_bed_in_bed(self._mode, states)
 
     @callback

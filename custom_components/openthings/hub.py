@@ -94,6 +94,7 @@ from .dual_mat_fusion import (
     fuse_frozen,
     fused_overview_row,
     fusion_key,
+    live_left_since,
     live_partner_signal,
 )
 from .debug_streams import derive_night_detail, index_rows
@@ -802,7 +803,7 @@ class OpenThingsHub:
                             "bed_side": d.bed_side,
                             "user_name": d.user_name,
                             "person_entity_id": d.person_entity_id,
-                            "in_bed": bool(d.engine.in_bed),
+                            "in_bed": bool(d.engine.occupied),
                         }
                         for d in devs
                     ],
@@ -848,7 +849,7 @@ class OpenThingsHub:
         snap = build_fused_snapshot(
             dev.engine, partner.engine, partner.mac, self._fusion_cache, f"{norm}|{partner.mac}"
         )
-        if dev.engine.partner_signal and dev.engine.in_bed:
+        if dev.engine.partner_signal and dev.engine.occupied:
             # The mat's newest minutes describe the partner: no stage or vitals for this sleeper.
             snap = {**snap, "sleep_stage": "awake", "heart_rate": None, "respiratory_rate": None}
         self._fusion_snap_cache[norm] = (cache_key, snap)
@@ -1102,7 +1103,7 @@ class OpenThingsHub:
                 engine, partner.engine, partner.mac, self._fusion_cache, scope
             )
         )
-        base = {"in_bed": engine.in_bed, "snapshot": self._with_snapshot_detail(dev, snapshot)}
+        base = {"in_bed": engine.occupied, "snapshot": self._with_snapshot_detail(dev, snapshot)}
         return _OverviewPlan(
             base, norm, entries, jobs, partner.mac if partner is not None else None, debug_rows
         )
@@ -1302,7 +1303,8 @@ class OpenThingsHub:
         """On a shared bed, tell both engines whether their mat is reading the partner."""
         partner = self.get_partner_device(dev.mac)
         if partner is None:
-            return dev.engine.set_partner_signal(False)
+            changed = dev.engine.set_partner_signal(False)
+            return dev.engine.set_left_since(0) or changed
         changed = False
         for mat, other in ((dev, partner), (partner, dev)):
             if mat.engine.set_partner_signal(live_partner_signal(mat.engine, other.engine)):
@@ -1310,6 +1312,13 @@ class OpenThingsHub:
                 _LOGGER.info(
                     "Partner signal %s mac=%s (asleep is withheld while the mat reads the partner)",
                     "started" if mat.engine.partner_signal else "ended",
+                    mat.mac,
+                )
+            if mat.engine.set_left_since(live_left_since(mat.engine, other.engine)):
+                changed = True
+                _LOGGER.info(
+                    "Sleeper %s mac=%s (the mat itself still reports them in bed)",
+                    f"left at {mat.engine.left_ts}, the mat feels only the partner" if mat.engine.left_ts else "back in bed",
                     mat.mac,
                 )
         return changed
@@ -2519,6 +2528,8 @@ class OpenThingsHub:
                         dev.engine.in_bed, dev.engine.last_presence_ts = presence
                         dev.engine.stay_event_ts = mirror_eng.stay_event_ts
                         dev.engine.bed_since = mirror_eng.bed_since
+                        dev.engine.bed_entry_ts = mirror_eng.bed_entry_ts
+                        dev.engine.stay_empty_press = mirror_eng.stay_empty_press
                         added = True
                     for nid, mnight in mirror_eng.nights.items():
                         cur_n = dev.engine.nights.get(nid)
@@ -2538,6 +2549,11 @@ class OpenThingsHub:
                         merged_from_mirror = True
                         dev.engine._prune_nights()
                         dev.engine._bump_rev()
+
+        # The mats were first judged one by one while loading; judge them again on what was adopted.
+        for dev in self.devices.values():
+            if dev.model == MODEL_WSM02:
+                self._refresh_partner_signal(dev)
 
         if archive_ambiguous:
             merged_from_mirror = self._revoke_privacy_settings(archive_source or "unreadable") or merged_from_mirror
@@ -3429,6 +3445,7 @@ class OpenThingsHub:
             dev.model = act_model
         action = params.get("action", "store")
         aid = dev.engine.ingest_activity(action, params)
+        self._refresh_partner_signal(dev)
         dev.active_activity_id = aid
         self._touch_device(dev, request, t0)
         _LOGGER.info(
@@ -3473,6 +3490,8 @@ class OpenThingsHub:
             dev.engine.ingest_storewamhf(parsed_grps)
         elif action == "store":
             self._ingest_device_measures(dev, params)
+        # Before anyone is told: rows can end one stay, and that decides how the other mat is read.
+        self._refresh_partner_signal(dev)
 
         self._touch_device(dev, request, t0)
         self._notify_device_and_partner(dev.mac)

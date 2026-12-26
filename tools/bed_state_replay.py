@@ -53,6 +53,7 @@ class Engine:
     SleepEngine: Any
     live_partner_signal: Any
     root: Path
+    live_left_since: Any = None  # None for an engine that predates it
 
 
 def load_engine(root: str | Path | None) -> Engine:
@@ -78,7 +79,7 @@ def load_engine(root: str | Path | None) -> Engine:
         fusion = importlib.import_module("custom_components.openthings.dual_mat_fusion")
     finally:
         sys.path.remove(str(root))
-    return Engine(engine.SleepEngine, fusion.live_partner_signal, root)
+    return Engine(engine.SleepEngine, fusion.live_partner_signal, root, getattr(fusion, "live_left_since", None))
 
 
 # =========================================================================================
@@ -282,8 +283,10 @@ class HubModel:
         mats: list[str],
         push_start: dict[str, float | None],
         silent: dict[str, list[tuple[float, float]]],
+        stay_end_start: dict[str, float] | None = None,
     ) -> None:
         self.e = engine
+        self.stay_end_start = stay_end_start or {}
         self.silent = silent
         self.engines = {m: engine.SleepEngine() for m in mats}
         self.last_seen = {m: 0.0 for m in mats}
@@ -302,13 +305,19 @@ class HubModel:
         eng = self.engines[mat]
         start = self.push_start.get(mat)
         eng.set_sleep_push_supported(start is not None and self.now >= start)
+        eng.mat_ends_stay = self.now >= self.stay_end_start.get(mat, float("inf"))
+        self.refresh_partner_signal(mat)
+        eng.tick(int(self.now))
+
+    def refresh_partner_signal(self, mat: str) -> None:
         other = self.partner(mat)
         if other is None:
-            eng.set_partner_signal(False)
-        else:
-            for a, b in ((mat, other), (other, mat)):
-                self.engines[a].set_partner_signal(self.e.live_partner_signal(self.engines[a], self.engines[b]))
-        eng.tick(int(self.now))
+            self.engines[mat].set_partner_signal(False)
+            return
+        for a, b in ((mat, other), (other, mat)):
+            self.engines[a].set_partner_signal(self.e.live_partner_signal(self.engines[a], self.engines[b]))
+            if self.e.live_left_since is not None:
+                self.engines[a].set_left_since(self.e.live_left_since(self.engines[a], self.engines[b]))
 
     def event(self, mat: str, etype: int, epoch: int) -> None:  # hub._handle_event
         self.tick_sleep(mat)
@@ -326,6 +335,7 @@ class HubModel:
             dates.append(r.t)
             vas.append([r.stage, r.hr, r.rr, r.press, r.mvt])
         self.engines[mat].ingest_storewamhf([{"model": 63, "format": "byvasistas", "types": ROW_TYPES, "dates": dates, "vasistas": vas}])
+        self.refresh_partner_signal(mat)
         self.last_seen[mat] = self.now
 
     def timer(self) -> None:  # hub._check_mat_staleness
@@ -334,7 +344,7 @@ class HubModel:
 
     def entity_states(self, mat: str) -> tuple[str, str, str]:
         eng = self.engines[mat]
-        in_bed = bool(eng.in_bed)
+        in_bed = bool(getattr(eng, "occupied", eng.in_bed))
         if eng._latest_night() is None:
             likely = asleep = False
         else:
@@ -431,7 +441,10 @@ def run_replay(
             actions.append((ts, 1, mat, "maint", None))
     actions.sort(key=lambda a: (a[0], a[1]))
     push = {m: push_from(export, prefixes[m]) for m in mats}
-    hub = HubModel(engine, mats, push, {m: silent_intervals(export, prefixes[m], horizon) for m in mats})
+    stay_end = {
+        m: datetime.fromisoformat(since).timestamp() for m in mats if (since := export["mats"][m].get("stay_end_since"))
+    }
+    hub = HubModel(engine, mats, push, {m: silent_intervals(export, prefixes[m], horizon) for m in mats}, stay_end)
     if first_row is None:
         return hub.shown(), info, hub.bed_shown()
     phase = (log.start or 0.0) % 60.0

@@ -1174,6 +1174,14 @@ class SleepEngine:
         self.stay_empty_press: int | None = None  # empty-bed pressure when this stay began
         self.load_ref_hist: list[int] = []  # full load of recent long stays
         self.partner_signal: bool = False  # newest minutes carry the partner's heartbeat
+        # Minute the sleeper left while this mat still feels only the partner (dual_mat_fusion.live_left_since);
+        # 0 = no sign of it. Judged anew on every tick, so it is not stored. `in_bed` stays what the mat says.
+        self.left_ts: int = 0
+
+    @property
+    def occupied(self) -> bool:
+        """This sleeper is in bed: the mat says so and is not only feeling the partner."""
+        return self.in_bed and not self.left_ts
 
     def _bump_rev(self) -> None:
         self._rev += 1
@@ -1592,7 +1600,7 @@ class SleepEngine:
         """Advance the confirmed-asleep latch and the Bed state; True when anything changed."""
         changed = False
         if self.push_supported:
-            if not self.in_bed:
+            if not self.occupied:
                 if self.push_asleep is not None or self.asleep_latch:
                     self._clear_push_state()
                     changed = True
@@ -1645,8 +1653,8 @@ class SleepEngine:
         (``_heal_push_from_samples``) because they arrive 10 to 40 minutes late.
         Firmware without the push has nothing but rows.
         """
-        if not self.in_bed:
-            return False  # away: nothing to track, _end_stay reset the state
+        if not self.occupied:
+            return False  # away: nothing to track, _end_stay or set_left_since reset the state
         if self.partner_signal:
             # The newest minutes describe the partner. Only newer ones may count later.
             rows = self._stay_rows()
@@ -1683,10 +1691,10 @@ class SleepEngine:
 
     def _bed_state_fields(self) -> dict[str, Any]:
         """bed_state / bed_state_since_ts / bed_state_reason for snapshots."""
-        if not self.in_bed:
+        if not self.occupied:
             return {
                 "bed_state": "away",
-                "bed_state_since_ts": self.bed_since or self.last_presence_ts or None,
+                "bed_state_since_ts": self.left_ts or self.bed_since or self.last_presence_ts or None,
                 "bed_state_reason": "out_of_bed",
             }
         return {
@@ -1701,7 +1709,7 @@ class SleepEngine:
 
     def _asleep_fields(self, sample_asleep: bool) -> dict[str, Any]:
         """likely_asleep / asleep / asleep_since_ts / sleep_signal for snapshots."""
-        if self.partner_signal and self.in_bed:
+        if self.partner_signal and self.occupied:
             return {
                 "likely_asleep": False,
                 "asleep": False,
@@ -1715,10 +1723,10 @@ class SleepEngine:
                 "asleep_since_ts": None,
                 "sleep_signal": "samples",
             }
-        likely = self.in_bed and self.push_asleep is True
+        likely = self.occupied and self.push_asleep is True
         return {
             "likely_asleep": likely,
-            "asleep": self.in_bed and self.asleep_latch,
+            "asleep": self.occupied and self.asleep_latch,
             "asleep_since_ts": self.push_since if likely else None,
             "sleep_signal": "push",
         }
@@ -1743,6 +1751,7 @@ class SleepEngine:
         self.bed_entry_ts = ts
         self.stay_empty_press = min(self._empty_press_recent) if self._empty_press_recent else None
         self.partner_signal = False
+        self.left_ts = 0
         self.bed_asleep, self.bed_since, self.bed_reason, self.bed_partner_ts = False, ts, "entry", 0
 
     def _end_stay(self, ts: int) -> None:
@@ -1757,7 +1766,8 @@ class SleepEngine:
             self.load_ref_hist = [*self.load_ref_hist[-6:], full]
         self.partner_signal = False
         if self.in_bed:  # a second exit of the same stay does not move it
-            self.bed_since = ts
+            self.bed_since = self.left_ts or ts
+        self.left_ts = 0
         self.bed_asleep, self.bed_reason, self.bed_partner_ts = False, "", 0
 
     def stay_loads(self) -> list[tuple[int, int]]:
@@ -1801,6 +1811,23 @@ class SleepEngine:
             night = self._latest_night()
             if night is not None and night.samples:
                 self.push_ts = max(self.push_ts, max(night.samples))
+        self._bump_rev()
+        return True
+
+    def set_left_since(self, ts: int) -> bool:
+        """Hub verdict on a shared bed: the minute the sleeper left, 0 = still in bed; True when it changed."""
+        ts = int(ts)
+        if ts == self.left_ts:
+            return False
+        if ts:
+            self._clear_push_state()
+            self.bed_asleep, self.bed_reason = False, ""
+        else:
+            # The weight is back, or the partner left and the heartbeat goes on: this sleeper is in bed.
+            night = self._latest_night()
+            self.bed_since = max(night.samples) if night is not None and night.samples else self.left_ts
+            self.bed_asleep, self.bed_reason = False, "rows"
+        self.left_ts = ts
         self._bump_rev()
         return True
 
@@ -2364,7 +2391,7 @@ class SleepEngine:
         night = self._latest_night()
         if night is None:
             snap: dict[str, Any] = {
-                "in_bed": self.in_bed,
+                "in_bed": self.occupied,
                 "asleep": False,
                 "likely_asleep": False,
                 "asleep_since_ts": None,
@@ -2373,7 +2400,7 @@ class SleepEngine:
                 "afib_probability": None,
                 "afib_high_minutes": 0,
                 "snoring_active": False,
-                "sleep_stage": "not_in_bed" if not self.in_bed else "awake",
+                "sleep_stage": "not_in_bed" if not self.occupied else "awake",
                 "sleep_score": None,
                 "recovery_score": None,
                 "bladder_pressure": self.last_idle_press,
@@ -2408,19 +2435,19 @@ class SleepEngine:
         )
         cur_stage = (
             SLEEP_STAGE_MAP.get(latest_sample.stage, "awake")
-            if (self.in_bed and sample_is_fresh)
-            else ("awake" if self.in_bed else "not_in_bed")
+            if (self.occupied and sample_is_fresh)
+            else ("awake" if self.occupied else "not_in_bed")
         )
         sample_asleep = bool(
-            self.in_bed and sample_is_fresh and latest_sample.stage in (1, 2, 3)
+            self.occupied and sample_is_fresh and latest_sample.stage in (1, 2, 3)
         )
         snoring_now = bool(
-            self.in_bed and sample_is_fresh and (latest_sample.snoring or 0) > 0
+            self.occupied and sample_is_fresh and (latest_sample.snoring or 0) > 0
         )
 
         cur_hr: float | None = None
         cur_rr: float | None = None
-        if latest_sample is not None and (not self.in_bed or sample_is_fresh):
+        if latest_sample is not None and (not self.occupied or sample_is_fresh):
             if _valid_hr(latest_sample.hr_filtered or latest_sample.hr, latest_sample.stage):
                 cur_hr = (
                     latest_sample.hr_filtered
@@ -2496,7 +2523,7 @@ class SleepEngine:
 
         snap = {
             "night_id": night.night_id,
-            "in_bed": self.in_bed,
+            "in_bed": self.occupied,
             **self._sleep_signal_fields(sample_asleep),
             "snoring_active": snoring_now,
             "sleep_stage": cur_stage,
@@ -2520,11 +2547,11 @@ class SleepEngine:
             if m["duration_to_wakeup_s"] is not None
             else None,
             # A live reading only: never last night's last sample or the nightly average.
-            "heart_rate": cur_hr if self.in_bed else None,
+            "heart_rate": cur_hr if self.occupied else None,
             "average_heart_rate": m["hr_avg"],
             "minimum_heart_rate": m["hr_min"],
             "maximum_heart_rate": m["hr_max"],
-            "respiratory_rate": cur_rr if self.in_bed else None,
+            "respiratory_rate": cur_rr if self.occupied else None,
             "average_respiratory_rate": m["rr_avg"],
             "hrv_rmssd": m["hrv_rmssd"],
             "hrv_sdnn": m["hrv_sdnn"],
@@ -2561,7 +2588,7 @@ class SleepEngine:
         """Return multi-night trends, newest first: ``nights`` rows after skipping the newest ``skip``."""
         ids = history_page(self._ordered_sleep_history_ids(), nights, skip)
         return {
-            "in_bed": self.in_bed,
+            "in_bed": self.occupied,
             "snapshot": self.current_snapshot(),
             "nights": [overview_row(self.nights[nid]) for nid in reversed(ids)],
         }

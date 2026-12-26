@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.8
+
+### Fixed
+- **Still shown in bed after getting up while your partner stays in bed.** A partner lying close to your side can be felt on your mat, which then goes on reporting you in bed, until they move. OpenThings now compares both mats: when hardly any weight is left on yours and the only heartbeat it reports is your partner's, you are shown out of bed. The mats send their minutes every half hour, so this takes 10 to 60 minutes. Lying close to your partner or sitting up in bed does not trigger it, and `Anyone in bed` is not affected.
+- **The night report counted that time as awake in bed.** It now ends when you really got up, and starts when you really got in if your partner went to bed first and set off your mat too. Nights already stored are shown corrected.
+
 ## 0.11.7
 
 ### Changed

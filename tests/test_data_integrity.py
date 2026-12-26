@@ -232,6 +232,20 @@ def test_a_night_the_mirror_saw_finish_replaces_the_unfinished_archive_copy(tmp_
     assert hub.devices[MAC].engine.nights["n1"].completed is True
 
 
+def test_presence_from_the_mirror_brings_its_own_stay(tmp_path: Path) -> None:
+    def archive(dev: Any) -> None:  # last night's stay
+        dev.engine.in_bed, dev.engine.last_presence_ts = True, 1_800_000_000
+        dev.engine.bed_entry_ts, dev.engine.stay_empty_press = 1_800_000_000, 2900
+
+    def mirror(dev: Any) -> None:  # a newer one, which the archive missed
+        dev.engine.in_bed, dev.engine.last_presence_ts = True, 1_800_080_000
+        dev.engine.bed_entry_ts, dev.engine.stay_empty_press = 1_800_080_000, 4100
+
+    store, mem = _two_copies(tmp_path, archive, mirror)
+    engine = _load(tmp_path, store, mem).devices[MAC].engine
+    assert (engine.bed_entry_ts, engine.stay_empty_press) == (1_800_080_000, 4100)
+
+
 def _consent_on(dev: Any) -> None:
     dev.hardware_settings.update(snore_clips=True, microphone_snoring=True, debug_streams=True)
 
