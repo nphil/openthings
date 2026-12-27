@@ -14,7 +14,7 @@ import voluptuous as vol
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import Event, HomeAssistant, ServiceCall
+from homeassistant.core import Event, HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.service import async_register_admin_service
@@ -54,6 +54,7 @@ from .importers import (
     async_import_from_ha_withings,
 )
 from .firmware_images import FirmwareBuildError, async_ensure_firmware
+from .nights import GET_NIGHTS_SCHEMA, async_get_nights
 from .onboarding import OpenThingsFirmwareUploadView, async_find_local_firmware
 from .rekey import RekeyError
 from .websocket_api import ONBOARDING_MANAGER_KEY, async_end_live_subscriptions, async_register_websocket_api
@@ -352,6 +353,18 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 vol.Required("command"): vol.In(["reboot", "ble", "live"]),
             }
         ),
+    )
+
+    async def handle_get_nights(call: ServiceCall) -> ServiceResponse:
+        return await async_get_nights(hass, _get_hub(hass), call.data)
+
+    # Read only, and open to every user like the card's own night commands.
+    hass.services.async_register(
+        DOMAIN,
+        "get_nights",
+        handle_get_nights,
+        schema=GET_NIGHTS_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
     )
 
     async def handle_rekey_bluetooth(call: ServiceCall) -> None:

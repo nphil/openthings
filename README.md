@@ -100,6 +100,7 @@ Nothing has to be built by hand: the wizard prepares the firmware, and later upd
 
 - [Onboarding Guide](docs/ONBOARDING.md), including shared beds and the firmware status table
 - [Dashboard Guide](docs/DASHBOARD.md)
+- [Nights for other apps: the `openthings.get_nights` service](docs/NIGHTS_SERVICE.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Roadmap: current field test and next steps](docs/ROADMAP.md)

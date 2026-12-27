@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Your nights for other apps.** The new read-only service `openthings.get_nights` returns the stored nights of your sleep mats: sleep stages, heart rate, breathing, heart rate variability, snoring minutes and sleep score, corrected for a partner exactly as on the card. Use it in another app, a script or a template. It contains no sound and no hardware address, and OpenThings sends nothing anywhere by itself. The format is described in `docs/NIGHTS_SERVICE.md`.
+
 ## 0.12.0
 
 ### Added

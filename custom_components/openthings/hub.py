@@ -93,6 +93,7 @@ from .dual_mat_fusion import (
     build_fused_snapshot,
     freeze_fusion_input,
     fuse_frozen,
+    fused_night_detail,
     fused_overview_row,
     fusion_key,
     live_left_since,
@@ -526,6 +527,11 @@ def _compute_overview_jobs(
             )["detail"]
         out[job.entry.nid] = (row, detail)
     return out
+
+
+def _fuse_detail(frozen: FrozenFusionInput, partner_mac: str) -> dict[str, Any]:
+    """Fused detail of one copied night. Pure: runs in an executor thread."""
+    return fused_night_detail(fuse_frozen(frozen, partner_mac))
 
 
 class OpenThingsHub:
@@ -980,6 +986,41 @@ class OpenThingsHub:
             "series": {**result["series"], **derived["series"]},
             "detail": derived["detail"],
         }
+
+    async def async_night_details(self, mac: str, since: int, limit: int) -> list[dict[str, Any]]:
+        """Detail of the newest ``limit`` nights that end at or after ``since``, newest first.
+
+        The same corrected nights the card shows, without the debug-stream series. Each night is
+        copied in one event-loop turn and fused in an executor thread. When nights were merged or
+        split meanwhile the list is built again, so no minute is reported twice.
+        """
+        dev = self.devices[normalize_mac(mac)]
+        engine = dev.engine
+
+        def wanted() -> list[str]:
+            return [nid for nid in reversed(engine.history_ids()) if engine.nights[nid].end_ts >= since][:limit]
+
+        out: list[dict[str, Any]] = []
+        for _attempt in range(_OVERVIEW_ATTEMPTS):
+            ids = wanted()
+            out = []
+            for nid in ids:
+                night = engine.nights.get(nid)
+                if night is None:
+                    continue
+                muted = bool(night.activity_summary.get("mic_muted"))
+                partner = self.get_partner_device(dev.mac)
+                if partner is None:
+                    detail = engine.get_night_detail(nid) or {}
+                    await asyncio.sleep(0)
+                else:
+                    peers = [engine.nights[n] for n in engine.history_ids()]
+                    frozen = freeze_fusion_input(night, partner.engine, peers)
+                    detail = await self._run_blocking(_fuse_detail, frozen, partner.mac)
+                out.append({**detail, "mic_muted": muted})
+            if wanted() == ids:
+                break
+        return out
 
     def get_sleep_overview(self, mac: str, nights: int = 14, skip: int = 0) -> dict[str, Any]:
         """Multi-night overview (newest first, ``skip`` newest nights left out), fused on shared beds.

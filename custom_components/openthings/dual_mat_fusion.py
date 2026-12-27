@@ -1487,7 +1487,11 @@ def build_fused_night_detail(
     if night is None:
         return None
     peers = [self_engine.nights[nid] for nid in self_engine._ordered_night_ids()]
-    view = cached_fused_view(cache, scope, night, partner_engine, partner_mac, peers)
+    return fused_night_detail(cached_fused_view(cache, scope, night, partner_engine, partner_mac, peers))
+
+
+def fused_night_detail(view: FusedNightView) -> dict[str, Any]:
+    """The get_night_detail payload of one fused night."""
     fn = view.night
     ordered = [fn.samples[t] for t in sorted(fn.samples)]
     m = view.withings_score.get("metrics") or _derive_night_metrics(fn)

@@ -25,6 +25,9 @@
     }
   },
   "services": {
+    "get_nights": {
+      "service": "mdi:sleep"
+    },
     "send_command": {
       "service": "mdi:send"
     },

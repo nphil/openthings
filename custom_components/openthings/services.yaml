@@ -1,3 +1,36 @@
+get_nights:
+  name: Get Nights
+  description: >-
+    Return the stored nights of your sleep mats, corrected as on the card, for another app or a script.
+    Read only. The answer is described in docs/NIGHTS_SERVICE.md.
+  fields:
+    device_id:
+      name: Sleep Mat
+      description: One or more sleep mats. Without it, all of them.
+      selector:
+        device:
+          multiple: true
+          filter:
+            integration: openthings
+    since:
+      name: Since
+      description: Only nights that end at or after this time, in seconds since 1970 (UTC).
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 4102444800
+          mode: box
+    limit:
+      name: Nights per Mat
+      description: At most this many nights of each mat, the newest first.
+      default: 14
+      selector:
+        number:
+          min: 1
+          max: 50
+          mode: box
+
 send_command:
   name: Send Device Command
   description: Queue an X-Yow-Cmd command delivered on the device's next /once or /v2/session check-in.
