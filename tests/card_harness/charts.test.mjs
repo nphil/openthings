@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeCard, nightSeries, afibSummary, chartAxis, nearestSampleIndex, spotRecordingProblem, MAC_A } from "./harness.mjs";
+import { makeCard, nightSeries, afibSummary, chartAxis, nearestSampleIndex, MAC_A } from "./harness.mjs";
 
 const T0 = 1_800_000_000;
 
@@ -86,14 +86,4 @@ test("AFib marks are drawn on asleep minutes only", () => {
   const marks = [...svg.matchAll(/<rect x="([\d.]+)" y="186"[^>]*>/g)];
   assert.equal(marks.length, 1);
   assert.ok(Number(marks[0][1]) >= chartAxis(series.t).x(T0 + 5 * 60) - 0.1);
-});
-
-test("a spot is scored only from a real, recent, spread-out recording", () => {
-  const frames = (n, from, step) => Array.from({ length: n }, (_v, i) => ({ t: from + i * step }));
-  const start = 100_000;
-  assert.match(spotRecordingProblem([], start, start + 10_000), /nothing was scored/);
-  assert.match(spotRecordingProblem(frames(1, start, 0), start, start + 10_000), /nothing was scored/);
-  assert.match(spotRecordingProblem(frames(12, start, 40), start, start + 10_000), /stalled/); // all in the first half second
-  assert.match(spotRecordingProblem(frames(12, start, 200), start, start + 10_000), /stalled/); // stream died after 2 s
-  assert.equal(spotRecordingProblem(frames(48, start, 200), start, start + 10_000), "");
 });

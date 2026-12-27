@@ -68,7 +68,7 @@ typedef struct {
     int32_t snap_dp_norm;
     int16_t snap_p_forest;
     uint8_t snap_flags;
-    uint8_t nv_loaded;
+    uint8_t nv_loaded; /* 125: from 1 up to V125_REF_SEEN (presence_v111.h) while the mat is empty */
 
     /* v104 UDP & calibration runtime state. */
     uint32_t udp_pcb_ptr;
@@ -137,7 +137,10 @@ typedef struct {
     uint8_t rk_dirty;
     uint8_t rk_rep;
     uint8_t rk_tries; /* uploads of the outcome report tried so far */
-    uint8_t rk_pad;
+    union {
+        uint8_t rk_pad;
+        uint8_t cal_weight; /* 125: partner rule, weight in 0.25 mmHg under which it looks at someone in bed */
+    };
 #endif
 #ifdef YOW_V115
     /* v115: the Wi-Fi change sent over the encrypted check-in (admin_v112.h, v115 part). wf_buf holds the
@@ -153,7 +156,8 @@ typedef struct {
     uint8_t wf_tries;
     uint8_t wf_d0;
     uint8_t wf_d1;
-    uint8_t wf_pad[2];
+    uint8_t wf_pad[1];
+    uint8_t cal_ratio; /* 125: partner rule, heartbeat peak over movement (1/16) from which it is the partner; 0 = off */
     uint8_t wf_buf[100];
 #endif
 #ifdef YOW_V119
@@ -172,6 +176,9 @@ typedef struct {
     uint8_t radio_naps; /* 121: 1 = the chip accepted power save on this association; unused in 119 */
     uint32_t hc_stamp;
 #endif
+#if defined(HOST_TEST) && defined(YOW_V125) && !defined(YOW_V115)
+    uint8_t cal_weight, cal_ratio; /* the host simulation of 125 leaves out the admin code whose spare bytes hold them */
+#endif
 } yow_state_t;
 
 typedef struct {
@@ -180,7 +187,7 @@ typedef struct {
     uint16_t p_forest_enter;
     uint8_t exit_empty_ticks;
     uint8_t flags; /* bit0: cal_enabled, bit1: has_live_key, bit2: anchor_active */
-    uint16_t reserved;
+    uint16_t reserved; /* 125: cal_ratio | cal_weight << 8; 0 in every older build */
     int32_t cal_empty_p_dc;
     uint8_t live_key[16];
     uint32_t checksum;
@@ -195,7 +202,7 @@ _Static_assert(offsetof(yow_state_t, rk_key) == 192, "v112 fields follow the v11
 #elif defined(YOW_V112)
 _Static_assert(sizeof(yow_state_t) == 0xD8, "v112 uses the whole 216-byte slot");
 _Static_assert(offsetof(yow_state_t, rk_key) == 192, "v112 fields follow the v111 slot");
-#else
+#elif !(defined(HOST_TEST) && defined(YOW_V125))
 _Static_assert(sizeof(yow_state_t) <= 0xC0, "yow_state_t exceeds 192-byte slot");
 _Static_assert(sizeof(yow_state_t) == 0xC0, "v107 uses the whole 192-byte slot");
 #endif

@@ -196,7 +196,10 @@ extern void yow_v111_idle_track(int32_t p_dc, int16_t p_forest);
 extern void yow_v111_stay_begin(int32_t base_p, int32_t p_dc);
 extern void yow_v111_alive(int32_t p_dc);
 extern uint8_t yow_v111_stay_tick(int32_t p_dc, int16_t p_forest);
-#ifdef YOW_V124
+#ifdef YOW_V125
+extern uint8_t yow_v125_partner(const uint8_t *cb, int32_t p_dc);
+#endif
+#if defined(YOW_V124) && !defined(YOW_V125)
 #define V124_HOOK_FILE
 #include "presence_v111.h"
 #else
@@ -290,6 +293,20 @@ V101_FN int yow_presence_hook(
         }
     }
 
+#ifdef YOW_V125
+    /* What the mat feels is the partner: no heartbeat of its own counts, neither for getting in nor for staying. */
+    uint8_t partner = yow_v125_partner(cb, p_dc);
+    if (partner != 0u) {
+        p_forest = 0;
+        stock_falling = 0u; /* the stay ends by the count of quiet ticks, never at once */
+    }
+#define V125_SLEEPER (partner == 0u)
+#define V125_SCORE (*(const int16_t *)(cb + 0x306)) /* the score as the stock step left it */
+#else
+#define V125_SLEEPER 1
+#define V125_SCORE p_forest
+#endif
+
     if (st->fast_in_bed == 0) {
         if (st->boot_warmed == 0u) {
             st->enter_high_cnt = 0;
@@ -362,13 +379,13 @@ V101_FN int yow_presence_hook(
                 }
             }
 
-            if (stock_rising != 0u && (base_p <= 0 || delta_p >= 120 || dp_norm >= 300)) {
+            if (V125_SLEEPER && stock_rising != 0u && (base_p <= 0 || delta_p >= 120 || dp_norm >= 300)) {
                 enter = 1u;
             }
 
 #ifdef YOW_PRESENCE_V111
             if (ret != 0 && enter == 0) {
-                yow_v111_idle_track(p_dc, p_forest);
+                yow_v111_idle_track(p_dc, V125_SCORE);
             }
 #endif
             if (enter != 0) {
@@ -418,7 +435,7 @@ V101_FN int yow_presence_hook(
                 st->exit_ema = (uint16_t)((st->exit_ema + boost) >> 1);
 #ifdef YOW_PRESENCE_V111
                 yow_v111_alive(p_dc);
-            } else if (yow_v111_stay_tick(p_dc, p_forest) != 0u) {
+            } else if (V125_SLEEPER && yow_v111_stay_tick(p_dc, p_forest) != 0u) {
                 /* Weight on the mat, no heartbeat shown: in bed and awake. Nothing counts towards an exit. */
                 st->empty_ticks = 0;
                 st->dead_ticks = 0;
@@ -504,11 +521,19 @@ V101_FN int yow_presence_hook(
     st->snap_press = press_mmhg100;
     st->snap_p_dc = p_dc;
     st->snap_base_p = base_p;
+#ifdef YOW_V125
+    /* Live frame version 2: the stock step's movement signal (pft_mvt_dsp) and heartbeat peak (pft_hr_buffer_max),
+     * the two that best tell a sleeper from a partner felt through the mattress. Both change every 2 s. */
+    st->snap_delta_p = *(const int32_t *)(cb + 0x2e0);
+    uint32_t hr_peak = *(const uint32_t *)(cb + 0x2c0);
+    st->mic_rms_snap = (uint16_t)((hr_peak > 65535u) ? 65535u : hr_peak);
+#else
     st->snap_delta_p = delta_p;
+#endif
     st->snap_bcg_amp = bcg_amp;
     st->snap_hr2 = hr2;
     st->snap_dp_norm = dp_norm;
-    st->snap_p_forest = p_forest;
+    st->snap_p_forest = V125_SCORE;
     st->snap_flags = (uint8_t)(
         (st->fast_in_bed ? 1u : 0u)
         | (stock_now ? 2u : 0u)
@@ -739,7 +764,9 @@ V101_FN uint16_t yow_mic_block(int32_t *samples, int32_t count) {
         YOW_STATE->last_quiet_amp =
             (uint16_t)((3u * (uint32_t)YOW_STATE->last_quiet_amp + (uint32_t)amp) >> 2);
     }
+#ifndef YOW_V125
     YOW_STATE->mic_rms_snap = amp;
+#endif
 
     uint32_t peak = YOW_STATE->mic_peak_cur;
     for (int32_t i = 0; i < count; i++) {

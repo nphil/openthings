@@ -5,8 +5,9 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122, "123": 123, "124": 124}
-V124 = ("124",)  # 123 plus an exit rule that keeps someone lying on the edge of the mat (presence_v111.h, YOW_V124)
+VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122, "123": 123, "124": 124, "125": 125}
+V125 = ("125",)  # 124 plus the two presence signals a calibration needs in the live frame (YOW_V125)
+V124 = ("124", *V125)  # 123 plus an exit rule that keeps someone lying on the edge of the mat (presence_v111.h, YOW_V124)
 V123 = ("123", *V124)  # 122 plus live snoring clips (clip.c, YOW_V123)
 V122 = ("122", *V123)  # 121 plus the boot self-test hook (boot_v122.c)
 V121 = ("121", *V122)
@@ -159,12 +160,24 @@ HOLE_COMMANDS_V119 = HOLE_COMMANDS_V115 + (
 )
 
 
+# 125 needs room for the calibrated partner rule. Two more single-command regions of the same analysis
+# (shell_closure.py --check 296b4:298fc 25804:25a14 lists only the table entry): the console's `update` and `reset_ctx`.
+HOLES_V125 = HOLES_V119 + (
+    ("console_e", 0x296B4, 0x298FC, "4466ca8a1a1277312464abf85a833c70f4f81fbdd0d8019071d89c589f471e09"),
+    ("console_f", 0x25804, 0x25A14, "c3685f504bcf35b20c0ab734611d9e61698e13766511c2d637b0129ab81c0bec"),
+)
+HOLE_COMMANDS_V125 = HOLE_COMMANDS_V119 + (
+    ("console_e", 0x4364, 0x29865),
+    ("console_f", 0x4324, 0x25805),
+)
+
+
 def holes_for(variant):
-    return HOLES_V119 if variant in V119 else HOLES_V115 if variant in V115 else HOLES
+    return HOLES_V125 if variant in V125 else HOLES_V119 if variant in V119 else HOLES_V115 if variant in V115 else HOLES
 
 
 def hole_commands_for(variant):
-    return HOLE_COMMANDS_V119 if variant in V119 else HOLE_COMMANDS_V115 if variant in V115 else HOLE_COMMANDS
+    return HOLE_COMMANDS_V125 if variant in V125 else HOLE_COMMANDS_V119 if variant in V119 else HOLE_COMMANDS_V115 if variant in V115 else HOLE_COMMANDS
 
 
 STUB_BYTES = bytes.fromhex("00207047")  # movs r0,#0 ; bx lr  (handler stub: does nothing, returns 0)
@@ -175,7 +188,9 @@ CM_SYNC_HOOK_STOCK = "04f078fd"
 CLIP_HEAP_MARGIN = 4096  # free heap kept on top of the sync reserve when a clip block is allocated (see clip.c)
 PRESENCE_V111 = ("111", "112", "113", "114", *V115)  # weight-based presence exit
 PRESENCE_V111_SYMBOLS = ("yow_v111_idle_track", "yow_v111_alive", "yow_v111_stay_begin", "yow_v111_stay_tick", "yow_v111_stay_end", "yow_v111_no_pulse")
-V124_HOOK_FILE = ("yow_v111_stay_end", "yow_v111_no_pulse")  # 124 compiles these with the presence hook, not into a hole
+V124_HOOK_FILE = ("yow_v111_stay_end", "yow_v111_no_pulse")  # 124 compiles these with the presence hook, not into a hole; 125 has room there again
+# 125: the calibrated partner rule (presence_v111.h) and the calibration record (calib_nv.h), both linked into holes
+V125_SYMBOLS = ("yow_v125_partner", "v104_nv_load_if_needed", "v104_apply_pending_key", "v104_nv_flush_if_dirty")
 CLIP_SHIFTS = {"109": 8, "110": 5, **dict.fromkeys(PRESENCE_V111, 5)}  # right shift before ADPCM
 
 # v112: instant Bluetooth wake over UDP (op 6) and the re-key header, in admin_v112.h (linked into the holes with clip.c).

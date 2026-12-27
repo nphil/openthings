@@ -48,14 +48,33 @@
             headers: { "content-type": "application/json" },
             body: JSON.stringify(msg),
           });
-          if (!res.ok) throw new Error(await res.text());
+          if (!res.ok) {
+            const text = await res.text();
+            // Calibration refusals carry a code, like Home Assistant's websocket errors.
+            throw text.startsWith("{") ? JSON.parse(text) : new Error(text);
+          }
           return res.json();
         },
         callService: async () => ({}),
         fetchWithAuth: (url, init) => fetch(url, init),
         connection: {
+          // demoConnection.disconnected() in the console shows the "Connection lost" screen, .ready() ends it.
+          addEventListener: (type, fn) => ((window.demoConnection ||= {})[type] = fn),
+          removeEventListener: () => {},
           // ?live=waiting|unreachable|ok steers the made-up live view (see the serve.py docstring).
           subscribeMessage: async (cb, msg) => {
+            if (String(msg?.type).endsWith("calibration_session_subscribe")) {
+              let seen = "";
+              const push = async () => {
+                const state = await hass.callWS(msg);
+                const text = JSON.stringify(state);
+                if (text !== seen) cb({ event: "state", state: JSON.parse((seen = text)) });
+              };
+              push();
+              // calib_live: the server holds the real session, so poll it for changes.
+              const timer = params.get("scenario") === "calib_live" ? setInterval(push, 300) : null;
+              return () => clearInterval(timer);
+            }
             const mode = params.get("live");
             if (!mode || !String(msg?.type).endsWith("subscribe_calibration")) return () => {};
             const timers = [];
@@ -112,7 +131,11 @@
         return null;
       };
       const scenario = params.get("scenario");
-      if (scenario) {
+      // ?scenario=calib_* opens "Calibrate this bed" on one screen.
+      if (scenario?.startsWith("calib_")) {
+        await waitFor(() => card._data);
+        card._openCalibration();
+      } else if (scenario) {
         await waitFor(() => card.shadowRoot?.querySelector("openthings-onboarding-wizard"));
         card._openWizard();
         if (!params.get("manual") && !["find", "find_none", "fw_missing"].includes(scenario)) {

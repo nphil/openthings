@@ -711,3 +711,11 @@ CLIP_FN void yow_clip_idle(void) {
 #ifdef YOW_PRESENCE_V111
 #include "presence_v111.h"
 #endif
+
+#ifdef YOW_V125
+#define NV_FN CLIP_FN
+#ifndef DMB
+#define DMB() __asm__ volatile("dmb" ::: "memory")
+#endif
+#include "calib_nv.h"
+#endif

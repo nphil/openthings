@@ -1,14 +1,20 @@
-"""Authenticated SipHash-2-4 UDP protocol codec and placement physics helpers."""
+"""Authenticated SipHash-2-4 UDP protocol codec for the mat's live stream and calibration."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import struct
-from statistics import median
 from typing import Any
 
-from .const import normalize_mac
+from .const import (
+    DP_ENTER_MAX,
+    DP_ENTER_MAX_PARTNER,
+    DP_ENTER_MIN,
+    PARTNER_RULE_MIN_FIRMWARE,
+    firmware_at_least,
+    normalize_mac,
+)
 
 CTRL_MAGIC = b"OTL1"
 TELEM_MAGIC = b"OTT1"
@@ -116,6 +122,18 @@ def rekey_proof(live_key: bytes, ts: int, kl_secret: str) -> str:
     return (stamp + key + struct.pack("<Q", tag)).hex()
 
 
+def clamp_dp_enter(value: int, firmware: int | None) -> int:
+    """The entry limit (0.01 mmHg) a mat accepts; 0 leaves the mat's own.
+
+    Firmware 125 and newer takes up to 30 mmHg (above 8 mmHg it is only the partner
+    rule's entry limit), older firmware up to 8 mmHg.
+    """
+    if value <= 0:
+        return 0
+    top = DP_ENTER_MAX_PARTNER if firmware_at_least(firmware, PARTNER_RULE_MIN_FIRMWARE) else DP_ENTER_MAX
+    return max(DP_ENTER_MIN, min(top, int(value)))
+
+
 def encode_control_packet(
     key: bytes,
     *,
@@ -129,8 +147,14 @@ def encode_control_packet(
     exit_empty_ticks: int = 0,
     calib_flags: int = 0,
     reply_port: int = 0,
+    ratio: int = 0,
+    weight: int = 0,
 ) -> bytes:
-    """Encode signed 36-byte OTL1 control packet for WSM02 v104."""
+    """Encode signed 36-byte OTL1 control packet for WSM02 v104.
+
+    ``ratio`` and ``weight`` (0.25 mmHg units) are the partner rule's limits (firmware 125+),
+    sent with ``OP_SET_CALIB``; older firmware ignores those two bytes.
+    """
     header = struct.pack(
         CTRL_FMT,
         CTRL_MAGIC,
@@ -144,14 +168,21 @@ def encode_control_packet(
         max(0, min(255, int(exit_empty_ticks))),
         int(calib_flags) & 0xFF,
         max(0, min(65535, int(reply_port))),
-        b"\x00" * 8,
+        bytes((max(0, min(255, int(ratio))), max(0, min(255, int(weight))))) + b"\x00" * 6,
     )
     tag = siphash24(key, header)
     return header + struct.pack("<Q", tag)
 
 
 def decode_telemetry_packet(payload: bytes, key: bytes) -> dict[str, Any] | None:
-    """Verify SipHash-2-4 tag and decode 64-byte OTT1 telemetry frame."""
+    """Verify SipHash-2-4 tag and decode 64-byte OTT1 telemetry frame.
+
+    Version 2 (firmware 125+) reuses three slots: ``delta_p`` carries the stock movement
+    value, ``mic_rms`` the heart peak, and ``base_p`` the empty level (low 16 bits) plus
+    the partner limits the mat holds (``ratio | weight << 8``, high 16 bits). The weight
+    difference is then ``p_dc - base_p``. ``nv_dirty`` stays set until the settings are
+    written to flash.
+    """
     if len(payload) < 64 or len(key) != 16 or payload[:4] != TELEM_MAGIC:
         return None
     fields = struct.unpack_from(TELEM_FMT, payload, 0)
@@ -184,6 +215,19 @@ def decode_telemetry_packet(payload: bytes, key: bytes) -> dict[str, Any] | None
         _tag,
     ) = fields
 
+    extra: dict[str, Any] = {}
+    if version >= 2:
+        raw_base = base_p & 0xFFFFFFFF
+        extra = {
+            "movement": int(delta_p),
+            "hr_peak": int(mic_rms),
+            "partner_ratio": (raw_base >> 16) & 0xFF,
+            "partner_weight": (raw_base >> 24) & 0xFF,
+        }
+        base_p = raw_base & 0xFFFF
+        delta_p = p_dc - base_p if base_p > 0 else 0
+        mic_rms = 0
+
     return {
         "version": int(version),
         "in_bed": bool(flags & 0x01),
@@ -215,113 +259,5 @@ def decode_telemetry_packet(payload: bytes, key: bytes) -> dict[str, Any] | None
         "dp_enter_min_mmhg": round(dp_enter_min / 100.0, 1) if dp_enter_min > 0 else None,
         "p_forest_enter": int(p_forest_enter),
         "echo_seq": int(echo_seq),
-    }
-
-
-# A recording that caught fewer live frames than this says nothing about the spot.
-MIN_SPOT_SAMPLES = 5
-
-
-def compute_spot_recommendation(
-    empty_mmhg: float | None,
-    occ_samples: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Compute material/Z-height-agnostic placement score and calibrated thresholds."""
-    if len(occ_samples) < MIN_SPOT_SAMPLES:
-        raise ValueError(
-            f"At least {MIN_SPOT_SAMPLES} live samples are needed to score a spot "
-            f"(got {len(occ_samples)})"
-        )
-
-    occ_press = [float(s["press_mmhg"]) for s in occ_samples if s.get("press_mmhg") is not None]
-    if not occ_press:
-        raise ValueError("Occupied samples are missing press_mmhg")
-    occ_med = float(median(occ_press))
-
-    if empty_mmhg is not None:
-        delta_med = max(0.0, occ_med - float(empty_mmhg))
-    else:
-        deltas = [float(s["delta_mmhg"]) for s in occ_samples if s.get("delta_mmhg") is not None]
-        delta_med = max(0.0, float(median(deltas))) if deltas else 0.0
-
-    bcgs = sorted(max(0.0, float(s.get("bcg_amp") or 0.0)) for s in occ_samples)
-    bcg_p75 = bcgs[min(len(bcgs) - 1, int(0.75 * len(bcgs)))]
-    mls = [max(0.0, min(100.0, float(s.get("ml_pct") or 0.0))) for s in occ_samples]
-    ml_peak = max(mls) if mls else 0.0
-
-    # Headroom: only penalize near sensor saturation (> 85 mmHg), never low empty preload.
-    if occ_med <= 85.0:
-        headroom_pts = 25.0
-    elif occ_med <= 100.0:
-        headroom_pts = max(5.0, 25.0 - (occ_med - 85.0) * 1.25)
-    else:
-        headroom_pts = max(0.0, 5.0 - (occ_med - 100.0) * 0.5)
-
-    # Dynamic weight contrast across sleeper's mattress + Z-height stack.
-    if delta_med >= 10.0:
-        contrast_pts = 35.0
-    elif delta_med >= 4.0:
-        contrast_pts = 26.0 + (delta_med - 4.0) * (9.0 / 6.0)
-    elif delta_med >= 2.0:
-        contrast_pts = 16.0 + (delta_med - 2.0) * 5.0
-    else:
-        contrast_pts = max(0.0, delta_med * 8.0)
-
-    # Cardiorespiratory BCG coupling through the mattress stack.
-    if bcg_p75 >= 220.0:
-        bcg_pts = 25.0
-    elif bcg_p75 >= 140.0:
-        bcg_pts = 18.0 + (bcg_p75 - 140.0) * (7.0 / 80.0)
-    elif bcg_p75 >= 80.0:
-        bcg_pts = 10.0 + (bcg_p75 - 80.0) * (8.0 / 60.0)
-    else:
-        bcg_pts = max(0.0, bcg_p75 * (10.0 / 80.0))
-
-    ml_pts = 15.0 * min(1.0, ml_peak / 75.0)
-    score = max(0, min(100, round(headroom_pts + contrast_pts + bcg_pts + ml_pts)))
-
-    rec_dp = round(max(1.5, min(7.0, 0.35 * delta_med)), 1)
-    if delta_med < 2.2:
-        rec_pf = 520
-        profile_label = "Plush / Deep Attenuation"
-    elif delta_med < 8.0:
-        rec_pf = 580
-        profile_label = "Balanced Coupling"
-    elif delta_med < 18.0:
-        rec_pf = 620
-        profile_label = "Responsive Layer"
-    else:
-        rec_pf = 660
-        profile_label = "Direct / High Contrast"
-
-    if occ_med > 95.0:
-        coaching = (
-            "Peak pressure is near the sensor ceiling; check for a slat edge, hinge pinch, or tight crease."
-        )
-    elif delta_med < 2.2 or bcg_p75 < 100.0:
-        coaching = (
-            "Signal is heavily damped here; center under chest or try moving closer to the top layer for stronger breathing and BCG contrast."
-        )
-    elif score >= 80:
-        coaching = (
-            "Strong weight contrast, clean breathing wave, and clear BCG coupling at this depth."
-        )
-    else:
-        coaching = (
-            "Readable signal with moderate damping; saved calibration adjusts entry sensitivity to match this spot."
-        )
-
-    return {
-        "score": score,
-        "empty_mmhg": round(float(empty_mmhg), 2) if empty_mmhg is not None else None,
-        "occupied_mmhg": round(occ_med, 2),
-        "delta_mmhg": round(delta_med, 2),
-        "headroom_mmhg": round(max(0.0, 110.0 - occ_med), 1),
-        "bcg_p75": round(bcg_p75),
-        "ml_peak": round(ml_peak),
-        "recommended_dp_enter_min_mmhg": rec_dp,
-        "recommended_p_forest_enter": rec_pf,
-        "recommended_exit_empty_ticks": 15,
-        "profile_label": profile_label,
-        "coaching": coaching,
+        **extra,
     }

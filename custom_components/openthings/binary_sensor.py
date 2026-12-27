@@ -173,8 +173,12 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
         devs = [d for d in (self.hub.devices.get(m) for m in macs) if d is not None]
         if len(devs) != len(macs):
             return False
+        now = time.time()
+        # A mat held for a calibration is never stale.
         return shared_bed_available(
-            [(d.last_seen, bool(d.engine.in_bed)) for d in devs], len(macs), time.time()
+            [(now if self.hub.presence_held(d.mac) else d.last_seen, bool(d.engine.in_bed)) for d in devs],
+            len(macs),
+            now,
         )
 
     @property
@@ -198,7 +202,7 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
                 if m in self.hub.devices
             ]
         else:
-            states = [bool(self.hub.devices[m].engine.occupied) for m in macs if m in self.hub.devices]
+            states = [self.hub.presence_occupied(m) for m in macs if m in self.hub.devices]
         return shared_bed_in_bed(self._mode, states)
 
     @callback

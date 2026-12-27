@@ -62,6 +62,7 @@ from .const import (
     normalize_person_entity_id,
     slugify_bed_id,
 )
+from .calibration_session import PARTS, PLACEMENTS, CalibrationError
 from .debug_streams import SECTION_NAMES
 from .hub import OVERVIEW_RECENT_NIGHTS
 from .presence import mat_freshness
@@ -1618,7 +1619,6 @@ async def ws_subscribe_calibration(
                 "save_profile",
                 "reset_defaults",
                 "set_rate",
-                "evaluate_spot",
                 "rearm_http",
                 "ping",
             ]
@@ -1631,14 +1631,6 @@ async def ws_subscribe_calibration(
             vol.Coerce(int), vol.Range(min=0, max=30)
         ),
         vol.Optional("cal_enabled", default=True): bool,
-        vol.Optional("spot_label"): str,
-        vol.Optional("fit_grade"): str,
-        vol.Optional("empty_mmhg"): vol.Any(None, vol.Coerce(float)),
-        vol.Optional("occupied_mmhg"): vol.Any(None, vol.Coerce(float)),
-        vol.Optional("delta_mmhg"): vol.Any(None, vol.Coerce(float)),
-        vol.Optional("bcg_amp"): vol.Any(None, vol.Coerce(float)),
-        vol.Optional("ml_pct"): vol.Any(None, vol.Coerce(float)),
-        vol.Optional("samples"): list,
     }
 )
 @websocket_api.async_response
@@ -1677,6 +1669,114 @@ async def ws_calibration_command(
             str(res.get("error") or "calibration_failed"),
             f"Calibration command {action} failed ({res.get('error') or 'unknown'})",
         )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/calibration_session_start",
+        vol.Required("part"): vol.In(PARTS),
+        vol.Required("mac"): str,
+        vol.Required("placement"): vol.In(PLACEMENTS),
+    }
+)
+@callback
+def ws_calibration_session_start(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start the guided bed calibration on the bed of one mat."""
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    try:
+        state = hub.bed_calibration.start(msg["part"], normalize_mac(msg["mac"]), msg["placement"])
+    except CalibrationError as err:
+        connection.send_error(msg["id"], err.code, str(err))
+        return
+    connection.send_result(msg["id"], state)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/calibration_session_subscribe",
+        vol.Optional("mac"): str,
+    }
+)
+@callback
+def ws_calibration_session_subscribe(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Send the calibration state now and at every change."""
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    msg_id = msg["id"]
+    live: set[Callable[[str], None]] = hass.data.setdefault(LIVE_SUBS_KEY, set())
+    connection.send_result(msg_id)
+
+    @callback
+    def _on_state(state: dict[str, Any]) -> None:
+        connection.send_message(websocket_api.event_message(msg_id, {"event": "state", "state": state}))
+
+    unsubscribe = hub.bed_calibration.subscribe(
+        _on_state, normalize_mac(msg["mac"]) if msg.get("mac") else None
+    )
+
+    def _unsub() -> None:
+        unsubscribe()
+        live.discard(_end)
+
+    def _end(reason: str) -> None:
+        if connection.subscriptions.pop(msg_id, None) is None:
+            return
+        _unsub()
+        connection.send_message(websocket_api.event_message(msg_id, {"event": "ended", "reason": reason}))
+
+    connection.subscriptions[msg_id] = _unsub
+    live.add(_end)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/calibration_session_action",
+        vol.Required("action"): vol.In(["begin", "redo", "skip", "cancel", "apply", "discard", "finish", "reset"]),
+        vol.Optional("mac"): str,
+        vol.Optional("session_id"): str,
+        vol.Optional("rev"): int,
+        vol.Optional("value"): vol.In(["out", "stay"]),
+    }
+)
+@websocket_api.async_response
+async def ws_calibration_session_action(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """A button of the calibration screens."""
+    hub, _ = _get_hub_and_entry(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_ready", "OpenThings hub is not running")
+        return
+    try:
+        state = await hub.bed_calibration.action(
+            msg["action"],
+            normalize_mac(msg["mac"]) if msg.get("mac") else None,
+            session_id=msg.get("session_id"),
+            rev=msg.get("rev"),
+            value=msg.get("value"),
+        )
+    except CalibrationError as err:
+        connection.send_error(msg["id"], err.code, str(err))
+        return
+    connection.send_result(msg["id"], state)
 
 
 @websocket_api.require_admin
@@ -1772,6 +1872,9 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_remove_withings_entry,
         ws_subscribe_calibration,
         ws_calibration_command,
+        ws_calibration_session_start,
+        ws_calibration_session_subscribe,
+        ws_calibration_session_action,
         ws_record_live_stream,
     ):
         websocket_api.async_register_command(hass, cmd)

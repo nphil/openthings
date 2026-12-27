@@ -20,7 +20,6 @@ from custom_components.openthings.calibration import (
     OP_STOP,
     TELEM_FMT,
     TELEM_MAGIC,
-    compute_spot_recommendation,
     decode_telemetry_packet,
     derive_live_key,
     encode_control_packet,
@@ -178,7 +177,7 @@ class _MockMatUdpServer(asyncio.DatagramProtocol):
         self.transport.sendto(pkt, self.reply_target)
 
 
-def test_siphash_vectors_codec_and_spot_physics() -> None:
+def test_siphash_vectors_and_codec() -> None:
     ref_key = bytes(range(16))
     assert siphash24(ref_key, b"") == 0x726FDB47DD0E0E31
     assert siphash24(ref_key, bytes(range(15))) == 0xA129CA6149BE45E5
@@ -215,32 +214,6 @@ def test_siphash_vectors_codec_and_spot_physics() -> None:
     assert decode_telemetry_packet(bad_tag, live_key) is None
     assert decode_telemetry_packet(pkt, b"\x00" * 16) is None
     assert decode_telemetry_packet(pkt[:63], live_key) is None
-
-    # Spot recommendation adapts to mattress attenuation without material presets
-    plush = compute_spot_recommendation(
-        22.0,
-        [{"press_mmhg": 24.0, "bcg_amp": 115, "ml_pct": 55} for _ in range(5)],
-    )
-    assert plush["recommended_dp_enter_min_mmhg"] <= 1.6
-    assert plush["recommended_p_forest_enter"] == 520
-
-    balanced = compute_spot_recommendation(
-        34.0,
-        [{"press_mmhg": 43.0, "bcg_amp": 240, "ml_pct": 90} for _ in range(5)],
-    )
-    assert balanced["score"] >= 85
-    assert balanced["headroom_mmhg"] == 67.0
-
-    pinched = compute_spot_recommendation(
-        40.0,
-        [{"press_mmhg": 103.5, "bcg_amp": 95, "ml_pct": 50} for _ in range(5)],
-    )
-    assert "ceiling" in pinched["coaching"]
-
-    # A silent stream (no, or a single, frame) is never scored.
-    for few in (0, 1, 4):
-        with pytest.raises(ValueError):
-            compute_spot_recommendation(34.0, [{"press_mmhg": 43.0, "bcg_amp": 240, "ml_pct": 90}] * few)
 
 
 def test_udp_live_stream_acks_and_zero_recorder_pollution(tmp_path: Path, monkeypatch: Any) -> None:
@@ -321,7 +294,6 @@ def test_udp_live_stream_acks_and_zero_recorder_pollution(tmp_path: Path, monkey
                     "p_forest_enter": 560,
                     "exit_empty_ticks": 18,
                     "cal_enabled": True,
-                    "spot_label": "Spot 1",
                 },
             )
             assert res_save["ok"] is True
@@ -430,38 +402,6 @@ def test_session_headers_and_websocket_calibration_commands(tmp_path: Path) -> N
                 {"id": 1, "type": f"{DOMAIN}/calibration_command", "mac": TEST_MAC, "action": "capture_baseline"},
             )
             assert ws_msgs[-1] == ("error", "firmware_upgrade_required")
-
-            # Spot evaluator works offline/before live stream
-            await cmd_fn(
-                hass,
-                conn,
-                {
-                    "id": 2,
-                    "type": f"{DOMAIN}/calibration_command",
-                    "mac": TEST_MAC,
-                    "action": "evaluate_spot",
-                    "empty_mmhg": 33.0,
-                    "samples": [{"press_mmhg": 42.0, "bcg_amp": 210, "ml_pct": 88}] * 6,
-                },
-            )
-            assert ws_msgs[-1][0] == "result"
-            assert ws_msgs[-1][1]["recommendation"]["score"] >= 80
-
-            # One frame is not a recording: the hub answers with a refusal, not a score
-            await cmd_fn(
-                hass,
-                conn,
-                {
-                    "id": 3,
-                    "type": f"{DOMAIN}/calibration_command",
-                    "mac": TEST_MAC,
-                    "action": "evaluate_spot",
-                    "empty_mmhg": 33.0,
-                    "samples": [{"press_mmhg": 42.0, "bcg_amp": 210, "ml_pct": 88}],
-                },
-            )
-            assert ws_msgs[-1][0] == "error" or ws_msgs[-1][1].get("ok") is False
-            assert "recommendation" not in (ws_msgs[-1][1] if isinstance(ws_msgs[-1][1], dict) else {})
 
             # Active subscription triggers X-Yow-Cmd: live + X-Yow-Live-Key/Target on /session
             dev.firmware_version = 104

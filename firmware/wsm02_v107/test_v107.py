@@ -46,6 +46,7 @@ PINNED_IMAGES = {
     "122": "5aeb0378e42e26f4bdbab8f075df31865191221212de9b9ee8ffce962b0a2f90",
     "123": "83b2849593f1fc9d83081b0053e6030c105da6017983349a2b8b69bc0521d494",
     "124": "0a29157831303f77a4f0fb5817b1a3a9163592652ef381219f0216e8dc02e937",
+    "125": "56cb8ac6a8baa3edc13f7827d2a41145b82d738797780e4de2e746b369bb40a3",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -1801,6 +1802,301 @@ class PresenceExit124(PresenceExit111):
             self.assertLessEqual(self.play(300, scores), 60, scores)
 
 
+class PresenceExit125(PresenceExit124):
+    """125 with the partner rule off behaves like 124 (every test above); with limits from a calibration it tells the
+    partner felt through the mattress from the sleeper. The minutes are the ones real mats stored."""
+
+    RATIO, WEIGHT, ENTRY = 16, 56, 1500  # peak over movement 1.0, 14 mmHg left in bed, 15 mmHg to get in
+    # (weight in 0.01 mmHg, score, heartbeat peak, movement), one a minute
+    LEFT_WITH_PARTNER = (  # its sleeper is up, the partner lies close
+        (500, 364, 672, 1089), (510, 684, 1032, 881), (510, 684, 1488, 796), (520, 684, 1784, 797), (520, 684, 1574, 747),
+        (520, 364, 1395, 721), (520, 364, 1239, 446),
+    )
+    PARTNER_GETS_IN = (  # nobody on it for 65 minutes
+        (950, 978, 57, 11290), (860, 1021, 687, 4455), (860, 1021, 1576, 4713), (740, 1021, 1192, 2227),
+        (730, 1021, 1299, 2279), (730, 1021, 970, 2767), (730, 1021, 1236, 1527), (720, 1021, 1104, 1275),
+    )
+    ON_THE_EDGE = (  # awake, little weight, still in bed
+        (480, 102, 180, 6143), (490, 119, 141, 5736), (450, 147, 564, 2867), (450, 147, 657, 2695), (460, 147, 314, 3866),
+        (450, 147, 499, 1558), (240, 193, 523, 952), (240, 313, 431, 1062), (240, 205, 658, 971), (240, 61, 649, 935),
+        (240, 205, 812, 992),
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for p in Path(cls.new_dir).iterdir():
+            p.unlink(missing_ok=True)
+        Path(cls.new_dir).rmdir()
+        cls.new_dir, cls.new = B.compile_host_sim(("-DYOW_PRESENCE_V111", "-DYOW_V124", "-DYOW_V125"))
+
+    def empty_bed(self, calibrated=True):
+        self.start(self.new)
+        self.new.sim_set_signals(0, 0)
+        self.learn_empty(260)  # the rule starts once the mat has been empty for 8.5 minutes
+        if calibrated:
+            self.new.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+
+    def minutes(self, rows):
+        """Ticks until out of bed over stored minutes of 30 ticks (None: never)."""
+        done = 0
+        for load, score, peak, movement in rows:
+            self.new.sim_set_signals(peak, movement)
+            left = self.ticks(self.EMPTY + load, score, 30)
+            if left is not None:
+                return done + left
+            done += 30
+        return None
+
+    def asleep_in_bed(self, calibrated=True):
+        self.empty_bed(calibrated)
+        self.new.sim_set_signals(420, 6200)
+        self.lie_down()
+
+    def test_getting_up_is_noticed_while_the_partner_lies_close(self):
+        self.asleep_in_bed(calibrated=False)
+        self.assertIsNone(self.minutes(self.LEFT_WITH_PARTNER), "control: without limits the partner holds the stay")
+        self.asleep_in_bed()
+        left = self.minutes(self.LEFT_WITH_PARTNER)
+        self.assertIsNotNone(left)
+        self.assertLessEqual(left, 30 + 16, "within 32 s of the signals settling")
+        # the partner turns over: the mat must not report its sleeper back
+        for load, score, peak, movement in ((520, 1021, 300, 8000), (610, 1021, 200, 11000), (520, 684, 1800, 400)) * 5:
+            self.new.sim_set_signals(peak, movement)
+            self.assertEqual(self.idle(self.EMPTY + load, score, 30), 0)
+
+    def test_the_partner_getting_in_does_not_report_this_side(self):
+        self.empty_bed(calibrated=False)
+        self.new.sim_set_signals(*self.PARTNER_GETS_IN[0][2:])
+        self.assertEqual(self.idle(self.EMPTY + 950, 978, 30), 1, "control")
+        self.empty_bed()
+        for load, score, peak, movement in self.PARTNER_GETS_IN * 8:
+            self.new.sim_set_signals(peak, movement)
+            for stock in (0, 1, 1):  # the stock presence rising is no way round the limit either
+                self.assertEqual(self.idle(self.EMPTY + load, score, 10, stock), 0)
+        self.new.sim_set_signals(300, 9000)
+        entered = next(i for i in range(10) if self.new.sim_step(self.EMPTY + 4500, 1, 900, 0))
+        self.assertLessEqual(entered, 4, "its own sleeper is seen as fast as before")
+        self.assertEqual(self.new.sim_get_stay_ref(), self.EMPTY, "the partner's weight was not taken for the empty level")
+
+    def test_the_edge_and_sitting_up_stay_in_bed_with_the_rule_on(self):
+        self.asleep_in_bed()
+        self.assertIsNone(self.minutes(self.ON_THE_EDGE))
+        self.asleep_in_bed()
+        self.assertIsNone(self.minutes(((1600, 100, 200, 7000), (1300, 90, 241, 6801), (2000, 100, 126, 9302)) * 10))
+
+    def test_an_empty_bed_ends_the_stay_as_fast_as_before(self):
+        for calibrated in (False, True):
+            self.asleep_in_bed(calibrated)
+            self.new.sim_set_signals(0, 0)
+            self.assertLessEqual(self.ticks(self.EMPTY, 0, 40), 16, calibrated)
+
+    def test_the_limits_do_nothing_until_calibration_is_switched_on(self):
+        for flags in (0, 1):  # the same signed packet without and with the enable bit
+            self.empty_bed(calibrated=False)
+            self.with_key()
+            self.control(4, 300, self.ENTRY, (self.RATIO, self.WEIGHT), flags)
+            self.new.sim_set_signals(420, 6200)
+            self.lie_down()
+            left = self.minutes(self.LEFT_WITH_PARTNER)
+            self.assertEqual(left is not None, bool(flags))
+
+    def test_a_restart_with_someone_in_bed_never_locks_them_out(self):
+        # the first quiet moment after the restart teaches the mat their weight as the empty level
+        self.start(self.new)
+        self.new.sim_step(self.EMPTY + self.LIE, 1, 100, 0)
+        self.new.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+        self.idle(self.EMPTY + self.LIE, 100, 60)
+        self.assertEqual(self.new.sim_get_idle_ref(), self.EMPTY + self.LIE)
+        self.new.sim_set_signals(420, 6200)
+        self.assertEqual(self.idle(self.EMPTY + self.LIE, 900, 10), 1)
+        self.new.sim_set_signals(1500, 900)  # a deep sleeper whose signals look like a partner's
+        self.assertIsNone(self.ticks(self.EMPTY + self.LIE, 900, 600))
+        # half a minute without a score ends that stay (the weight counts as empty); it must not close the door
+        self.assertIsNotNone(self.ticks(self.EMPTY + self.LIE, 0, 40))
+        self.assertEqual(self.idle(self.EMPTY + self.LIE, 900, 10), 1, "back at once")
+        self.new.sim_set_signals(0, 0)
+        self.assertLessEqual(self.ticks(self.EMPTY, 0, 40), 16)
+        self.idle(self.EMPTY, 0, 60)
+        self.assertLess(self.new.sim_get_idle_ref(), self.EMPTY + 10, "the real empty level from here on")
+        self.idle(self.EMPTY, 0, 200)
+        self.new.sim_set_signals(1299, 2279)
+        self.assertEqual(self.idle(self.EMPTY + 730, 1021, 300), 0, "and the rule works")
+
+    def test_a_restart_while_sitting_and_then_lying_down_never_locks_anyone_out(self):
+        self.start(self.new)
+        self.new.sim_step(self.EMPTY + 2700, 1, 100, 0)
+        self.new.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+        for score in (100, 20, 60, 20) * 200:  # 27 minutes of sitting: quiet moments, but never 8.5 minutes in a row
+            self.idle(self.EMPTY + 2700, score, 1)
+        self.new.sim_set_signals(420, 6200)
+        self.assertEqual(self.idle(self.EMPTY + 4200, 900, 10), 1)
+        self.new.sim_set_signals(1500, 900)
+        self.assertIsNone(self.ticks(self.EMPTY + self.LIE, 900, 1200))
+
+    def test_the_wait_for_an_empty_bed(self):
+        for quiet, disturbed, works in ((240, None, False), (256, None, True), (256, (0, 60), False), (256, (900, 0), False)):
+            self.start(self.new)
+            self.new.sim_set_signals(0, 0)
+            self.new.sim_step(self.EMPTY, 1, 0, 0)
+            self.new.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+            self.idle(self.EMPTY, 0, quiet // 2)
+            if disturbed:
+                self.idle(self.EMPTY + disturbed[0], disturbed[1], 1)
+            self.idle(self.EMPTY, 0, quiet - quiet // 2)
+            self.new.sim_set_signals(1299, 2279)
+            self.assertEqual(self.idle(self.EMPTY + 730, 1021, 10) == 0, works, (quiet, disturbed))
+
+    def test_quiet_spells_around_a_stay_do_not_add_up(self):
+        def begin():
+            self.start(self.new)
+            self.new.sim_set_signals(0, 0)
+            self.new.sim_step(self.EMPTY, 1, 0, 0)
+            self.new.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+
+        def rule_works():
+            self.new.sim_set_signals(1299, 2279)
+            return self.idle(self.EMPTY + 730, 1021, 10) == 0
+
+        begin()
+        self.idle(self.EMPTY, 0, 130)
+        self.assertEqual(self.idle(self.EMPTY + 300, 0, 1, stock=1), 1, "the stock presence rises: in bed without a score")
+        self.assertIsNotNone(self.ticks(self.EMPTY, 0, 60))
+        self.idle(self.EMPTY, 0, 130)
+        self.assertFalse(rule_works())
+        begin()
+        self.idle(self.EMPTY, 0, 130)
+        self.idle(-5, 0, 1)  # one reading the mat cannot use
+        self.idle(self.EMPTY, 0, 130)
+        self.assertFalse(rule_works())
+        begin()
+        self.idle(self.EMPTY, 0, 260)
+        self.new.sim_set_signals(420, 6200)
+        self.lie_down()  # asserts that this side is reported in bed
+        self.new.sim_set_signals(0, 0)
+        self.assertIsNotNone(self.ticks(self.EMPTY, 0, 60))
+        self.assertTrue(rule_works(), "once proven it stays proven")
+
+    def test_sitting_still_on_the_bed_does_not_become_the_empty_level(self):
+        self.empty_bed()
+        self.new.sim_set_signals(100, 5000)
+        self.idle(self.EMPTY + 2700, 60, 200)  # nearly 7 minutes on the bed with no heartbeat felt
+        self.new.sim_set_signals(420, 6200)
+        self.assertEqual(self.idle(self.EMPTY + self.LIE, 900, 10), 1)
+
+    def test_a_pump_up_is_followed_as_before_unless_the_rule_works(self):
+        levels = {}
+        for enabled in (0, 1):
+            self.empty_bed()
+            self.new.sim_set_cal_enabled(enabled)
+            self.idle(self.EMPTY + 1800, 0, 90)
+            levels[enabled] = self.new.sim_get_idle_ref()
+        self.assertGreater(levels[0], self.EMPTY + 1700)
+        self.assertEqual(levels[1], self.EMPTY)
+        self.idle(self.EMPTY + 1800, 0, 250)
+        self.assertGreater(self.new.sim_get_idle_ref(), self.EMPTY + 1700, "later, but it is followed")
+
+    def test_settings_count_as_saved_only_when_they_are(self):
+        self.empty_bed(calibrated=False)
+        self.with_key()
+        self.new.sim_flush_nv()
+        limits = (self.RATIO, self.WEIGHT)
+        self.assertEqual(self.control(4, 400, self.ENTRY, limits, 1)[5] & 0x10, 0x10)
+        self.new.sim_db_write(1, 0)
+        self.new.sim_flush_nv()
+        self.assertEqual((self.new.sim_dirty_during_write() != 0, self.new.sim_nv_dirty()), (True, 1), "refused: tried again")
+        self.new.sim_db_write(0, 20)  # new settings arrive while the old ones are being written
+        self.new.sim_flush_nv()
+        self.assertEqual((self.new.sim_stored_entry(), self.new.sim_nv_dirty()), (self.ENTRY, 1))
+        self.new.sim_flush_nv()
+        self.assertEqual((self.new.sim_stored_entry(), self.new.sim_nv_dirty()), (2000, 0))
+        self.assertEqual(self.control(1, 401)[5] & 0x10, 0)
+
+    def test_a_sleeper_who_rolls_over_is_held_like_before(self):
+        # little weight for ten ticks with signals of their own, then a quiet spell
+        for calibrated in (False, True):
+            self.asleep_in_bed(calibrated)
+            self.new.sim_set_signals(200, 7000)
+            self.assertIsNone(self.ticks(self.EMPTY + 700, 720, 10))
+            self.assertIsNone(self.ticks(self.EMPTY + 700, 20, 60), calibrated)
+
+    def test_the_stock_exit_never_ends_a_stay_at_once(self):
+        self.empty_bed()
+        self.new.sim_set_dc_range(0, self.EMPTY - 10, self.DC_MAX)
+        self.new.sim_set_signals(420, 6200)
+        self.lie_down(stock=1)
+        self.new.sim_set_signals(1032, 881)
+        self.assertEqual(self.new.sim_step(self.EMPTY + 150, 1, 147, 0), 1)
+        self.assertIsNone(self.ticks(self.EMPTY + 150, 147, 10))
+
+    def test_a_partner_who_moves_first_cannot_hide_the_exit_for_good(self):
+        self.asleep_in_bed()
+        self.minutes(self.PARTNER_GETS_IN)
+        left = self.minutes(self.LEFT_WITH_PARTNER)
+        self.assertEqual(self.new.sim_step(self.EMPTY + 520, 1, 364, 0), 0, left)
+
+    def test_both_signals_silent_is_not_a_partner(self):
+        self.asleep_in_bed()
+        self.new.sim_set_signals(0, 0)
+        self.assertIsNone(self.ticks(self.EMPTY + 600, 720, 100))
+
+    # ---- live frame and settings ------------------------------------------
+    def control(self, op, seq, entry=0, limits=(0, 0), flags=0):
+        hdr = struct.pack("<4sBBBBIHHBBHBB6s", b"OTL1", op, 10, 10, 1, seq, entry, 0, 0, flags, 0, *limits, b"\x00" * 6)
+        packet = hdr + struct.pack("<Q", SIP(LIVE_KEY, hdr))
+        self.new.sim_udp_inject((ctypes.c_uint8 * 36)(*packet), 36, 0x0100A8C0, 8446)
+        frame = (ctypes.c_uint8 * 64)()
+        self.new.sim_get_tx_pkt(frame)
+        return bytes(frame)
+
+    def with_key(self):
+        self.new.sim_set_wifim_state(4)
+        self.new.sim_set_pending_key((ctypes.c_uint8 * 16)(*LIVE_KEY))
+        self.new.sim_apply_pending_key()
+
+    def test_the_live_frame_carries_both_signals_and_the_limits(self):
+        self.empty_bed(calibrated=False)
+        self.with_key()
+        self.new.sim_set_signals(25580, 12536)
+        self.idle(self.EMPTY + 300, 40, 1)
+        frame = self.control(1, 100)
+        self.assertEqual(frame[:5], b"OTT1\x02")
+        self.assertEqual(struct.unpack_from("<Q", frame, 56)[0], SIP(LIVE_KEY, frame[:56]))
+        self.assertEqual(struct.unpack_from("<i", frame, 28)[0], 12536)
+        self.assertEqual(struct.unpack_from("<h", frame, 44)[0], 40)
+        self.assertEqual(struct.unpack_from("<H", frame, 46)[0], 25580)
+        self.assertEqual(struct.unpack_from("<HH", frame, 24), (self.DC_MIN, 0))
+        captured = self.control(3, 150)  # the answer to "this is the empty bed" already carries it
+        self.assertEqual(struct.unpack_from("<H", captured, 24)[0], self.EMPTY + 300)
+        self.new.sim_set_signals(70000, 12536)
+        self.idle(self.EMPTY, 0, 1)
+        self.assertEqual(struct.unpack_from("<H", self.control(1, 151), 46)[0], 65535, "never wraps")
+
+    def test_the_score_in_the_frame_is_the_stock_one_while_the_rule_hides_it(self):
+        self.empty_bed()
+        self.with_key()
+        self.new.sim_set_signals(1300, 2279)
+        self.assertEqual(self.idle(self.EMPTY + 730, 1021, 5), 0)
+        self.assertEqual(struct.unpack_from("<h", self.control(1, 100), 44)[0], 1021)
+
+    def test_limits_are_echoed_survive_a_restart_and_are_cleared_by_a_reset(self):
+        self.empty_bed(calibrated=False)
+        self.with_key()
+        word = self.RATIO | self.WEIGHT << 8
+        frame = self.control(4, 200, self.ENTRY, (self.RATIO, self.WEIGHT), 1)
+        self.assertEqual(struct.unpack_from("<H", frame, 26)[0], word)
+        self.assertEqual(struct.unpack_from("<H", frame, 48)[0], self.ENTRY)
+        self.new.sim_flush_nv()
+        self.new.sim_reset_keep_nv()
+        self.new.sim_apply_pending_key()  # loads the stored record
+        self.assertEqual((self.new.sim_get_limits(), self.new.sim_get_dp_enter_min(), self.new.sim_get_cal_enabled()),
+                         (word, self.ENTRY, 1))
+        self.control(5, 201)
+        self.assertEqual((self.new.sim_get_limits(), self.new.sim_get_dp_enter_min(), self.new.sim_get_cal_enabled()), (0, 0, 0))
+        self.control(4, 202, 9000, (1, 1), 1)
+        self.assertEqual(self.new.sim_get_dp_enter_min(), 3000, "clamped")
+
+
 class PresenceImage111(unittest.TestCase):
     """The same exit rule through the real build 111 image: the hook in the extension calls the code linked into the holes."""
 
@@ -1815,13 +2111,16 @@ class PresenceImage111(unittest.TestCase):
     def machine(self):
         am = B.AppMachine(self.image)
         ctx = 0x1FFF8000
-        now = {"press": 0, "forest": 0}
+        now = {"press": 0, "forest": 0, "peak": 0, "movement": 0}
+        self.am = am
 
         def stock_step(uc):
             uc.mem_write(ctx, struct.pack("<I", 20000))
             uc.mem_write(ctx + 0x0C, struct.pack("<i", 0))
             uc.mem_write(ctx + 0x2B4, struct.pack("<i", 4300))
             uc.mem_write(ctx + 0x2B8, struct.pack("<i", 9000))
+            uc.mem_write(ctx + 0x2C0, struct.pack("<I", now["peak"]))
+            uc.mem_write(ctx + 0x2E0, struct.pack("<I", now["movement"]))
             uc.mem_write(ctx + 0x2C8, struct.pack("<i", 3000))
             uc.mem_write(ctx + 0x2E8, struct.pack("<i", 250))
             uc.mem_write(ctx + 0x304, struct.pack("<h", 1))
@@ -1832,8 +2131,8 @@ class PresenceImage111(unittest.TestCase):
         am.stub_return(0x458CC, stock_step)
         am.stub_return(0x5308E, lambda uc: (uc.mem_write(uc.reg_read(UC_ARM_REG_R1), b"\x01") or 0))
 
-        def step(press, forest):
-            now["press"], now["forest"] = press, forest
+        def step(press, forest, peak=0, movement=0):
+            now["press"], now["forest"], now["peak"], now["movement"] = press, forest, peak, movement
             am.uc.mem_write(B.STACK, struct.pack("<I", 0xCAFEBABE))
             am.uc.reg_write(UC_ARM_REG_SP, B.STACK)
             am.uc.reg_write(UC_ARM_REG_R0, ctx)
@@ -1890,6 +2189,40 @@ class PresenceImage124(PresenceImage111):
             for _ in range(30):
                 self.assertEqual(step(4700 + PresenceExit124.EDGE_LOAD, score), 1, score)
         self.assertIn(0, [step(4700, 0) for _ in range(16)])
+
+
+class PresenceImage125(PresenceImage124):
+    """The partner rule through the real 125 image: its code sits in the holes, its limits in the state slot."""
+
+    VARIANT = "125"
+
+    def test_limits_tell_the_partner_from_the_sleeper(self):
+        E = PresenceExit125
+        for calibrated in (False, True):
+            step = self.machine()
+            for _ in range(40):
+                self.assertEqual(step(4700, 0), 0)
+            if calibrated:
+                self.am.uc.mem_write(STATE + 118, struct.pack("<H", E.ENTRY))
+                self.am.uc.mem_write(STATE + 123, b"\x01")  # cal_enabled
+                self.am.uc.mem_write(STATE + 75, b"\xff")  # V125_REF_SEEN
+                self.am.uc.mem_write(STATE + 215, bytes([E.WEIGHT]))
+                self.am.uc.mem_write(STATE + 231, bytes([E.RATIO]))
+            seen = [step(4700 + w, s, p, m) for w, s, p, m in E.PARTNER_GETS_IN for _ in range(30)]
+            self.assertEqual(max(seen), 0 if calibrated else 1)
+            if not calibrated:
+                continue
+            for _ in range(5):
+                if step(8700, 720, 420, 6200):
+                    break
+            for _ in range(40):
+                self.assertEqual(step(8700, 720, 420, 6200), 1)
+            for w, s, p, m in E.ON_THE_EDGE[:4]:
+                for _ in range(30):
+                    self.assertEqual(step(4700 + w, s, p, m), 1)
+            for _ in range(60):
+                step(8700, 720, 420, 6200)
+            self.assertIn(0, [step(4700 + w, s, p, m) for w, s, p, m in E.LEFT_WITH_PARTNER for _ in range(30)][:46])
 
 
 class AdminV112Host(unittest.TestCase):
@@ -3326,6 +3659,10 @@ class RecorderImage124(RecorderImage):
     VARIANT = "124"
 
 
+class RecorderImage125(RecorderImage):
+    VARIANT = "125"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -4656,6 +4993,16 @@ class AdminV124Image(AdminV123Image):
     VARIANT = "124"
 
 
+class Recorder125(Recorder124):
+    """125 moves code around the recorder but changes nothing in it."""
+
+    VARIANT = "125"
+
+
+class AdminV125Image(AdminV124Image):
+    VARIANT = "125"
+
+
 class BootMat:
     """The mat at one restart. The stock boot gate (0x7D1E), self test, microphone callback, result storage and
     the acquisition task's next steps run as built, with the stock motor, valve, pressure ADC and microphone
@@ -5074,6 +5421,13 @@ class BootSelftest124(BootSelftest123):
         C.WIFIM_REQ_HOOK_VA, C.WIFIM_CONN_HOOK_VA, C.WIFIM_CLEANUP_HOOK_VA, C.BLE_START_HOOK_VA,
         *(va for _, va, _ in C.hole_commands_for("124")),
     )
+
+
+class BootSelftest125(BootSelftest124):
+    """The same boot path on 125."""
+
+    VARIANT, PRIOR = "125", "124"
+    MOVED = (*BootSelftest124.MOVED, *(va for _, va, _ in C.hole_commands_for("125")))
 
 
 if __name__ == "__main__":

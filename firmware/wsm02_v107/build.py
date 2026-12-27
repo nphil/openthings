@@ -204,7 +204,9 @@ def build(source, variant="109"):
     "123": 122 with the snoring clip recorder started by the detector's live probability (clip.c, YOW_V123) instead
     of the stock flag, a new clip after the gap while the snoring goes on, and the right shift picked per clip;
     "124": 123 whose presence exit also needs the heartbeat score of an empty mat (presence_v111.h, YOW_V124), so
-    someone lying on the edge with little weight on the mat stays in bed.
+    someone lying on the edge with little weight on the mat stays in bed;
+    "125": 124 whose live frame (version 2) carries the movement signal and the heartbeat peak of the stock presence
+    step (YOW_V125) in place of the weight difference, which the hub works out itself, and the microphone level.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -240,6 +242,8 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V123")
             if variant in C.V124:
                 v112.append("-DYOW_V124")
+            if variant in C.V125:
+                v112.append("-DYOW_V125")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [
@@ -250,7 +254,9 @@ def build(source, variant="109"):
         )
         names = ("yow_clip_feed", "yow_clip_minute", "yow_clip_cmd", "yow_clip_flush", "yow_clip_sync_hook", "yow_clip_idle")
         if presence:
-            names += tuple(n for n in C.PRESENCE_V111_SYMBOLS if variant not in C.V124 or n not in C.V124_HOOK_FILE)
+            names += tuple(n for n in C.PRESENCE_V111_SYMBOLS if variant != "124" or n not in C.V124_HOOK_FILE)
+            if variant in C.V125:
+                names += C.V125_SYMBOLS
         if v112:
             names += C.V112_SYMBOLS
             if variant in C.V115:

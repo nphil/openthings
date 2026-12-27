@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  makeCard, device, sleepData, nightSeries, deferred, tick, afibRuns, normalizeMac, MAC_A, MAC_B,
+  makeCard, device, sleepData, nightSeries, tick, afibRuns, normalizeMac, MAC_A,
 } from "./harness.mjs";
 
 test("a mat configured in any MAC spelling gets its replies adopted", async () => {
@@ -94,59 +94,4 @@ test("the placement view follows the newest response, not the stale device list"
   });
   card._render();
   assert.match(html(), /In Bed/);
-});
-
-function studioCard(handlers) {
-  const a = device(MAC_A, { calibration_profile: {} });
-  const b = device(MAC_B);
-  const ctx = makeCard(handlers, { mac: MAC_A });
-  ctx.card._selectedMac = MAC_A;
-  ctx.card._data = sleepData(MAC_A, { device: a, devices: [a, b] });
-  ctx.card._deviceList = { devices: [a, b] };
-  return ctx;
-}
-
-test("a baseline answered after the studio moved to another mat is not applied to it", async () => {
-  const slow = deferred();
-  const { card } = studioCard({ calibration_command: () => slow.promise, list_devices: () => ({ devices: [] }) });
-  card.openStudio(MAC_A);
-  card._calibMeta.supportsLive = true;
-  const pending = card._captureEmptyBaseline();
-  card.openStudio(MAC_B);
-  card._calibMeta.supportsLive = true;
-  slow.resolve({ ack: { base_mmhg: 33, calib_rev: 4 } });
-  await pending;
-  assert.equal(card._calibSpot.emptyMmhg, null);
-  assert.equal(card._calibMeta.notice, "");
-  assert.equal(card._calibMeta.busy, false);
-});
-
-test("a recommendation or a save answered for a closed studio is dropped", async () => {
-  const slow = deferred();
-  const { card } = studioCard({ calibration_command: () => slow.promise, list_devices: () => ({ devices: [] }) });
-  card.openStudio(MAC_A);
-  card._calibMeta.supportsLive = true;
-  const t = Date.now();
-  card._calibSpot.recordStartedAt = t - 10_000;
-  card._calibSpot.recordEndsAt = t;
-  card._calibSpot.samples = Array.from({ length: 40 }, (_v, i) => ({
-    t: t - 10_000 + i * 250, press_mmhg: 40, delta_mmhg: 9, bcg_amp: 1, ml_pct: 80,
-  }));
-  const scoring = card._finishSpotRecording();
-  card.openStudio(MAC_B);
-  slow.resolve({ recommendation: { id: "x", label: "A spot", score: 90, profile_label: "Firm" } });
-  await scoring;
-  assert.deepEqual(card._calibSpot.spots, []);
-
-  const slowSave = deferred();
-  const second = studioCard({ calibration_command: () => slowSave.promise, list_devices: () => ({ devices: [] }) });
-  second.card.openStudio(MAC_A);
-  second.card._calibMeta.supportsLive = true;
-  const saving = second.card._saveStudioProfile();
-  second.card._closeStudio(true);
-  second.card.openStudio(MAC_A); // same mat, but a new studio session
-  slowSave.resolve({ ack: { calib_rev: 9 } });
-  await saving;
-  assert.equal(second.card._calibMeta.notice, "");
-  assert.notEqual(second.card._calibMeta.calibRev, 9);
 });

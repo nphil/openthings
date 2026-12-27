@@ -8,7 +8,7 @@ from typing import Any
 # Centralized branding constants for easy future rebranding.
 BRAND_NAME = "OpenThings"
 DOMAIN = "openthings"
-VERSION = "0.11.8"
+VERSION = "0.12.0"
 # The build the `Firmware` update entity offers to a mat that already runs OpenThings.
 TARGET_YOW_FIRMWARE_VERSION = 119
 # The build the setup wizard puts on a new mat over Bluetooth. Its Bluetooth Wi-Fi step is proven on
@@ -94,6 +94,14 @@ REKEY_MIN_FIRMWARE = 113  # 112 only writes the Bluetooth discovery key, not the
 # `X-Yow-Kl` and `X-Yow-Wifi` under it (`calibration.admin_key`), so a leaked live key proves nothing.
 ADMIN_KEY_MIN_FIRMWARE = 115
 WIFI_REMOTE_MIN_FIRMWARE = 115  # Wi-Fi change over the encrypted check-in (`wifi_remote.py`)
+# Firmware >= 125 streams every presence signal live and tells the sleeper from the partner with two
+# limits (`ratio`, `weight`) and an entry limit, which the bed calibration wizard works out.
+PARTNER_RULE_MIN_FIRMWARE = 125
+# The entry limit (`dp_enter_min`, 0.01 mmHg) the mat accepts. Above DP_ENTER_MAX it is only the
+# partner rule's entry limit (firmware 125+).
+DP_ENTER_MIN = 120
+DP_ENTER_MAX = 800
+DP_ENTER_MAX_PARTNER = 3000
 # OpenThings builds are numbered 100 to 999; the vendor's own image is 6201. A gate that only
 # says ">= N" would count the vendor image as new enough, so every one also stops below this.
 CUSTOM_FIRMWARE_LIMIT = 1000

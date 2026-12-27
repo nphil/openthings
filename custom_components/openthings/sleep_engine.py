@@ -36,6 +36,8 @@ from .const import (
 
 AFIB_HIGH_PROBA = 50  # afib_proba (0-100) counted as "high" in asleep minutes
 NEW_NIGHT_GAP_S = 45 * 60
+# What a summary says about a night without adding anything up.
+_SUMMARY_STATE_KEYS = ("startdate", "enddate", "completed", "in_progress", "inprogress", "mic_muted")
 OVERNIGHT_MERGE_MAX_GAP_S = 3 * 3600
 OVERNIGHT_MERGE_MAX_SPAN_S = 14 * 3600
 # A nap after the main night: an empty stretch of at least NAP_MIN_BREAK_S that follows a
@@ -1177,6 +1179,13 @@ class SleepEngine:
         # Minute the sleeper left while this mat still feels only the partner (dual_mat_fusion.live_left_since);
         # 0 = no sign of it. Judged anew on every tick, so it is not stored. `in_bed` stays what the mat says.
         self.left_ts: int = 0
+        # Calibration sessions, [start, end]: nothing the mat saw in them enters a night.
+        self.ignored: list[list[int]] = []
+        self.mat_in_bed: bool | None = None  # what the mat itself last said, by event or live frame
+        self.mat_report_ts: int = 0
+        self.mat_empty_since: int = 0  # when the mat's current run of "empty" reports began
+        # Rows and events up to here are history only: a calibration began or ended with newer word.
+        self.live_cutoff: int = 0
 
     @property
     def occupied(self) -> bool:
@@ -1186,6 +1195,39 @@ class SleepEngine:
     def _bump_rev(self) -> None:
         self._rev += 1
         self._snapshot_cache = None
+
+    def note_mat_report(self, in_bed: bool, ts: int) -> None:
+        """The mat's own last word on presence, from an event or a live frame."""
+        if ts >= self.mat_report_ts:
+            if not in_bed and self.mat_in_bed is not False:
+                self.mat_empty_since = ts
+            self.mat_in_bed, self.mat_report_ts = in_bed, ts
+
+    def ignore_between(self, start: int, end: int) -> None:
+        """Keep rows and events with a time in [start, end] out of every night (a calibration session)."""
+        self.ignored = [w for w in self.ignored if w[0] != start][-19:] + [[int(start), int(end)]]
+
+    def _ignored(self, ts: int, span: int = 0) -> bool:
+        """``ts`` (a minute row: ``span`` 59) falls in a calibration session."""
+        return any(ts + span >= start and ts <= end for start, end in self.ignored)
+
+    def _outside_ignored(self, start: int | None, end: int | None) -> tuple[int | None, int | None] | None:
+        """A summary's times cut back to outside the calibration sessions; None when nothing is left."""
+        for first, last in self.ignored:
+            if start is not None and first <= start <= last:
+                start = last + 1
+            if end is not None and first <= end <= last:
+                end = first - 1
+        return None if start is not None and end is not None and end < start else (start, end)
+
+    def _spans_ignored(self, start: int | None, end: int | None) -> bool:
+        """A summary from ``start`` to ``end`` covers part of a calibration session."""
+        return start is not None and end is not None and any(start <= b and end >= a for a, b in self.ignored)
+
+    @staticmethod
+    def _drop_aggregates(night: NightSession) -> None:
+        night.activity_summary = {k: v for k, v in night.activity_summary.items() if k in _SUMMARY_STATE_KEYS}
+        night.night_events = {}
 
     def _is_real_night(self, night: NightSession) -> bool:
         """Return True when night contains real sleep/in-bed data rather than only stage=15 idle noise."""
@@ -1400,7 +1442,11 @@ class SleepEngine:
         if event_type not in (EVENT_IN_BED, EVENT_OUT_OF_BED):
             return
         ts = int(epoch)
-        if ts < self.last_presence_ts:
+        # What the mat itself said, kept apart from what rows make of it.
+        self.note_mat_report(event_type == EVENT_IN_BED, ts)
+        if self._ignored(ts):
+            return
+        if ts < max(self.last_presence_ts, self.live_cutoff):
             if event_type == EVENT_OUT_OF_BED and ts >= self.stay_event_ts:
                 # The stock rows lag the mat's exit, so an occupied row stamped after the exit
                 # can arrive first. The empty row that follows it, here already or next, ends the stay.
@@ -1521,7 +1567,7 @@ class SleepEngine:
     def ingest_sleep_event(self, asleep: bool, epoch: int) -> None:
         """Apply a real-time asleep (76) / awake (77) push; older events are ignored."""
         ts = int(epoch)
-        if ts < self.push_ts or not self.in_bed:
+        if ts < self.push_ts or ts <= self.live_cutoff or not self.in_bed or self._ignored(ts):
             return
         asleep = bool(asleep)
         if asleep and ts < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
@@ -1553,7 +1599,7 @@ class SleepEngine:
             and self.push_asleep is False
             and self.bed_reason == "awake_rows"
         )
-        if s.stage == 15 or (s.t <= self.push_ts and not corrected) or s.t < self.last_presence_ts - 60:
+        if s.stage == 15 or (s.t <= self.push_ts and not corrected) or s.t < self.last_presence_ts - 60 or s.t <= self.live_cutoff:
             return False
         if s.t < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
             # Rows of an earlier stay, or of the settling minutes of this one (the mat
@@ -1837,6 +1883,8 @@ class SleepEngine:
         Explicit events win ties: an occupied row must be strictly newer than the
         last presence timestamp. When an empty row ends the stay: `_empty_row_ends_stay`.
         """
+        if ts <= self.live_cutoff:
+            return
         if stage in (0, 1, 2, 3):
             if ts > self.last_presence_ts:
                 self.last_presence_ts = ts
@@ -1874,7 +1922,7 @@ class SleepEngine:
             uid = _opt_int(row[0])
             ts = _opt_int(row[1])
             stage = _opt_int(row[2])
-            if ts is None or stage is None:
+            if ts is None or stage is None or self._ignored(ts, 59):
                 continue
 
             if uid is not None and self.user_id is None:
@@ -1992,7 +2040,7 @@ class SleepEngine:
             vasistas = grp.get("vasistas") or []
             for ts_raw, row in zip(dates, vasistas):
                 ts = _opt_int(ts_raw)
-                if ts is None or not isinstance(row, list):
+                if ts is None or not isinstance(row, list) or self._ignored(ts, 59):
                     continue
                 parsed_fields: dict[str, Any] = {}
                 for tid_raw, val_raw in zip(types, row):
@@ -2072,8 +2120,12 @@ class SleepEngine:
         else:
             self._next_activity_id = max(self._next_activity_id, activity_id)
 
-        start_ts = _opt_int(params.get("startdate"))
-        end_ts = _opt_int(params.get("enddate"))
+        raw_start, raw_end = _opt_int(params.get("startdate")), _opt_int(params.get("enddate"))
+        outside = self._outside_ignored(raw_start, raw_end)
+        if outside is None:
+            return activity_id
+        start_ts, end_ts = outside
+        spans_session = self._spans_ignored(raw_start, raw_end)
 
         target: NightSession | None = None
         if action == "update":
@@ -2159,7 +2211,10 @@ class SleepEngine:
             (first_occ is not None and start_ts is not None and start_ts > first_occ + NEW_NIGHT_GAP_S)
             or (last_occ is not None and end_ts is not None and end_ts < last_occ - NEW_NIGHT_GAP_S)
         )
-        if not is_partial_summary:
+        if spans_session:
+            # Its totals count the calibration and cannot be taken apart: the minute rows decide.
+            self._drop_aggregates(target)
+        elif not is_partial_summary:
             for key in summary_keys:
                 if key in params and params[key] != "":
                     num = _opt_float(params[key])
@@ -2182,7 +2237,7 @@ class SleepEngine:
             target.completed
             and not target.in_progress
             and end_ts
-            and end_ts >= self.last_presence_ts
+            and end_ts >= max(self.last_presence_ts, self.live_cutoff)
         ):
             self.last_presence_ts = end_ts
             if self.in_bed:
@@ -2213,6 +2268,8 @@ class SleepEngine:
             night = None
             start_raw = _opt_int(parsed.get("startdate"))
             end_raw = _opt_int(parsed.get("enddate"))
+            if self._outside_ignored(start_raw, end_raw) is None:
+                return
             if start_raw is not None or end_raw is not None:
                 # Route a (possibly delayed) summary to the night it describes.
                 for ref in (start_raw, end_raw):
@@ -2224,7 +2281,11 @@ class SleepEngine:
                 night = self._latest_night()
             if night is None:
                 return
-            night.activity_summary.update(parsed)
+            if self._spans_ignored(start_raw, end_raw):
+                self._drop_aggregates(night)
+                night.activity_summary.update({k: v for k, v in parsed.items() if k in _SUMMARY_STATE_KEYS})
+            else:
+                night.activity_summary.update(parsed)
             completed_raw = _opt_int(parsed.get("completed"))
             in_prog_raw = _opt_int(parsed.get("inprogress") or parsed.get("in_progress"))
             if completed_raw is not None:
@@ -2689,6 +2750,13 @@ class SleepEngine:
             "stay_empty_press": self.stay_empty_press,
             "load_ref_hist": list(self.load_ref_hist),
             "partner_signal": self.partner_signal,
+            **({"ignored_windows": self.ignored} if self.ignored else {}),
+            **(
+                {"mat_report": [self.mat_report_ts, self.mat_in_bed, self.mat_empty_since]}
+                if self.mat_in_bed is not None
+                else {}
+            ),
+            **({"live_cutoff": self.live_cutoff} if self.live_cutoff else {}),
             "nights": [self.nights[nid].to_dict() for nid in ids],
         }
 
@@ -2962,7 +3030,7 @@ class SleepEngine:
         if self.in_bed and latest_night is not None and latest_night.samples:
             max_ts = max(latest_night.samples)
             max_s = latest_night.samples[max_ts]
-            if max_s.stage == 15 and max_ts >= self.last_presence_ts:
+            if max_s.stage == 15 and max_ts >= self.last_presence_ts and max_ts > self.live_cutoff:
                 had_occ = any(
                     t >= self.last_presence_ts and t < max_ts and s.stage != 15
                     for t, s in latest_night.samples.items()
@@ -3037,6 +3105,11 @@ class SleepEngine:
         eng.stay_empty_press = _opt_int(raw.get("stay_empty_press"))
         eng.load_ref_hist = [int(v) for v in raw.get("load_ref_hist") or [] if isinstance(v, (int, float))][-7:]
         eng.partner_signal = bool(raw.get("partner_signal", False))
+        eng.ignored = [[int(a), int(b)] for a, b in raw.get("ignored_windows") or []]
+        if report := raw.get("mat_report"):
+            eng.mat_report_ts, eng.mat_in_bed = int(report[0]), bool(report[1])
+            eng.mat_empty_since = int(report[2])
+        eng.live_cutoff = int(raw.get("live_cutoff", 0))
         for item in raw.get("nights", []):
             night = NightSession.from_dict(item)
             eng.nights[night.night_id] = night

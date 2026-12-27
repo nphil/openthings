@@ -55,100 +55,11 @@ enum {
 extern uint64_t v104_siphash24(const uint8_t key[16], const uint8_t *msg, uint32_t len);
 #endif
 
-LIVE_NOINLINE uint32_t v104_fnv32(const void *data, uint32_t len) {
-    const uint8_t *p = (const uint8_t *)data;
-    uint32_t h = 2166136261u;
-    for (uint32_t i = 0; i < len; i++) {
-        h ^= (uint32_t)p[i];
-        h *= 16777619u;
-    }
-    return h;
-}
-
-static inline uint16_t v104_clamp_u16(uint16_t v, uint16_t lo, uint16_t hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-static inline void v104_copy_live_key(uint8_t dst[16], const volatile uint8_t src[16]) {
-    for (uint32_t i = 0; i < 16u; i++) {
-        dst[i] = src[i];
-    }
-}
-
-LIVE_NOINLINE void v104_nv_load_if_needed(void) {
-    volatile yow_state_t *const st = YOW_STATE;
-    if (st->nv_loaded != 0u) return;
-    st->nv_loaded = 1u;
-    yow_calib_nv_t nv;
-    if (CALL_DB_GET(YOW_CALIB_ITEM, &nv, (uint16_t)sizeof(nv)) != 0) return;
-    if (nv.magic != YOW_CALIB_MAGIC) return;
-    if (v104_fnv32(&nv, (uint32_t)(sizeof(nv) - 4u)) != nv.checksum) return;
-
-    st->dp_enter_min = nv.dp_enter_min ? v104_clamp_u16(nv.dp_enter_min, 120u, 800u) : 0u;
-    st->p_forest_enter = nv.p_forest_enter ? v104_clamp_u16(nv.p_forest_enter, 450u, 800u) : 0u;
-    st->exit_empty_ticks = nv.exit_empty_ticks
-        ? (uint8_t)v104_clamp_u16((uint16_t)nv.exit_empty_ticks, 8u, 30u)
-        : 0u;
-    st->cal_enabled = (nv.flags & 1u) ? 1u : 0u;
-    if ((nv.flags & 2u) != 0u) {
-        for (uint32_t i = 0; i < 16u; i++) {
-            st->live_key[i] = nv.live_key[i];
-        }
-        DMB();
-        st->has_live_key = 1u;
-    }
-    if ((nv.flags & 4u) != 0u && nv.cal_empty_p_dc > 0) {
-        st->cal_empty_p_dc = nv.cal_empty_p_dc;
-        DMB();
-        st->cal_anchor_active = 1u;
-    }
-}
-
-LIVE_NOINLINE void v104_apply_pending_key(void) {
-    volatile yow_state_t *const st = YOW_STATE;
-    v104_nv_load_if_needed();
-    if (st->pending_key_dirty == 0u) return;
-    uint8_t next_k[16];
-    v104_copy_live_key(next_k, st->pending_key);
-    DMB();
-    st->pending_key_dirty = 0u;
-    uint8_t changed = (st->has_live_key == 0u) ? 1u : 0u;
-    for (uint32_t i = 0; i < 16u; i++) {
-        if (st->live_key[i] != next_k[i]) {
-            changed = 1u;
-        }
-        st->live_key[i] = next_k[i];
-    }
-    DMB();
-    st->has_live_key = 1u;
-    if (changed != 0u) {
-        st->nv_dirty = 1u;
-    }
-}
-
-LIVE_NOINLINE void v104_nv_flush_if_dirty(void) {
-    volatile yow_state_t *const st = YOW_STATE;
-    if (st->nv_loaded == 0u || st->nv_dirty == 0u) return;
-    yow_calib_nv_t nv;
-    nv.magic = YOW_CALIB_MAGIC;
-    nv.dp_enter_min = st->dp_enter_min;
-    nv.p_forest_enter = st->p_forest_enter;
-    nv.exit_empty_ticks = st->exit_empty_ticks;
-    nv.flags = (uint8_t)(
-        (st->cal_enabled ? 1u : 0u)
-        | (st->has_live_key ? 2u : 0u)
-        | (st->cal_anchor_active ? 4u : 0u)
-    );
-    nv.reserved = 0u;
-    nv.cal_empty_p_dc = st->cal_empty_p_dc;
-    v104_copy_live_key(nv.live_key, st->live_key);
-    nv.checksum = v104_fnv32(&nv, (uint32_t)(sizeof(nv) - 4u));
-    if (CALL_DB_SET(YOW_CALIB_ITEM, &nv, (uint16_t)sizeof(nv)) == 0) {
-        st->nv_dirty = 0u;
-    }
-}
+#if defined(YOW_V125) && !defined(HOST_TEST)
+#define CALIB_NV_EXTERNAL
+#endif
+#define NV_FN LIVE_NOINLINE
+#include "calib_nv.h"
 
 typedef struct {
     int32_t press;
@@ -160,6 +71,9 @@ typedef struct {
     int32_t dp_norm;
     int16_t p_forest;
     uint8_t flags;
+#ifdef YOW_V125
+    uint16_t hr_peak; /* read with the movement signal: the hub works with their ratio */
+#endif
 } v104_snap_t;
 
 LIVE_NOINLINE void v104_read_snap(v104_snap_t *out) {
@@ -176,6 +90,9 @@ LIVE_NOINLINE void v104_read_snap(v104_snap_t *out) {
         out->dp_norm = YOW_STATE->snap_dp_norm;
         out->p_forest = YOW_STATE->snap_p_forest;
         out->flags = YOW_STATE->snap_flags;
+#ifdef YOW_V125
+        out->hr_peak = YOW_STATE->mic_rms_snap;
+#endif
         DMB();
         if (YOW_STATE->snap_seq == s1) return;
     }
@@ -188,6 +105,9 @@ LIVE_NOINLINE void v104_read_snap(v104_snap_t *out) {
     out->dp_norm = YOW_STATE->snap_dp_norm;
     out->p_forest = YOW_STATE->snap_p_forest;
     out->flags = YOW_STATE->snap_flags;
+#ifdef YOW_V125
+    out->hr_peak = YOW_STATE->mic_rms_snap;
+#endif
 }
 
 LIVE_NOINLINE void v104_send_one_telemetry(void *pcb, uint32_t dst_ip, uint16_t dst_port) {
@@ -212,14 +132,20 @@ LIVE_NOINLINE void v104_send_one_telemetry(void *pcb, uint32_t dst_ip, uint16_t 
     st->tx_seq = tx_seq;
     uint32_t uptime = CALL_SYS_NOW();
     int32_t base_p = sn.base_p;
-    int32_t delta_p = sn.delta_p;
+    int32_t delta_p = sn.delta_p; /* 125: the movement signal; the hub takes the difference itself */
     if (st->cal_anchor_active != 0u && st->cal_empty_p_dc > 0) {
         base_p = st->cal_empty_p_dc;
+#ifndef YOW_V125
         delta_p = sn.p_dc - base_p;
+#endif
     }
 
     v104_wr_u32(buf + 0, V104_TELEM_MAGIC);
+#ifdef YOW_V125
+    buf[4] = 2u;
+#else
     buf[4] = 1u;
+#endif
     buf[5] = flags;
     buf[6] = st->calib_rev;
     buf[7] = st->exit_empty_ticks;
@@ -228,12 +154,19 @@ LIVE_NOINLINE void v104_send_one_telemetry(void *pcb, uint32_t dst_ip, uint16_t 
     v104_wr_u32(buf + 16, (uint32_t)sn.press);
     v104_wr_u32(buf + 20, (uint32_t)sn.p_dc);
     v104_wr_u32(buf + 24, (uint32_t)base_p);
+#ifdef YOW_V125
+    v104_wr_u16(buf + 26, v125_limits(st)); /* the empty level needs 16 bits; the limits echo in the rest */
+#endif
     v104_wr_u32(buf + 28, (uint32_t)delta_p);
     v104_wr_u32(buf + 32, (uint32_t)sn.bcg_amp);
     v104_wr_u32(buf + 36, (uint32_t)sn.hr2);
     v104_wr_u32(buf + 40, (uint32_t)sn.dp_norm);
     v104_wr_u16(buf + 44, (uint16_t)sn.p_forest);
+#ifdef YOW_V125
+    v104_wr_u16(buf + 46, sn.hr_peak);
+#else
     v104_wr_u16(buf + 46, st->mic_rms_snap);
+#endif
     v104_wr_u16(buf + 48, st->dp_enter_min);
     v104_wr_u16(buf + 50, st->p_forest_enter);
     v104_wr_u32(buf + 52, st->echo_seq);
@@ -350,6 +283,9 @@ LIVE_CB void v104_udp_recv_cb(
     uint8_t exit_ticks = buf[16];
     uint8_t cal_flags = buf[17];
     uint16_t rport = v104_rd_u16(buf + 18);
+#ifdef YOW_V125
+    uint16_t limits = v104_rd_u16(buf + 20);
+#endif
     uint32_t peer_ip = *src_ip;
     uint16_t peer_port = (rport != 0u) ? rport : src_port;
     (void)CALL_PBUF_FREE(p);
@@ -394,7 +330,10 @@ LIVE_CB void v104_udp_recv_cb(
         }
         v104_send_one_telemetry(pcb, peer_ip, peer_port);
     } else if (op == V104_OP_SET_CALIB) {
-        st->dp_enter_min = dp_enter ? v104_clamp_u16(dp_enter, 120u, 800u) : 0u;
+        st->dp_enter_min = dp_enter ? v104_clamp_u16(dp_enter, 120u, V104_DP_MAX) : 0u;
+#ifdef YOW_V125
+        v125_set_limits(st, limits);
+#endif
         st->p_forest_enter = pf_enter ? v104_clamp_u16(pf_enter, 450u, 800u) : 0u;
         st->exit_empty_ticks = exit_ticks
             ? (uint8_t)v104_clamp_u16((uint16_t)exit_ticks, 8u, 30u)
@@ -411,6 +350,9 @@ LIVE_CB void v104_udp_recv_cb(
         st->exit_empty_ticks = 0u;
         st->cal_enabled = 0u;
         st->cal_anchor_active = 0u;
+#ifdef YOW_V125
+        v125_set_limits(st, 0u);
+#endif
         st->cal_empty_p_dc = 0;
         st->calib_rev = (uint8_t)(st->calib_rev + 1u);
         st->nv_dirty = 1u;

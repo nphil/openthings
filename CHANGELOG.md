@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.0
+
+### Added
+- **Calibrate this bed.** A guided calibration in the sleep card (Settings > Placement) replaces the Placement Studio. It tells you what to do, one position at a time, with a chime for every change, checks each position live and repeats only what did not work. OpenThings then works out the limits of your mats, tries them on what it just recorded and on your stored nights, and only uses them when they do better than before. At the end each of you gets out once and the card shows how many seconds the mat took to notice.
+  - One mat: one part of about 7 minutes. Two mats on one bed: one part each alone and one together; they can be done on different days.
+  - It teaches the mats two things on a shared bed: that you got up although your partner still lies close, and that your partner getting in is not you.
+  - Home Assistant does the recording, so a locked phone does not matter. While it runs, the bed sensors keep their value and no automation reacts, and it does not count as a night.
+  - When a mat was moved or the weight on it has changed a lot, OpenThings switches the limits off by itself and asks for a new calibration.
+  - It needs firmware 125 on every mat of the bed.
+
+### Removed
+- The Placement Studio with its sliders. Its entry limit could not tell a sleeper from a partner.
+
+### Firmware
+- **Test build 125**: sends every signal the calibration needs live, every 2 seconds, instead of up to 6 hours later, and can hold the limits a calibration sets. Until a bed is calibrated it decides exactly like 124. It is not offered; it is only installed when you name it.
+
 ## 0.11.8
 
 ### Fixed

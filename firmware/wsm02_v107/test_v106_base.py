@@ -45,6 +45,7 @@ HOST_HARNESS_C = r"""
 #include <string.h>
 
 uint8_t host_ctx[0x400];
+uint32_t host_next_hr_peak = 0, host_next_movement = 0;
 uint8_t host_db_sp = 1;
 int host_db_rc = 0;
 int32_t host_next_ret = 0;
@@ -193,6 +194,9 @@ int host_db_get(uint16_t id, void *buf, uint16_t len) {
     return -1;
 }
 
+int host_db_set_fail = 0;        /* 1: the flash refuses the calibration record */
+uint8_t host_db_set_entry = 0;   /* not 0: the network task changes the entry limit (x 100) during the write */
+uint8_t host_db_set_dirty = 0;   /* nv_dirty as the live frame would have shown it during the write */
 int host_db_set(uint16_t id, const void *buf, uint16_t len) {
     if (id == 0x79) {
         host_kl_set_calls++;
@@ -203,6 +207,13 @@ int host_db_set(uint16_t id, const void *buf, uint16_t len) {
         return host_kl_set_rc;
     }
     if (id == YOW_CALIB_ITEM && len == sizeof(host_nv_calib)) {
+        host_db_set_dirty = host_yow_state.nv_dirty;
+        if (host_db_set_entry != 0) {
+            host_yow_state.dp_enter_min = (uint16_t)(host_db_set_entry * 100u);
+            host_yow_state.nv_dirty = 1;
+            host_db_set_entry = 0;
+        }
+        if (host_db_set_fail != 0) return -1;
         memcpy(&host_nv_calib, buf, sizeof(host_nv_calib));
         host_nv_calib_valid = 1;
         host_db_set_calls++;
@@ -268,6 +279,8 @@ int host_presence_step(void *ctx, int32_t press_mmhg100, void *r2, void *r3, voi
     *(int32_t *)(cb + 0x0c) = host_next_drift;
     *(int32_t *)(cb + 0x2b4) = host_next_dc_min;
     *(int32_t *)(cb + 0x2b8) = host_next_dc_max;
+    *(uint32_t *)(cb + 0x2c0) = host_next_hr_peak;
+    *(uint32_t *)(cb + 0x2e0) = host_next_movement;
     *(int32_t *)(cb + 0x2c8) = host_next_hr2;
     *(int32_t *)(cb + 0x2e8) = host_next_bcg_amp;
     *(int32_t *)(cb + 0x2f8) = host_next_dp_norm;
@@ -386,6 +399,21 @@ void sim_ble_prestart(int code) { yow_ble_prestart(code); }
 void sim_set_sensitive(uint8_t val) { host_db_sp = val; host_db_rc = 0; }
 void sim_set_vitals(int32_t hr2, int32_t bcg_amp) { host_next_hr2 = hr2; host_next_bcg_amp = bcg_amp; }
 void sim_set_dp_norm(int32_t dp_norm) { host_next_dp_norm = dp_norm; }
+void sim_set_signals(uint32_t hr_peak, uint32_t movement) { host_next_hr_peak = hr_peak; host_next_movement = movement; }
+#ifdef YOW_V125
+void sim_set_partner_rule(uint8_t ratio, uint8_t weight, uint16_t entry) {
+    host_yow_state.cal_enabled = 1;
+    host_yow_state.cal_ratio = ratio;
+    host_yow_state.cal_weight = weight;
+    host_yow_state.dp_enter_min = entry;
+}
+uint16_t sim_get_limits(void) { return v125_limits(&host_yow_state); }
+void sim_set_cal_enabled(uint8_t on) { host_yow_state.cal_enabled = on; }
+void sim_db_write(int fail, uint8_t entry) { host_db_set_fail = fail; host_db_set_entry = entry; }
+uint8_t sim_dirty_during_write(void) { return host_db_set_dirty; }
+uint8_t sim_nv_dirty(void) { return host_yow_state.nv_dirty; }
+uint16_t sim_stored_entry(void) { return host_nv_calib.dp_enter_min; }
+#endif
 void sim_set_dc_range(int32_t drift, int32_t dc_min, int32_t dc_max) {
     host_next_drift = drift;
     host_next_dc_min = dc_min;
@@ -539,6 +567,15 @@ def compile_host_sim(defines=()):
     lib.sim_set_sensitive.argtypes = [ctypes.c_uint8]
     lib.sim_set_vitals.argtypes = [ctypes.c_int32, ctypes.c_int32]
     lib.sim_set_dp_norm.argtypes = [ctypes.c_int32]
+    lib.sim_set_signals.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    if "-DYOW_V125" in defines:
+        lib.sim_set_partner_rule.argtypes = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint16]
+        lib.sim_get_limits.restype = ctypes.c_uint16
+        lib.sim_set_cal_enabled.argtypes = [ctypes.c_uint8]
+        lib.sim_db_write.argtypes = [ctypes.c_int, ctypes.c_uint8]
+        lib.sim_dirty_during_write.restype = ctypes.c_uint8
+        lib.sim_nv_dirty.restype = ctypes.c_uint8
+        lib.sim_stored_entry.restype = ctypes.c_uint16
     lib.sim_set_dc_range.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
     lib.sim_set_sample_count.argtypes = [ctypes.c_uint32]
     lib.sim_set_pending_cmd.argtypes = [ctypes.c_uint8]

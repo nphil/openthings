@@ -20,6 +20,9 @@
  * last score above 200. A partner in the bed can be felt on the empty mat at the same scores, so then the exit may
  * come late; the mat cannot tell the two apart.
  *
+ * 125 (YOW_V125): a calibration can tell the two apart for one bed (yow_v125_partner). Off until the hub has set its
+ * two limits, and then 124's rule stands for everyone the limits do not name as the partner.
+ *
  * State (see yow_state.h): in bed partial_cnt/partial_hi (tick count), stay_ref, stay_lie; out of bed
  * idle_ref and idle_hold (ticks the empty level has looked different). */
 #ifndef PRESENCE_V111_H
@@ -36,7 +39,9 @@ enum {
     V111_PARTIAL_MAX = 1800,  /* ticks (60 min) of weight without any heartbeat before the hold ends */
     V111_ASLEEP_BLOCK = 8,    /* ticks of weight without heartbeat after which "asleep" is not claimed */
     V124_PARTIAL_MAX = 1792,  /* 124: V111_PARTIAL_MAX as a number that takes less code (59.7 min) */
-    V124_NOBODY = 50          /* heartbeat score an empty mat stays under */
+    V124_NOBODY = 50,         /* heartbeat score an empty mat stays under */
+    V125_REF_SEEN = 255,      /* nv_loaded once the mat was empty for 8.5 minutes since the start: its empty level is real */
+    V125_WEIGHT_UNIT = 25     /* cal_weight counts in 0.25 mmHg */
 };
 
 static inline uint16_t v111_partial_get(volatile yow_state_t *st) {
@@ -51,7 +56,7 @@ static inline void v111_partial_set(volatile yow_state_t *st, uint16_t v) {
 /* On leaving bed (the exit logic has already cleared fast_in_bed and the exit counters): hand this stay's
  * empty level back to the out-of-bed tracker and clear the stay. In the image 124 builds this function and the
  * next into the hook's file (V124_HOOK_FILE) and the rest into the holes, which have no room for all. */
-#if !defined(YOW_V124) || defined(V124_HOOK_FILE) || defined(HOST_TEST)
+#if !defined(YOW_V124) || defined(YOW_V125) || defined(V124_HOOK_FILE) || defined(HOST_TEST)
 #ifdef V124_HOOK_FILE
 #define V124_FN static inline
 #else
@@ -71,13 +76,35 @@ V124_FN uint8_t yow_v111_no_pulse(void) {
 }
 #endif
 
+#ifdef YOW_V125
+/* The partner rule is set up, and the empty level it measures from is proven (v125_nobody). */
+static inline uint8_t v125_ready(volatile yow_state_t *st) {
+    return (st->cal_enabled != 0u && st->cal_ratio != 0u && st->nv_loaded == V125_REF_SEEN) ? 1u : 0u;
+}
+
+/* Out of bed, once per tick. nv_loaded counts from 1 (settings loaded) to V125_REF_SEEN: 8.5 minutes in a row with the
+ * score of an empty mat and no jump in the weight. Nobody lies or sits on a mat that long without a score of 50. */
+static inline void v125_nobody(volatile yow_state_t *st, uint8_t nobody) {
+    uint8_t n = st->nv_loaded;
+    if (n != V125_REF_SEEN && n != 0u) {
+        st->nv_loaded = nobody ? (uint8_t)(n + 1u) : 1u;
+    }
+}
+#endif
+
 #ifndef V124_HOOK_FILE
 /* Out of bed, once per tick (not on the tick that enters bed): follow the empty level. */
 V111_FN void yow_v111_idle_track(int32_t p_dc, int16_t p_forest) {
     volatile yow_state_t *const st = YOW_STATE;
     if (p_dc <= 0 || p_dc > 65535) {
+#ifdef YOW_V125
+        v125_nobody(st, 0u);
+#endif
         return;
     }
+#ifdef YOW_V125
+    v125_nobody(st, (p_forest < V124_NOBODY && p_dc - (int32_t)st->idle_ref <= V111_STEP) ? 1u : 0u);
+#endif
     if (p_forest > 150) {
         st->idle_hold = 0;
         return;
@@ -99,7 +126,15 @@ V111_FN void yow_v111_idle_track(int32_t p_dc, int16_t p_forest) {
         if (st->idle_hold < 255u) {
             st->idle_hold = (uint8_t)(st->idle_hold + 1u);
         }
+#ifdef YOW_V125
+        /* While the partner rule works, a jump as big as a sleeper is only taken for the empty level after 8.5 minutes
+         * without a heartbeat: someone who sits still for a minute must not become part of the empty bed. */
+        uint8_t wait = (v125_ready(st) != 0u && st->dp_enter_min > 800u && diff >= (int32_t)st->dp_enter_min)
+            ? 255u : (uint8_t)V111_ADOPT_TICKS;
+        if (st->idle_hold >= wait) {
+#else
         if (st->idle_hold >= V111_ADOPT_TICKS) {
+#endif
             ref += diff / 8;
         }
     }
@@ -116,6 +151,9 @@ V111_FN void yow_v111_stay_begin(int32_t base_p, int32_t p_dc) {
     if (ref == 0u && base_p > 0 && base_p <= 65535) {
         ref = (uint16_t)base_p;
     }
+#ifdef YOW_V125
+    v125_nobody(st, 0u); /* getting in starts an unfinished count over; a finished one stays */
+#endif
     st->exit_ema = 1024u;
     st->stay_ref = ref;
     int32_t load = (ref != 0u) ? (p_dc - (int32_t)ref) : 0;
@@ -182,6 +220,33 @@ V111_FN uint8_t yow_v111_stay_tick(int32_t p_dc, int16_t p_forest) {
     return 1;
 #endif
 }
+#ifdef YOW_V125
+/* 1 when what the mat feels is the partner through the mattress. The limits come from a calibration of this bed.
+ * In bed: less weight is left than this side's sleeper ever has lying down (cal_weight), and the heartbeat peak is high
+ * for how little the mat moves (cal_ratio). Out of bed: less weight over the empty level than this side's sleeper puts
+ * on it (dp_enter_min, only above the 8 mmHg the plain entry limit can have). There the weight alone decides, because
+ * a partner who turns over looks like a sleeper for minutes. All weights are fixed by the calibration: a learned one
+ * would follow the partner's.
+ * Both need an empty level that is really empty. A mat that restarts with someone on it learns their weight as empty,
+ * so the rule waits until the mat has been empty for 8.5 minutes since the start (V125_REF_SEEN, v125_nobody).
+ * cb is the stock presence context. */
+V111_FN uint8_t yow_v125_partner(const uint8_t *cb, int32_t p_dc) {
+    volatile yow_state_t *const st = YOW_STATE;
+    if (v125_ready(st) == 0u) {
+        return 0;
+    }
+    if (st->fast_in_bed == 0u) {
+        uint32_t entry = st->dp_enter_min;
+        return (entry > 800u && st->idle_ref != 0u && p_dc - (int32_t)st->idle_ref < (int32_t)entry) ? 1u : 0u;
+    }
+    if (st->stay_ref == 0u || p_dc - (int32_t)st->stay_ref >= (int32_t)st->cal_weight * V125_WEIGHT_UNIT) {
+        return 0;
+    }
+    uint32_t hr_peak = *(const uint32_t *)(cb + 0x2c0);
+    uint32_t movement = *(const uint32_t *)(cb + 0x2e0);
+    return (hr_peak != 0u && hr_peak * 16u >= movement * st->cal_ratio) ? 1u : 0u;
+}
+#endif
 #endif /* V124_HOOK_FILE */
 
 #endif

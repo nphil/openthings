@@ -39,6 +39,25 @@ URL parameters, all optional and combinable:
         job_cancelled     setup was cancelled
         complete          setup done, with the old-Withings-history panel
     manual=1              with scenario: only open the wizard, do not click through it
+    scenario=calib_<phase>
+                          open "Calibrate this bed" on one screen with made-up session state:
+                          calib_intro, calib_intro_solo_done, calib_intro_calibrated, calib_firmware,
+                          calib_offline, calib_occupied (the last three: not possible yet),
+                          calib_connecting, calib_ready, calib_move, calib_hold, calib_poor, calib_lost,
+                          calib_failed, calib_analysing, calib_result, calib_rejected,
+                          calib_same, calib_apply_failed, calib_partial,
+                          calib_light, calib_checking, calib_check_end, calib_done, calib_cancelled,
+                          calib_error.
+                          Add step=<empty|normal|edge|middle|sitting|out|both_normal|both_close|
+                          first_out|first_back|second_out|both_out|check_wait|check_in|check_out>
+                          to choose the step
+    scenario=calib_live   the real calibration session (calibration_session.py) with made-up mats that
+                          take each position they are asked for (needs `--with pytest`: the mats
+                          come from tests/test_calibration_session.py)
+    speed=8               calib_live: seconds of session time per real second; 0 = the clock only
+                          moves on a `openthings/demo_next` call, to the next screen
+                          (openthings/demo_deaf makes the last mat stop taking settings)
+    bed=single            a bed with one mat (one sleeper)
     report=fail|slow      "Copy report for GitHub" answers with an error, or after 3 seconds
     mats=quiet            the first mat went quiet 3 hours ago, the second has never checked in
                           (the card shows both as not reporting: no bed state, vitals or pressure)
@@ -63,6 +82,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import datetime as dt
 import math
 import os
@@ -84,6 +104,7 @@ from homeassistant.const import __version__ as HA_VERSION  # noqa: E402
 
 from custom_components.openthings import wifi_change  # noqa: E402
 from custom_components.openthings.calibration import admin_key, siphash24  # noqa: E402
+from custom_components.openthings.calibration_session import solo_steps, together_steps  # noqa: E402
 from custom_components.openthings.ble_ota import (  # noqa: E402
     BleAdapterRefusedError,
     BleAuthRequiredError,
@@ -601,6 +622,262 @@ async def _wifi_answer(hub: OpenThingsHub, command: str, msg: dict[str, Any], wi
         raise web.HTTPBadRequest(text=" ".join(p for p in (err.message, err.hint) if p)) from err
 
 
+# --- Guided calibration scenarios -------------------------------------------------------------
+
+_SOLO_STEPS = ("empty", "normal", "edge", "middle", "sitting", "out")
+_TOGETHER_STEPS = ("both_normal", "both_close", "first_out", "first_back", "second_out", "both_out")
+# --- Guided calibration, live ------------------------------------------------------------------
+
+_LIVE: dict[bool, tuple[Any, Any, asyncio.Lock]] = {}  # one bed with one mat, one with two
+
+
+def _live_pose(rig: Any, fake: Any, state: dict[str, Any]) -> None:
+    """Put the made-up mats' sleepers where the screen asks them to be."""
+    macs = list(rig.mats)
+    step = state["step"] or {}
+    loads: dict[str, int] = {}
+    lying: tuple[str, ...] = ()
+    if state["phase"] in ("move", "hold"):
+        if state["part"] == "together":
+            swap = dict(zip((fake.A, fake.B), macs))
+            posed, down = fake.together_poses()[step["id"]]
+            loads, lying = {swap[m]: v for m, v in posed.items()}, tuple(swap[m] for m in down)
+        else:
+            me = step["who"][0]
+            other = next((m for m in macs if m != me), None)
+            loads, lying = fake.solo_poses(me, other)[step["id"]]
+    elif state["phase"] == "checking" and step["id"] == "check_in":
+        loads, lying = {m: 1800 for m in macs}, tuple(macs)
+    elif state["phase"] == "checking" and step["id"] == "check_out":
+        lying = tuple(m for m in macs if m != step["who"][0])
+        loads = {m: 1800 if m in lying else 200 if lying else 0 for m in macs}
+    elif step.get("id") == "check_end" and step["chosen"] is None:
+        return  # nobody moves until the screen is answered
+    rig.lie(loads, lying)
+
+
+async def _live_tick(rig: Any, fake: Any) -> None:
+    for dev in rig.hub.devices.values():
+        dev.last_seen = time.time()
+    _live_pose(rig, fake, rig.state())
+    await rig.tick()
+
+
+async def _live_run(single: bool, speed: float) -> None:
+    rig, fake, lock = _LIVE[single]
+    while True:
+        await asyncio.sleep(0.5 / speed)
+        async with lock:
+            await _live_tick(rig, fake)
+
+
+def _live_rig(hub: OpenThingsHub, single: bool, speed: float) -> tuple[Any, Any, asyncio.Lock]:
+    if single not in _LIVE:
+        sys.path.insert(0, str(ROOT / "tests"))
+        import test_calibration_session as fake
+
+        macs = [d.mac for d in list(hub.devices.values())[: 1 if single else 2]]
+        fake.NAMES.update(zip(macs, ("Alex", "Sam")))
+        _LIVE[single] = (fake.Rig(tuple(macs)), fake, asyncio.Lock())
+        for dev in _LIVE[single][0].hub.devices.values():
+            dev.user_name = fake.NAMES[dev.mac]
+        if speed > 0:
+            asyncio.get_running_loop().create_task(_live_run(single, speed))
+    return _LIVE[single]
+
+
+async def _live_answer(
+    hub: OpenThingsHub, command: str, msg: dict[str, Any], single: bool, speed: float
+) -> Any:
+    """The calibration commands, answered by the real session manager."""
+    rig, fake, lock = _live_rig(hub, single, speed)
+    manager, mac = rig.manager, msg.get("mac")
+    for dev in rig.hub.devices.values():
+        dev.last_seen = time.time()
+    async with lock:
+        if command == "demo_deaf":  # the last mat stops taking settings (again: it takes them)
+            mat = list(rig.mats.values())[-1]
+            mat.deaf = not mat.deaf
+            return rig.state()
+        if command == "demo_next":
+
+            def screen() -> tuple[str, str, str]:
+                state = rig.state()
+                return state["phase"], (state["step"] or {}).get("id", ""), (state["apply"] or {}).get("state", "")
+
+            before = screen()
+            # On these screens only a button moves the session on.
+            step_now = rig.state()["step"] or {}
+            held = before[0] in ("idle", "ready", "done", "cancelled", "error") or (
+                step_now.get("id") == "check_end" and step_now.get("chosen") is None
+            )
+            for _ in range(0 if held else 2000):
+                if before[0] == "analysing":
+                    await asyncio.sleep(0.05)
+                await _live_tick(rig, fake)
+                if screen() != before:
+                    break
+            return rig.state()
+        try:
+            if command == "calibration_session_start":
+                return manager.start(msg["part"], mac, msg["placement"])
+            if command == "calibration_session_action":
+                return await manager.action(
+                    msg["action"], mac, session_id=msg.get("session_id"), rev=msg.get("rev"), value=msg.get("value")
+                )
+        except fake.CalibrationError as err:
+            raise web.HTTPBadRequest(text=json.dumps({"code": err.code, "message": str(err)})) from err
+        return manager.state(mac)
+
+
+# --- Guided calibration, canned screens ---------------------------------------------------------
+
+_CHECK_TEXT = {  # the hub builds these while it runs; the positions' texts come from its step lists
+    "check_wait": ("Keep the bed empty", "A mat restarted. Leave the bed empty for 10 minutes, then the check starts."),
+    "check_in": ("Get back into bed", "Alex and Sam, get back into bed and lie down."),
+    "check_out": ("Alex gets out", "Alex, get out of bed. Sam, stay in the middle."),
+}
+
+
+def _calibration_state(hub: OpenThingsHub, scenario: str, step_id: str, single: bool) -> dict[str, Any]:
+    """One made-up session state per screen of the calibration wizard."""
+    now = time.time()
+    devs = list(hub.devices.values())[: 1 if single else 2]
+    names = ("Alex", "Sam")
+    sides = ("single",) if single else ("left", "right")
+    phase = {
+        "calib_connecting": "connecting", "calib_ready": "ready", "calib_move": "move", "calib_hold": "hold",
+        "calib_poor": "hold", "calib_lost": "hold", "calib_failed": "failed_step", "calib_analysing": "analysing",
+        "calib_result": "result", "calib_rejected": "result", "calib_apply_failed": "result",
+        "calib_light": "result", "calib_same": "result", "calib_partial": "result",
+        "calib_check_end": "checking", "calib_checking": "checking", "calib_done": "done", "calib_cancelled": "cancelled", "calib_error": "error",
+    }.get(scenario, "idle")
+    together = step_id in _TOGETHER_STEPS or (phase in ("checking", "result") and not single)
+    if scenario == "calib_check_end":
+        step_id = "check_end"
+    ids = _TOGETHER_STEPS if together else tuple(i for i in _SOLO_STEPS if not (single and i == "middle"))
+    if not step_id:
+        step_id = {"ready": ids[0], "checking": "check_out", "failed_step": ids[2]}.get(phase, ids[1])
+    index = ids.index(step_id) if step_id in ids else 0
+    macs = [d.mac for d in devs]
+    positions = solo_steps(macs[0], macs)
+    if not single:
+        positions += together_steps((macs[0], names[0]), (macs[1], names[1]))
+    texts = _CHECK_TEXT | {p.id: (p.title, p.instruction) for p in positions}
+    ask = "Get out of bed" if single else "Both out of bed"
+    texts["check_end"] = (f"{ask}, or stay in", f"{ask}, or stay in if you are going to sleep now.")
+    who = [d.mac for d in devs]
+    if step_id in ("first_out", "first_back", "check_out"):
+        who = who[:1]
+    elif step_id == "second_out":
+        who = who[-1:]
+    elif step_id in _SOLO_STEPS:
+        who = who[:1]
+    elif step_id == "check_wait":
+        who = []
+    step = None
+    if phase in ("ready", "move", "hold", "failed_step", "checking"):
+        title, instruction = texts[step_id]
+        if single and step_id == "check_in":
+            instruction = "Get back into bed and lie down."
+        elif single and step_id == "check_out":
+            title, instruction = "Get out of bed", "Get out of bed and keep it empty."
+        hint = ""
+        if scenario == "calib_poor":
+            hint = "We do not feel Alex yet. Lie flat on your side of the mat."
+        elif phase == "failed_step":
+            hint = "The mat stopped answering. Check it has power and try again."
+        step = {
+            "index": index, "total": len(ids), "id": step_id, "who": who, "title": title,
+            "instruction": instruction, "hold_s": 600 if step_id == "check_wait" else 45,
+            "seconds_left": 432 if step_id == "check_wait" else {"hold": 29, "checking": 12}.get(phase),
+            "quality": "good" if step_id == "check_wait" else
+            {"calib_hold": "good", "calib_lost": "good", "calib_poor": "poor"}.get(scenario, "waiting"),
+            "hint": hint, "can_skip": step_id not in ("empty", "normal", "out", "both_out", "check_end"),
+        }
+        if step_id == "check_end":
+            step |= {"seconds_left": None, "hold_s": None, "quality": "waiting", "chosen": None}
+    steps = [] if phase == "idle" else [
+        {"id": i, "title": texts[i][0], "state": "done" if n < index else "active" if n == index else "todo"}
+        for n, i in enumerate(ids)
+    ]
+    if phase == "failed_step":
+        steps[index]["state"] = "failed"
+    result = None
+    if phase in ("result", "checking", "done"):
+        ok = scenario not in ("calib_rejected", "calib_light", "calib_same")
+        result = {
+            "accepted": ok,
+            "reason": ""
+            if ok
+            else "Sam presses too lightly on their mat to tell apart from Alex. "
+            "Move the mat under the chest and try again."
+            if scenario == "calib_light"
+            else "Nothing changed. Alex's mat already notices them well, so it needs no new limit."
+            if scenario == "calib_same"
+            else "We could not tell Sam apart from Alex: Alex alone presses on Sam's mat about as much as Sam does.",
+            "mats": [
+                {"mac": d.mac, "name": names[n], "limits": {"ratio": 40} if ok else None, "right_before": 7 - 2 * ok + n * ok,
+                 "right_after": 7, "checked": 7, "nights_checked": 5, "nights_worse": 0}
+                for n, d in enumerate(devs)
+            ],
+        }
+    check = []
+    if phase == "checking":
+        check = [
+            {"mac": d.mac, "name": names[n], "seconds": 14 + 3 * n if step_id == "check_end" else None,
+             "state": "passed" if step_id == "check_end" else "waiting"}
+            for n, d in enumerate(devs)
+        ]
+    elif phase == "done":
+        check = [{"mac": d.mac, "name": names[n], "seconds": 14 + 3 * n, "state": "passed"} for n, d in enumerate(devs)]
+    apply = error = None
+    if scenario in ("calib_apply_failed", "calib_partial"):
+        partial = scenario == "calib_partial"
+        report = [
+            (d.mac, names[n], "new" if partial and n == 0 else "old") for n, d in enumerate(devs)
+        ]
+        texts_now = {"new": "{}'s mat has the new settings.", "old": "{}'s mat has its old settings."}
+        apply = {"state": "failed", "mats": [
+            {"mac": m, "name": n, "settings": v, "text": texts_now[v].format(n)} for m, n, v in report
+        ]}
+        error = (
+            {"code": "apply_partial", "message": " ".join(e["text"] for e in apply["mats"]) + " Try again."}
+            if partial
+            else {"code": "apply_failed", "message": "A mat did not take the new settings. Your old settings are back."}
+        )
+    elif phase == "error":
+        error = {"code": "timeout", "message": "The calibration took too long and ended. Nothing was changed."}
+    solo_done = scenario == "calib_intro_solo_done"
+    calibrated = scenario == "calib_intro_calibrated"
+    everyone = [d.mac for d in devs]
+    return {
+        "phase": phase,
+        "part": "together" if together else "solo",
+        "session_id": "" if phase == "idle" else "demo",
+        "rev": 0 if phase == "idle" else 1,
+        "apply": apply,
+        "started_at": None if phase == "idle" else now - 120,
+        "bed_id": "main_bed",
+        "error": error,
+        "mats": [
+            {"mac": d.mac, "name": names[n], "side": sides[n], "in_bed": scenario == "calib_occupied",
+             "link": "lost" if scenario == "calib_lost" and n == 0 else "streaming",
+             "weight_mmhg": None, "empty_mmhg": None}
+            for n, d in enumerate(devs)
+        ],
+        "people": [{"mac": d.mac, "name": names[n]} for n, d in enumerate(devs)],
+        "step": step,
+        "steps": steps,
+        "result": result,
+        "check": check,
+        "parts_done": {"solo": everyone if solo_done or calibrated else everyone[:1] if phase == "done" else [],
+                       "together": calibrated and not single},
+        "calibrated_at": now - 3 * 86400 if calibrated else None,
+        "needs_recalibration": {everyone[0]: "Alex's mat seems to have moved. Calibrate this bed again."} if calibrated else {},
+    }
+
+
 class _Reply:
     result: Any = None
     error: tuple[str, str] | None = None
@@ -619,18 +896,33 @@ async def _answer(
     report: str = "",
     wifi: str = "",
     mats: str = "",
+    step: str = "",
+    bed: str = "",
+    speed: float = 8,
 ) -> Any:
     """The card's WebSocket commands, answered from the demo hub."""
     command = str(msg.get("type", "")).split("/", 1)[-1]
+    calib = scenario.startswith("calib_")
+    if scenario == "calib_live" and command.startswith(("calibration_session_", "demo_")):
+        return await _live_answer(hub, command, msg, bed == "single", speed)
+    occupied = wifi == "occupied" or scenario == "calib_occupied"
     for dev in hub.devices.values():
         dev.firmware_version = 116 if wifi in ("remote", "rollback") else 105
-        if dev.engine.in_bed != (wifi == "occupied"):
-            dev.engine.in_bed = wifi == "occupied"
+        if calib and scenario != "calib_firmware":
+            dev.firmware_version = 125
+        if dev.engine.in_bed != occupied:
+            dev.engine.in_bed = occupied
             dev.engine._rev += 1  # the hub caches snapshots by this revision
+    first, second = list(hub.devices.values())[:2]
     if mats == "quiet":
-        first, second = list(hub.devices.values())[:2]
         first.last_seen = time.time() - 3 * 3600
         second.last_seen = 0.0
+    elif scenario == "calib_offline":
+        first.last_seen = time.time() - 3 * 3600
+    elif calib:
+        first.last_seen = second.last_seen = time.time()
+    if command == "calibration_session_subscribe":
+        return _calibration_state(hub, scenario, step, bed == "single")
     if command in ("ble_scan_wifi", "change_wifi", "change_wifi_status"):
         return await _wifi_answer(hub, command, msg, wifi)
     if command == "get_sleep_data":
@@ -639,6 +931,8 @@ async def _answer(
         await ws_get_sleep_data.__wrapped__(_demo_hass(hub), reply, {"id": 1, **msg})
         if reply.error:
             raise web.HTTPBadRequest(text=reply.error[1])
+        if bed == "single":
+            return {**reply.result, "partner": None, "bed": None, "beds": [], "devices": [reply.result["device"]]}
         return reply.result
     if command == "get_sleep_history":
         reply = _Reply()
@@ -650,8 +944,8 @@ async def _answer(
         return reply.result
     if command == "list_devices":
         return {
-            "devices": _devices(hub),
-            "beds": _enrich_beds_with_persons(None, hub.list_beds()),
+            "devices": _devices(hub)[: 1 if bed == "single" else None],
+            "beds": [] if bed == "single" else _enrich_beds_with_persons(None, hub.list_beds()),
             "persons": [],
             "areas": AREAS,
             "hub": {"lan_host": "192.0.2.10", "tls_port": 8445, "http_port": 8085, "enable_http": True},
@@ -682,7 +976,10 @@ def make_app(hub: OpenThingsHub) -> web.Application:
     async def ws(request: web.Request) -> web.Response:
         q = request.query
         return web.json_response(
-            await _answer(hub, await request.json(), q.get("scenario", ""), q.get("report", ""), q.get("wifi", ""), q.get("mats", ""))
+            await _answer(
+                hub, await request.json(), q.get("scenario", ""), q.get("report", ""), q.get("wifi", ""),
+                q.get("mats", ""), q.get("step", ""), q.get("bed", ""), float(q.get("speed", 8)),
+            )
         )
 
     async def index(_request: web.Request) -> web.FileResponse:

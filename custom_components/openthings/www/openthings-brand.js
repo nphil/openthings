@@ -10,6 +10,7 @@ export const OT_BRAND = Object.freeze({
   cardTag: "openthings-sleep-card",
   editorTag: "openthings-sleep-card-editor",
   wizardTag: "openthings-onboarding-wizard",
+  calibrationTag: "openthings-calibration-wizard",
   uploadUrl: "/api/openthings/import_withings",
   exportUrl: "/api/openthings/export",
   firmwareUploadUrl: "/api/openthings/upload_firmware",

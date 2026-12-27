@@ -154,7 +154,7 @@ def bed_occupied(hub: Any, mac: str) -> bool:
         return False
     bed = dev.bed_id.strip()
     return any(
-        other.model == MODEL_WSM02 and other.engine.in_bed
+        other.model == MODEL_WSM02 and (other.engine.in_bed or hub.bed_calibration.running(other.mac))
         for other in hub.devices.values()
         if other is dev or (bed and other.bed_id.strip() == bed)
     )

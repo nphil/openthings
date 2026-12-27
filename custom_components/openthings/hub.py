@@ -31,11 +31,12 @@ from .calibration import (
     OP_SET_CALIB,
     OP_START,
     OP_STOP,
-    compute_spot_recommendation,
+    clamp_dp_enter,
     decode_telemetry_packet,
     derive_live_key,
     encode_control_packet,
 )
+from .calibration_session import WEIGHT_UNIT, CalibrationManager
 from .certs import ensure_tls_certificates
 from .const import (
     BED_SIDE_LEFT,
@@ -198,6 +199,10 @@ DEFAULT_HW_SETTINGS: dict[str, bool] = {
 # copy was written; it is not known, so each comes back off and the owner turns it on again.
 PRIVACY_SETTINGS_OFF_ON_STALE_RECOVERY = ("microphone_snoring", "snore_clips", "debug_streams")
 
+# What the presence entities read from a snapshot; held as it was while a calibration runs.
+_HELD_SNAPSHOT_KEYS = (
+    "in_bed", "bed_state", "bed_state_since_ts", "bed_state_reason", "asleep", "likely_asleep", "sleep_stage",
+)
 
 def _opt_stamp(value: Any) -> float:
     """A saved epoch-seconds stamp, 0.0 when absent or unusable."""
@@ -574,6 +579,11 @@ class OpenThingsHub:
         self._live_key_withheld: set[str] = set()
         self.rekey = RekeyManager(self)
         self.wifi_remote = WifiRemoteManager(self)
+        self.bed_calibration = CalibrationManager(
+            self, None if hass is None else Path(hass.config.path("openthings_data")) / "calibration"
+        )
+        # mac -> (monotonic deadline, occupied, snapshot presence keys) kept while a calibration runs
+        self._presence_holds: dict[str, tuple[float, bool, dict[str, Any]]] = {}
         self._wifi_ota: dict[str, dict[str, Any]] = {}
         # mac -> target version of a staged update that ran out of time (shown by the update entity)
         self._wifi_ota_expired: dict[str, int] = {}
@@ -834,8 +844,76 @@ class OpenThingsHub:
         return partners[0]
 
     def get_sleep_snapshot(self, mac: str) -> dict[str, Any]:
-        """Return current sleep snapshot, applying dual-mat fusion on shared beds."""
+        """Current sleep snapshot; during a calibration the presence keys keep their old values."""
         norm = normalize_mac(mac)
+        snap = self._live_sleep_snapshot(norm)
+        hold = self._presence_hold(norm)
+        return {**snap, **hold[2]} if hold is not None and snap else snap
+
+    # -- presence held for a calibration --------------------------------
+
+    def hold_presence(self, macs: list[str], ttl_s: float) -> None:
+        """Freeze what the presence entities of ``macs`` report, for at most ``ttl_s``."""
+        until = time.monotonic() + ttl_s
+        for mac in macs:
+            norm = normalize_mac(mac)
+            dev = self.devices.get(norm)
+            if dev is None:
+                continue
+            snap = self.get_sleep_snapshot(norm)
+            held = {key: snap[key] for key in _HELD_SNAPSHOT_KEYS if key in snap}
+            self._presence_holds[norm] = (until, self.presence_occupied(norm), held)
+
+    def _presence_hold(self, mac: str) -> tuple[float, bool, dict[str, Any]] | None:
+        hold = self._presence_holds.get(mac)
+        if hold is not None and time.monotonic() >= hold[0]:
+            del self._presence_holds[mac]
+            return None
+        return hold
+
+    def presence_held(self, mac: str) -> bool:
+        return self._presence_hold(normalize_mac(mac)) is not None
+
+    def presence_occupied(self, mac: str) -> bool:
+        """Whether this mat's sleeper counts as in bed (the held value during a calibration)."""
+        norm = normalize_mac(mac)
+        hold = self._presence_hold(norm)
+        if hold is not None:
+            return hold[1]
+        dev = self.devices.get(norm)
+        return bool(dev and dev.engine.occupied)
+
+    def end_presence_hold(self, macs: list[str], since: int, ts: int) -> None:
+        """After a calibration: take over what each mat last said, then lift the holds and tell once.
+
+        ``since`` is when the session began: only the mat's own reports from then on count, from
+        events (left out of the night) or live frames, whichever is newest. From that report back,
+        rows and events no longer decide who is in bed now. The holds are lifted whatever fails.
+        """
+        try:
+            for mac in macs:
+                dev = self.devices.get(normalize_mac(mac))
+                if dev is None:
+                    continue
+                try:
+                    engine = dev.engine
+                    if engine.mat_report_ts < since or engine.mat_in_bed is None:
+                        continue
+                    if engine.mat_in_bed != engine.in_bed:
+                        self._tick_sleep(dev)
+                        engine.ingest_event(EVENT_IN_BED if engine.mat_in_bed else EVENT_OUT_OF_BED, ts)
+                        self._tick_sleep(dev)
+                    engine.live_cutoff = max(engine.live_cutoff, engine.mat_report_ts)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Could not update presence after the calibration")
+        finally:
+            for mac in macs:
+                self._presence_holds.pop(normalize_mac(mac), None)
+            for mac in macs:
+                self._notify_update(normalize_mac(mac))
+
+    def _live_sleep_snapshot(self, norm: str) -> dict[str, Any]:
+        """Return current sleep snapshot, applying dual-mat fusion on shared beds."""
         dev = self.devices.get(norm)
         if dev is None or dev.model != MODEL_WSM02:
             return {}
@@ -1276,8 +1354,8 @@ class OpenThingsHub:
     def is_mat_stale(self, mac: str) -> bool:
         """True when a sleep mat seen before has stopped reporting (see presence.py)."""
         dev = self.devices.get(normalize_mac(mac))
-        if dev is None or dev.model != MODEL_WSM02:
-            return False
+        if dev is None or dev.model != MODEL_WSM02 or self.presence_held(dev.mac):
+            return False  # held for a calibration: the entities keep their values
         return mat_is_stale(dev.last_seen, bool(dev.engine.in_bed), time.time())
 
     def mat_freshness(self, mac: str) -> str:
@@ -1348,6 +1426,7 @@ class OpenThingsHub:
     def _notify_update(self, mac: str) -> None:
         if self.hass is not None and async_dispatcher_send is not None:
             async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{mac}")
+        self.bed_calibration.hub_changed()
 
     def _notify_device_and_partner(self, mac: str) -> None:
         self._notify_update(mac)
@@ -1400,6 +1479,8 @@ class OpenThingsHub:
         p_forest_enter: int = 0,
         exit_empty_ticks: int = 0,
         calib_flags: int = 0,
+        ratio: int = 0,
+        weight: int = 0,
     ) -> tuple[int, bool]:
         norm = normalize_mac(mac)
         dev = self.devices.get(norm)
@@ -1422,6 +1503,8 @@ class OpenThingsHub:
             p_forest_enter=p_forest_enter,
             exit_empty_ticks=exit_empty_ticks,
             calib_flags=calib_flags,
+            ratio=ratio,
+            weight=weight,
             reply_port=self.bound_udp_port,
         )
         self._calib_sent_ts[(norm, seq)] = time.monotonic()
@@ -1515,6 +1598,7 @@ class OpenThingsHub:
         self._calib_last_frame[mac] = payload
         hist = self._calib_history.setdefault(mac, deque(maxlen=300))
         hist.append(payload)
+        matched_dev.engine.note_mat_report(bool(frame["in_bed"]), int(self.bed_calibration.wall()))
 
         if echo_seq > 0:
             waiter = self._calib_ack_waiters.pop((mac, echo_seq), None)
@@ -1778,16 +1862,8 @@ class OpenThingsHub:
             return {"ok": False, "error": "not_found", "mac": norm}
         opts = dict(params or {})
 
-        if action == "evaluate_spot":
-            empty_mmhg = opts.get("empty_mmhg")
-            if empty_mmhg is not None:
-                empty_mmhg = float(empty_mmhg)
-            occ_samples = list(opts.get("samples") or [])
-            try:
-                recommendation = compute_spot_recommendation(empty_mmhg, occ_samples)
-            except ValueError as err:
-                return {"ok": False, "error": "not_enough_samples", "message": str(err), "mac": norm}
-            return {"ok": True, "mac": norm, "recommendation": recommendation}
+        if action in ("capture_baseline", "save_profile", "reset_defaults") and self.bed_calibration.running(norm):
+            return {"ok": False, "error": "calibration_running", "mac": norm}
 
         if action == "rearm_http":
             self.queue_device_command(norm, "live")
@@ -1820,7 +1896,7 @@ class OpenThingsHub:
             raw_pf = int(opts.get("p_forest_enter") or 0)
             raw_exit = int(opts.get("exit_empty_ticks") or 0)
             cal_enabled = bool(opts.get("cal_enabled", True))
-            dp_enter = max(120, min(800, raw_dp)) if raw_dp > 0 else 0
+            dp_enter = clamp_dp_enter(raw_dp, dev.firmware_version)
             pf_enter = max(450, min(800, raw_pf)) if raw_pf > 0 else 0
             exit_ticks = max(8, min(30, raw_exit)) if raw_exit > 0 else 0
             kwargs = {
@@ -1829,6 +1905,9 @@ class OpenThingsHub:
                 "p_forest_enter": pf_enter,
                 "exit_empty_ticks": exit_ticks,
                 "calib_flags": 1 if cal_enabled else 0,
+                # The partner rule comes from a calibration; a manual save keeps it.
+                "ratio": int(dev.calibration_profile.get("partner_ratio") or 0),
+                "weight": round(float(dev.calibration_profile.get("partner_weight_mmhg") or 0) * 100 / WEIGHT_UNIT),
             }
         elif action == "reset_defaults":
             op = OP_RESET_CALIB
@@ -1895,9 +1974,12 @@ class OpenThingsHub:
                 "calib_rev": int(ack.get("calib_rev") or 0),
                 "saved_at": time.time(),
             }
-            for meta_k in ("spot_label", "fit_grade", "empty_mmhg", "occupied_mmhg", "delta_mmhg", "bcg_amp", "ml_pct"):
-                if meta_k in opts and opts[meta_k] is not None:
-                    profile[meta_k] = opts[meta_k]
+            # A manual save replaces whatever a moved mat was still waiting to have switched off.
+            profile.pop("needs_recalibration", None)
+            profile.pop("pending_off", None)
+            profile.pop("limits_cleared", None)
+            profile.pop("limits_lost", None)
+            profile.pop("resets_left", None)
             dev.calibration_profile = profile
             self._schedule_save()
         elif action == "reset_defaults":
@@ -1962,6 +2044,7 @@ class OpenThingsHub:
             )
         sha1 = hashlib.sha1(image).hexdigest()  # noqa: S324
 
+        self.bed_calibration.rearm(norm)
         old = self._wifi_ota.pop(norm, None)
         if old is not None:
             self._wifi_ota_by_token.pop(old["token"], None)
@@ -2012,7 +2095,10 @@ class OpenThingsHub:
             return None
         for other in self.devices.values():
             same_bed = other.mac == dev.mac or (dev.bed_id and other.bed_id == dev.bed_id)
-            if same_bed and other.model == MODEL_WSM02 and other.engine.in_bed:
+            # A calibration leaves events out, and it has people moving on the bed.
+            if same_bed and other.model == MODEL_WSM02 and (
+                other.engine.in_bed or self.bed_calibration.running(other.mac)
+            ):
                 return other.name
         return None
 
@@ -2077,13 +2163,19 @@ class OpenThingsHub:
         self._wifi_ota_by_token.pop(staged["token"], None)
         return True
 
+    def _wifi_ota_held(self, mac: str, staged: dict[str, Any]) -> bool:
+        """Whether a staged image must wait: someone in the bed, or limits an older build misreads."""
+        return self.bed_occupied_blocker(mac) is not None or not self.bed_calibration.ready_for_build(
+            mac, staged["target_version"]
+        )
+
     def _wifi_ota_session_nudge_status(self, dev: OpenThingsDevice) -> int:
         """Return status=2555 once per stage/offer so WSM02 closes session and runs OTA."""
         staged = self._wifi_ota.get(dev.mac)
         if staged is None:
             return 0
-        if int(staged.get("bytes_served") or 0) == 0 and self.bed_occupied_blocker(dev.mac) is not None:
-            staged["held"] = True  # remembered, so the nudge is armed again once the bed is empty
+        if int(staged.get("bytes_served") or 0) == 0 and self._wifi_ota_held(dev.mac, staged):
+            staged["held"] = True  # remembered, so the nudge is armed again once it may be offered
             return 0  # held: the offer is not made, so no nudge is spent either
         if staged.pop("held", None) and int(staged.get("offers") or 0) == 0:
             # The offer was held (or handed back) while the bed was occupied; the one reopen nudge
@@ -2265,8 +2357,12 @@ class OpenThingsHub:
                 self._archive_dirty = True
                 _LOGGER.exception("Failed saving compressed OpenThings sleep archive")
 
-    async def async_save_storage(self) -> None:
-        """Persist both the compressed redundant archive and the lean HA .storage mirror now."""
+    async def async_save_storage(self) -> bool:
+        """Persist both the compressed redundant archive and the lean HA .storage mirror now.
+
+        False when one of them could not be written.
+        """
+        saved = True
         if self._archive_save_handle is not None:
             try:
                 self._archive_save_handle.cancel()
@@ -2275,6 +2371,7 @@ class OpenThingsHub:
             self._archive_save_handle = None
         if self._archive_store is not None and self.hass is not None:
             await self._async_save_archive_only()
+            saved = not self._archive_dirty
         if self._store is not None:
             try:
                 await self._store.async_save(
@@ -2282,6 +2379,8 @@ class OpenThingsHub:
                 )
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Failed saving OpenThings HA storage mirror")
+                saved = False
+        return saved
 
     def _build_storage_payload(self, max_nights: int | None = None) -> dict[str, Any]:
         return {
@@ -2806,6 +2905,7 @@ class OpenThingsHub:
         await self.async_load_storage()
         await self.rekey.async_load()
         await self.wifi_remote.async_load()
+        await self.bed_calibration.async_load()
         await self._load_debug_rows()
         await self._load_mat_reports()
         await self._load_snore_clips()
@@ -2887,6 +2987,8 @@ class OpenThingsHub:
             )
 
     async def async_stop(self) -> None:
+        # First: a running calibration releases the bed and stops its streams.
+        await self.bed_calibration.async_stop()
         self._stopping = True
         if self._stale_unsub is not None:
             self._stale_unsub()
@@ -3149,6 +3251,14 @@ class OpenThingsHub:
                 if not staged.get("held_logged"):
                     staged["held_logged"] = True
                     _LOGGER.info("Holding Wi-Fi OTA offer mac=%s while the bed is occupied", dev.mac)
+            elif staged is not None and not self.bed_calibration.ready_for_build(
+                dev.mac, staged["target_version"]
+            ):
+                # An older build: the mat's partner limits are reset first; offered once it has.
+                staged["held"] = True
+                if not staged.get("held_logged"):
+                    staged["held_logged"] = True
+                    _LOGGER.info("Holding Wi-Fi OTA offer mac=%s until its calibration limits are cleared", dev.mac)
             elif staged is not None:
                 staged.pop("held_logged", None)
                 if staged["offers"] < staged["max_offers"]:
@@ -3245,6 +3355,7 @@ class OpenThingsHub:
             self._tick_sleep(dev)
             dev.engine.ingest_event(ev_type, epoch)
             self._tick_sleep(dev)
+            self.bed_calibration.after_upload(dev.mac)
             if ev_type in (EVENT_ASLEEP, EVENT_AWAKE):
                 evidence = parse_sleep_push_evidence(params.get("data"))
                 if evidence:
@@ -3417,6 +3528,8 @@ class OpenThingsHub:
         elif mtype == 1 and data_str:
             dev.engine.ingest_maint_summary(data_str)
         self._tick_sleep(dev)
+        if rows:
+            self.bed_calibration.after_upload(dev.mac)
         self._touch_device(dev, request, t0)
         _LOGGER.info(
             "Maint ingested mac=%s type=%s rows=%d in_bed=%s",
@@ -3446,6 +3559,7 @@ class OpenThingsHub:
         action = params.get("action", "store")
         aid = dev.engine.ingest_activity(action, params)
         self._refresh_partner_signal(dev)
+        self.bed_calibration.after_upload(dev.mac)
         dev.active_activity_id = aid
         self._touch_device(dev, request, t0)
         _LOGGER.info(
@@ -3492,6 +3606,7 @@ class OpenThingsHub:
             self._ingest_device_measures(dev, params)
         # Before anyone is told: rows can end one stay, and that decides how the other mat is read.
         self._refresh_partner_signal(dev)
+        self.bed_calibration.after_upload(dev.mac)
 
         self._touch_device(dev, request, t0)
         self._notify_device_and_partner(dev.mac)
@@ -3582,13 +3697,13 @@ class OpenThingsHub:
             self._expire_wifi_ota(mac, staged)
             self._notify_update(mac)
             return web.Response(status=404, text="Not found")
-        if int(staged.get("bytes_served") or 0) == 0 and self.bed_occupied_blocker(mac) is not None:
-            # Offered, but someone got into the bed since: nothing is written. A transfer that has
-            # begun is always finished. The offer is handed back for the next check-in.
+        if int(staged.get("bytes_served") or 0) == 0 and self._wifi_ota_held(mac, staged):
+            # Offered, but someone got into the bed (or was calibrated) since: nothing is written. A
+            # transfer that has begun is always finished. The offer is handed back for the next check-in.
             staged["offers"] = max(0, int(staged.get("offers") or 0) - 1)
             staged["close_nudges"] = min(int(staged.get("close_nudges") or 0), staged["offers"])
             staged["held"] = True
-            _LOGGER.info("Refused Wi-Fi OTA download mac=%s while the bed is occupied", mac)
+            _LOGGER.info("Refused Wi-Fi OTA download mac=%s: bed occupied or calibration limits set", mac)
             return web.Response(status=503, headers={"Retry-After": "120"}, text="Bed occupied")
 
         image: bytes = staged["image"]
