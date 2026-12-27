@@ -47,6 +47,13 @@ NAP_MIN_BREAK_S = 30 * 60
 NAP_MIN_MAIN_STAY_S = 6 * 3600
 NAP_MIN_MAIN_SLEEP_S = 4 * 3600
 NAP_MIN_SLEEP_S = 20 * 60
+# For the regularity pillar: a stay under REGULARITY_NAP_MAX_STAY_S that lies within
+# REGULARITY_NAP_NEAR_S of a longer one is a nap, not a bedtime (see _is_nap_by_times).
+REGULARITY_NAP_MAX_STAY_S = 4 * 3600
+REGULARITY_NAP_NEAR_S = 10 * 3600
+# Deep and REM are judged in minutes against this night, so a short night cannot reach the
+# full mark with a good share of very little sleep.
+FULL_NIGHT_S = 450 * 60
 
 
 def _nap_break(stay_s: int, sleep_before_s: int, break_s: int, sleep_after_s: int) -> bool:
@@ -673,22 +680,12 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
         span_s if use_span else derived_bed_s,
     )
 
-    if is_presleep_lounging and sleep_start_ts is not None and sleep_end_ts is not None and sleep_end_ts > sleep_start_ts:
-        sleep_span_s = sleep_end_ts - sleep_start_ts
-        occupied_sleep_s = total_sleep_s + waso_s
-        use_sleep_span = occupied_sleep_s == 0 or sleep_span_s <= occupied_sleep_s + 3600
-        sleep_window_s = max(occupied_sleep_s, sleep_span_s if use_sleep_span else occupied_sleep_s)
-        efficiency = (
-            round(_clamp((total_sleep_s / sleep_window_s) * 100.0), 1)
-            if sleep_window_s > 0
-            else None
-        )
-    else:
-        efficiency = (
-            round(_clamp((total_sleep_s / time_in_bed_s) * 100.0), 1)
-            if time_in_bed_s > 0
-            else None
-        )
+    # Time asleep over all time in bed, awake time before and after the sleep included.
+    efficiency = (
+        round(_clamp((total_sleep_s / time_in_bed_s) * 100.0), 1)
+        if time_in_bed_s > 0
+        else None
+    )
 
     wakeup_count = None if prefer_samples_for_stages else _pick_int("wakeupcount", min_val=0)
     if wakeup_count is None and ordered:
@@ -862,20 +859,37 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
     }
 
 
+def _is_nap_by_times(night: NightSession, nights: list[NightSession]) -> bool:
+    """True when ``night`` is a short stay close to a full night in ``nights``.
+
+    Judged from start and end alone: the peers of a frozen fusion input carry no minutes,
+    so `_nap_break` cannot be used here.
+    """
+    return night.end_ts - night.start_ts < REGULARITY_NAP_MAX_STAY_S and any(
+        n.end_ts - n.start_ts >= REGULARITY_NAP_MAX_STAY_S
+        and max(n.start_ts - night.end_ts, night.start_ts - n.end_ts) <= REGULARITY_NAP_NEAR_S
+        for n in nights
+    )
+
+
 def regularity_peers(night: NightSession, peer_nights: list[NightSession]) -> list[NightSession]:
-    """The up-to-7 preceding substantial nights the regularity pillar compares against."""
+    """The up-to-7 preceding substantial nights, without naps, the regularity pillar compares against."""
+    earlier = [
+        n for n in peer_nights if n.night_id != night.night_id and n.start_ts < night.start_ts
+    ]
+    known = [*earlier, night]
     return [
         n
-        for n in peer_nights
-        if n.night_id != night.night_id
-        and n.start_ts < night.start_ts
-        and (n.end_ts - n.start_ts) >= 3600
+        for n in earlier
+        if (n.end_ts - n.start_ts) >= 3600 and not _is_nap_by_times(n, known)
     ][-7:]
 
 
-def _regularity_score(night: NightSession, peer_nights: list[NightSession]) -> float:
-    """Compare bedtime and wake time consistency against recent substantial nights."""
+def _regularity_score(night: NightSession, peer_nights: list[NightSession]) -> float | None:
+    """Compare bedtime and wake time consistency against recent substantial nights (None for a nap)."""
     others = regularity_peers(night, peer_nights)
+    if _is_nap_by_times(night, others):
+        return None
     if not others:
         return 85.0
 
@@ -916,8 +930,7 @@ def compute_withings_score(
     if m["stages_unknown"]:
         depth_p = None  # no stage split to judge: left out of the score, not scored as 0
     elif m["total_sleep_s"] > 0:
-        restorative_pct = ((m["deep_s"] + m["rem_s"]) / m["total_sleep_s"]) * 100.0
-        depth_p = _clamp((restorative_pct / 40.0) * 100.0)
+        depth_p = _clamp((m["deep_s"] + m["rem_s"]) / (0.40 * FULL_NIGHT_S) * 100.0)
     else:
         depth_p = 0.0
 
@@ -968,7 +981,7 @@ def compute_withings_score(
     pillars = {
         "duration": round(duration_p, 1),
         "depth": None if depth_p is None else round(depth_p, 1),
-        "regularity": round(regularity_p, 1),
+        "regularity": None if regularity_p is None else round(regularity_p, 1),
         "interruptions": round(inter_p, 1),
         "time_to_sleep": round(tts_p, 1),
         "time_to_wakeup": round(ttw_p, 1),
@@ -991,10 +1004,9 @@ def compute_recovery_score(night: NightSession) -> dict[str, Any]:
     elif m["total_sleep_s"] > 0:
         deep_pct = (m["deep_s"] / m["total_sleep_s"]) * 100.0
         rem_pct = (m["rem_s"] / m["total_sleep_s"]) * 100.0
-        eff = m["efficiency"] if m["efficiency"] is not None else 85.0
-        deep_sub = _clamp((deep_pct / 18.0) * 100.0)
-        rem_sub = _clamp((rem_pct / 22.0) * 100.0)
-        arch_p = _clamp(deep_sub * 0.35 + rem_sub * 0.35 + eff * 0.30)
+        deep_sub = _clamp(m["deep_s"] / (0.18 * FULL_NIGHT_S) * 100.0)
+        rem_sub = _clamp(m["rem_s"] / (0.22 * FULL_NIGHT_S) * 100.0)
+        arch_p = _clamp(deep_sub * 0.35 + rem_sub * 0.35 + m["efficiency"] * 0.30)
         if deep_pct + rem_pct >= 38.0:
             insights.append(f"Deep+REM ratio {round(deep_pct + rem_pct)}%")
     else:
@@ -1026,7 +1038,7 @@ def compute_recovery_score(night: NightSession) -> dict[str, Any]:
     else:
         dip_p = 75.0
 
-    ahi = m["ahi"] or 0.0
+    ahi = m["ahi"]
     snore_pct = (
         ((m["snoring_s"] / max(60, m["total_sleep_s"])) * 100.0)
         if m["total_sleep_s"] > 0
@@ -1034,11 +1046,13 @@ def compute_recovery_score(night: NightSession) -> dict[str, Any]:
     )
     bp = m["breathing_prob"] or 0
     mic_max = m["mic_max"] or 0
-    breath_p = _clamp(100.0 - ahi * 4.5 - snore_pct * 1.4 - max(0, bp - 20) * 0.5)
+    breath_p: float | None = None  # no breathing result: left out of the score, not scored as perfect
+    if ahi is not None:
+        breath_p = _clamp(100.0 - ahi * 4.5 - snore_pct * 1.4 - max(0, bp - 20) * 0.5)
+        breath_p = _clamp(breath_p - min(12.0, max(0, mic_max - 8000) / 1000.0))
     if mic_max > 8000:
-        breath_p = _clamp(breath_p - min(12.0, (mic_max - 8000) / 1000.0))
         insights.append("Acoustic spike detected during session")
-    if ahi >= 5.0:
+    if ahi is not None and ahi >= 5.0:
         insights.append(f"Elevated AHI ({ahi:.1f}/hr)")
     elif snore_pct >= 15.0:
         insights.append(f"Snoring {round(snore_pct)}% of sleep")
@@ -1067,7 +1081,7 @@ def compute_recovery_score(night: NightSession) -> dict[str, Any]:
         "architecture": None if arch_p is None else round(arch_p, 1),
         "hrv_recovery": round(hrv_p, 1),
         "cardiac_dip": round(dip_p, 1),
-        "breathing_acoustics": round(breath_p, 1),
+        "breathing_acoustics": None if breath_p is None else round(breath_p, 1),
         "restfulness": round(rest_p, 1),
     }
     return {

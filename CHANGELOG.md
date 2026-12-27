@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
+
+### Changed
+Your stored nights are scored anew with these rules, so past scores change too. The scores in Home Assistant's own history graphs stay as they were recorded.
+- **Naps no longer count as bedtimes.** A nap made the nights of the following week look irregular and cost them up to 11 points. A nap gets no regularity rating of its own either.
+- **Short nights score lower.** Deep and REM sleep now count in minutes against a night of 7.5 hours, not as a share of the night, so two hours of sleep cannot get full marks for depth. Extra light sleep no longer lowers a long night. This applies to the Sleep Score and to Recovery.
+- **Sleep efficiency is the time asleep divided by all time in bed.** It could read 100 % after hours awake in bed. Watching something in bed now lowers it, but it does not touch the Sleep Score.
+- **Recovery leaves out breathing when the mat sent no result for it**, instead of counting it as perfect.
 
 ### Added
 - **Your nights for other apps.** The new read-only service `openthings.get_nights` returns the stored nights of your sleep mats: sleep stages, heart rate, breathing, heart rate variability, snoring minutes and sleep score, corrected for a partner exactly as on the card. Use it in another app, a script or a template. It contains no sound and no hardware address, and OpenThings sends nothing anywhere by itself. The format is described in `docs/NIGHTS_SERVICE.md`.

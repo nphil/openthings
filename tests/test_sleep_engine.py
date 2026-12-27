@@ -815,8 +815,8 @@ def test_persistent_sleep_onset_ignores_presleep_projector_and_activity_flickers
     assert m["total_sleep_s"] == 360 * 60
     assert m["wakeup_count"] == 1
     assert m["waso_s"] == 15 * 60
-    # Active sleep-window efficiency = 360 / 375 = 96% (not dragged down by 98m movie time)
-    assert m["efficiency"] >= 95.0
+    # Efficiency counts all time in bed, the 98 min before sleep too: 360 of 473 min
+    assert m["efficiency"] == 76.1
     # Interruptions pillar is realistic (not crushed to 0 by pre-sleep awake time)
     assert night.withings_score["pillars"]["interruptions"] >= 80.0
     # Hypnogram detail reclassifies pre-sleep flickers as Awake (0)
