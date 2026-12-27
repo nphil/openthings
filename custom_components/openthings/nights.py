@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 
-from .const import BED_SIDE_LEFT, BED_SIDE_RIGHT, DOMAIN, MODEL_WSM02
+from .const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MODEL_WSM02, find_registry_device
 from .hub import OpenThingsHub
 
 MAX_NIGHTS = 50
@@ -106,7 +106,7 @@ async def async_get_nights(hass: HomeAssistant, hub: OpenThingsHub, data: dict[s
     for dev in hub.devices.values():
         if dev.model != MODEL_WSM02:
             continue
-        entry = registry.async_get_device(identifiers={(DOMAIN, dev.mac)})
+        entry = find_registry_device(registry, dev.mac)
         if entry is not None:
             known[entry.id] = (entry, dev)
     asked = data.get("device_id") or list(known)

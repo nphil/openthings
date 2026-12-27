@@ -72,12 +72,12 @@ def _hub(*, shared: bool = False, days: int = 1) -> OpenThingsHub:
 
 @pytest.fixture
 def ask(monkeypatch: pytest.MonkeyPatch) -> Any:
-    def _device(identifiers: set[tuple[str, str]]) -> Any:
+    def _devices(identifiers: set[tuple[str, str]]) -> list[Any]:
         ((domain, mac),) = identifiers
         assert domain == DOMAIN
-        return SimpleNamespace(id=f"device-{mac[-2:]}", name_by_user=None, name=f"Mat {mac[-2:]}")
+        return [SimpleNamespace(id=f"device-{mac[-2:]}", name_by_user=None, name=f"Mat {mac[-2:]}")]
 
-    monkeypatch.setattr(nights_mod.dr, "async_get", lambda _h: SimpleNamespace(async_get_device=_device))
+    monkeypatch.setattr(nights_mod.dr, "async_get", lambda _h: SimpleNamespace(async_get_devices=_devices))
     people = {"person.alex": SimpleNamespace(name="Alex")}
     hass: Any = SimpleNamespace(states=SimpleNamespace(get=people.get))
 

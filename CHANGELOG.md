@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `openthings.get_nights` no longer writes a deprecation warning to the Home Assistant log.
+
 ## 0.13.0
 
 ### Changed
