@@ -1,7 +1,7 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.13.0";
-import "./openthings-onboarding-wizard.js?v=0.13.0";
-import { calibrationWasRunning } from "./openthings-calibration-wizard.js?v=0.13.0";
-import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.13.0";
+import { OT_BRAND } from "./openthings-brand.js?v=0.13.1";
+import "./openthings-onboarding-wizard.js?v=0.13.1";
+import { calibrationWasRunning } from "./openthings-calibration-wizard.js?v=0.13.1";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.13.1";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },

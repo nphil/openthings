@@ -208,6 +208,9 @@ extern uint8_t yow_v111_no_pulse(void);
 #endif
 #endif
 #endif
+#ifdef YOW_V126
+#include "pump_v126.h"
+#endif
 
 V101_FN int yow_presence_hook(
     void *ctx,
@@ -295,7 +298,17 @@ V101_FN int yow_presence_hook(
 
 #ifdef YOW_V125
     /* What the mat feels is the partner: no heartbeat of its own counts, neither for getting in nor for staying. */
+#ifdef YOW_V126
+    /* The mat's own refill is as little a sleeper as the partner is. */
+    uint8_t run = v126_run();
+    if (run != 0u) {
+        v126_air(st, p_dc, press_mmhg100, sample_count);
+    }
+    uint8_t refill = (st->fast_in_bed == 0u) ? v126_refill(st, press_mmhg100, run, (ret != 0) ? 1u : 0u) : 0u;
+    uint8_t partner = (refill != 0u) ? 1u : yow_v125_partner(cb, p_dc);
+#else
     uint8_t partner = yow_v125_partner(cb, p_dc);
+#endif
     if (partner != 0u) {
         p_forest = 0;
         stock_falling = 0u; /* the stay ends by the count of quiet ticks, never at once */
@@ -512,6 +525,10 @@ V101_FN int yow_presence_hook(
         }
     }
 
+#ifdef YOW_V126
+    /* Someone the stock presence found during the refill still counts as just found when the refill is over. */
+    if (refill == 0u || stock_now == 0u)
+#endif
     st->prev_stock_pres = stock_now;
 
     /* Publish 25 Hz DSP state under seqlock for tcpip_thread UDP frames. */

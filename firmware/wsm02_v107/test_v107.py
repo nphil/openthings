@@ -47,6 +47,7 @@ PINNED_IMAGES = {
     "123": "83b2849593f1fc9d83081b0053e6030c105da6017983349a2b8b69bc0521d494",
     "124": "0a29157831303f77a4f0fb5817b1a3a9163592652ef381219f0216e8dc02e937",
     "125": "56cb8ac6a8baa3edc13f7827d2a41145b82d738797780e4de2e746b369bb40a3",
+    "126": "8db6eab79ac3d1b2c011de445665db45f70926e954c1e409d2829f61f54df91c",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -2097,6 +2098,324 @@ class PresenceExit125(PresenceExit124):
         self.assertEqual(self.new.sim_get_dp_enter_min(), 3000, "clamped")
 
 
+class PresenceExit126(PresenceExit125):
+    """126 behaves like 125 (every test above) except in the first 5 minutes of stock's daily refill.
+
+    The refill tests run at the mat's rate, 125 calls a second with a presence tick every 250, because the empty level
+    follows the pump call by call. Pressures are raw; PUMP is what the pump adds in a second (seen: 1.07 to 1.30 mmHg)."""
+
+    SOFT, PUMP = 2860, 130  # 28.6 mmHg before its refill, 39.3 after
+    PUMPING, WAITING, RELEASING = 3, 9, 4
+    PUMPS = [(air, rate) for air in (2200, 2860) for rate in (107, 130)]
+    NOON = 1_800_000_000
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.plain125_dir, cls.plain125 = cls.new_dir, cls.new
+        cls.new_dir, cls.new = B.compile_host_sim(("-DYOW_PRESENCE_V111", "-DYOW_V124", "-DYOW_V125", "-DYOW_V126"))
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        for p in Path(cls.plain125_dir).iterdir():
+            p.unlink(missing_ok=True)
+        Path(cls.plain125_dir).rmdir()
+
+    def start(self, sim):
+        super().start(sim)
+        sim.sim_set_pump(0)
+        sim.sim_set_clock(self.NOON, 0)
+        self.state, self.run_start, self.target = 0, 0, 4000
+        self.calls, self.air, self.weight = 0, float(self.SOFT), 0.0
+        self.stock_stops, self.rate = False, self.PUMP
+
+    def noon(self, sim=None, air=None, drift=0, rate=PUMP):
+        """An empty soft mat two minutes before its refill."""
+        self.start(sim or self.new)
+        self.air, self.rate = float(air or self.SOFT), rate
+        self.drift = drift
+        self.sim.sim_set_signals(0, 0)
+        self.sim.sim_set_dc_range(drift, int(self.air) - drift - 20, self.DC_MAX)
+        self.assertEqual(self.run_for(120, 0), {0})
+        self.assertEqual(self.sim.sim_get_idle_ref(), int(self.air) - drift)
+
+    def pump(self, target=4000, now=True):
+        self.state, self.target = self.PUMPING, target
+        if now:
+            self.run_start = self.NOON + self.calls // 125
+        self.sim.sim_set_pump(self.state)
+
+    def run_for(self, seconds, score, weight=None, moving=1.5, stock=0, leak=0.0, shake=0):
+        """Runs the mat for some seconds and returns the set of reports. The weight on it changes to `weight` (0.01 mmHg)
+        evenly over `moving` seconds. Stock ends the refill at its target, looked at every 50 calls like on the mat."""
+        reports = set()
+        step = 0.0 if weight is None else (weight - self.weight) / (moving * 125)
+        for i in range(int(seconds * 125)):
+            if weight is not None and i < moving * 125:
+                self.weight += step
+            if self.state == self.PUMPING:
+                self.air += self.rate / 125 - leak
+            elif self.state == self.RELEASING:
+                self.air -= 1.0
+            press = int(self.air + self.weight) + (shake if i % 2 else -shake)
+            self.calls += 1
+            if self.calls % 50 == 0:
+                if self.stock_stops and stock and self.state:
+                    self.state = 0  # stock's presence ends the run, and it starts over once that is gone
+                elif self.stock_stops and not stock and self.state == 0 and press < 3000:
+                    self.pump()
+                elif self.state == self.PUMPING and press >= self.target:
+                    self.state = self.WAITING if self.target > 4000 else 0
+                    self.waited = self.calls
+                elif self.state == self.WAITING and self.calls - self.waited >= 60 * 125:
+                    self.state = self.RELEASING
+                elif self.state == self.RELEASING and press <= 4000:
+                    self.state = 0
+                self.sim.sim_set_pump(self.state)
+            self.sim.sim_set_clock(self.NOON + self.calls // 125, self.run_start)
+            self.sim.sim_set_sample_count(20000 + self.calls)
+            reports.add(self.sim.sim_step(press, self.calls % 250 == 0, score, stock))
+        return reports
+
+    def seconds_until(self, report, limit, score, weight=None, moving=1.5, **kw):
+        start, target = self.weight, self.weight if weight is None else weight
+        for s in range(limit):
+            now = start + (target - start) * min(1.0, (s + 1) / moving)
+            if report in self.run_for(1, score, weight=now, moving=1.0, **kw):
+                return s + 1
+        return None
+
+    # ---- the refill itself -------------------------------------------------
+    def test_the_refill_is_nobody_whatever_the_score_says(self):
+        self.noon(self.plain125)
+        self.pump()
+        self.assertIn(1, self.run_for(20, 900), "control: 125 takes its own pump for a person")
+        for stock in (0, 1):
+            for drift in (0, 500, -300):
+                self.noon(drift=drift)
+                self.pump()
+                self.assertEqual(self.run_for(20, 900), {0})
+                for score in (900, 1021, 700, 228, 58) * 2:  # the noise echoes in the score for a while
+                    self.assertEqual(self.run_for(12, score, stock=stock), {0}, (score, stock, drift))
+                self.assertEqual(self.run_for(60, 0), {0})
+                self.assertEqual(self.state, 0)
+                self.assertAlmostEqual(self.new.sim_get_idle_ref(), int(self.air) - drift, delta=100)
+
+    def test_the_new_level_is_known_as_soon_as_the_pump_stops(self):
+        for before in (2050, 2860, 2990):
+            self.noon(air=before)
+            self.pump()
+            self.run_for(20, 900)
+            self.assertAlmostEqual(self.new.sim_get_idle_ref(), self.air, delta=400)
+
+    def test_the_pump_may_shake_the_mat(self):
+        for shake in (5, 40):
+            self.noon()
+            self.pump()
+            self.assertEqual(self.run_for(12, 900, shake=shake), {0})
+            self.assertAlmostEqual(self.new.sim_get_idle_ref(), self.air, delta=400)
+            self.asleep_on_a_soft_mat()
+            self.run_for(4, 0, weight=150)
+            self.pump()
+            self.run_for(12, 20, shake=shake)
+            self.assertLessEqual(self.seconds_until(0, 60, 20), 45)
+
+    def test_the_rare_run_to_150_mmhg_is_nobody(self):
+        self.noon()
+        self.pump(target=15000)
+        self.assertEqual(self.run_for(180, 900), {0})
+        self.assertGreater(self.air, 4400)
+        self.assertEqual(self.run_for(80, 900), {0})
+        self.assertEqual(self.state, 0)
+        self.assertEqual(self.run_for(600, 58), {0})
+        self.assertAlmostEqual(self.new.sim_get_idle_ref(), self.air, delta=100)
+        self.assertLessEqual(self.seconds_until(1, 30, 900, weight=2500), 9)
+
+    # ---- sleepers around it ------------------------------------------------
+    def test_a_sleeper_after_the_refill_is_seen_at_once(self):
+        for wait in (0, 5, 30, 100, 160, 285, 600):
+            for weight, moving in ((2500, 1.0), (2500, 6.0), (700, 2.0)):
+                self.noon()
+                self.pump()
+                self.run_for(10 + wait, 100)
+                self.assertEqual(self.state, 0)
+                entered = self.seconds_until(1, 30, 900, weight=weight, moving=moving)
+                self.assertIsNotNone(entered, (wait, weight))
+                self.assertLessEqual(entered, moving + 7, (wait, weight))
+                self.assertAlmostEqual(self.new.sim_get_stay_ref(), self.air, delta=250)
+                self.assertEqual(self.run_for(120, 900), {1})
+                self.assertLessEqual(self.seconds_until(0, 60, 0, weight=0), 36, "and leaves as fast as ever")
+
+    def test_a_sleeper_getting_in_while_it_pumps_is_seen_at_once(self):
+        # their weight takes the mat over 40 mmHg, which ends the refill
+        for moving in (0.5, 1.5, 4.0):
+            self.noon()
+            self.pump()
+            self.assertEqual(self.run_for(3, 100), {0})
+            entered = self.seconds_until(1, 30, 900, weight=2500, moving=moving)
+            self.assertLessEqual(entered, moving + 7)
+            self.assertAlmostEqual(self.new.sim_get_stay_ref(), self.air, delta=400)
+            self.assertEqual(self.run_for(60, 900), {1})
+
+    def test_the_level_never_runs_ahead_of_the_air(self):
+        for air, rate in self.PUMPS:
+            self.noon(air=air, rate=rate)
+            self.pump()
+            for _ in range(16):
+                self.run_for(1, 900, weight=self.weight + 100, moving=1.0)
+                self.assertLessEqual(self.new.sim_get_idle_ref(), self.air + 5, (air, rate))
+
+    def test_the_calibrated_entry_limit_sees_a_sleeper_who_settles_in_slowly(self):
+        # the first three get in while it pumps, slower than the pump itself in the worst case
+        cases = [(at, moving) for at in (-9, -8, -6, 0, 4, 40) for moving in (1.5, 5.0, 8.0, 16.0)]
+        for (wait, moving), (air, rate) in ((c, p) for c in cases for p in self.PUMPS):
+            self.noon(air=air, rate=rate)
+            self.run_for(600, 0)  # long enough for the rule to work
+            self.new.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+            self.pump()
+            self.run_for(9 + wait, 228)
+            self.new.sim_set_signals(300, 9000)
+            entered = self.seconds_until(1, 320, 900, weight=1650, moving=moving)
+            self.assertIsNotNone(entered, (wait, moving, air, rate))
+            # on a very soft mat this light sleeper stays under 44 mmHg, so there the 5 minutes count
+            self.assertLessEqual(entered, moving + 7 if self.air + 1650 > 4410 else 306, (wait, moving, air, rate))
+
+    def test_the_calibrated_partner_stays_the_partner_across_the_refill(self):
+        self.noon(air=2200)
+        self.run_for(600, 0)
+        self.new.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+        self.pump()
+        self.assertEqual(self.run_for(60, 900), {0})
+        self.new.sim_set_signals(1299, 2279)
+        self.assertEqual(self.run_for(900, 1021, weight=900), {0})
+
+    def test_nobody_is_hidden_for_longer_than_five_minutes(self):
+        # the lightest sleeper, and a mat that leaks and never reaches 40 mmHg
+        for leak in (0.0, 1.04):
+            for score, stock in ((900, 0), (300, 1)):
+                self.noon()
+                self.pump()
+                self.assertEqual(self.run_for(15, 228, leak=leak), {0})
+                entered = self.seconds_until(1, 400, score, weight=300, stock=stock, leak=leak)
+                self.assertIsNotNone(entered, (leak, score, stock))
+                self.assertLessEqual(15 + entered, 306)
+                self.assertEqual(self.state, self.PUMPING if leak else 0)
+
+    def test_a_leaking_mat_that_starts_over_and_over_does_not_start_the_time_over(self):
+        self.noon()
+        self.pump()
+        self.stock_stops = True
+        self.run_for(10, 100, leak=1.04)
+        entered = None
+        for minute in range(20):  # stock's presence comes and goes, so its run starts again and again
+            for stock, seconds in ((0, 45), (1, 5)):
+                if entered is None and 1 in self.run_for(seconds, 900 if not stock else 300, weight=135, stock=stock, leak=1.04):
+                    entered = self.calls // 125 - 120
+        self.assertIsNotNone(entered)
+        self.assertLessEqual(entered, 360)
+
+    def test_a_person_only_the_stock_presence_sees_is_not_forgotten(self):
+        self.noon()
+        self.pump()
+        self.run_for(5, 228)
+        self.assertEqual(self.run_for(3, 300, weight=300, stock=1), {0})
+        self.assertEqual(self.seconds_until(1, 400, 300, stock=1, weight=1200) <= 5, True, "more weight than air explains")
+        # a stock presence that comes and goes with the noise leaves nothing behind
+        self.noon()
+        self.pump()
+        self.run_for(20, 228, stock=1)
+        self.assertEqual(self.run_for(300, 0, stock=0), {0})
+        self.assertLessEqual(self.seconds_until(1, 30, 300, stock=1, weight=1200), 3)
+
+    def test_other_pressure_work_hides_nobody(self):
+        # a flat mat, one far too full and the check after a power cut run with someone on the mat
+        for state in (1, 2, 4, 5, 6, 7, 8, 9):
+            for start in (0, 1, self.NOON - 300, self.NOON + 5000):  # none, long ago, over, a clock that was set back
+                self.start(self.new)
+                self.sim.sim_set_pump(state)
+                self.sim.sim_set_clock(self.NOON, start)
+                self.assertEqual(self.idle(self.EMPTY + self.LIE, 900, 10), 1, (state, start))
+
+    # ---- getting up around it ----------------------------------------------
+    def asleep_on_a_soft_mat(self, sim=None, weight=4000, **mat):
+        self.noon(sim, **mat)
+        self.assertIsNotNone(self.seconds_until(1, 20, 900, weight=weight))
+        self.assertEqual(self.run_for(120, 900), {1})
+
+    def test_getting_up_just_before_the_refill_still_ends_the_stay(self):
+        for sim, leaves in ((self.plain125, False), (self.new, True)):
+            for before, (air, rate) in ((b, p) for b in (2, 6, 12, 25) for p in self.PUMPS):
+                self.asleep_on_a_soft_mat(sim, air=air, rate=rate)
+                self.assertIn(1, self.run_for(before, 0, weight=150))
+                self.pump()
+                left = self.seconds_until(0, 600, 20)
+                if leaves:
+                    self.assertIsNotNone(left, before)
+                    self.assertLessEqual(left, 45)
+                    for score in (900, 700, 228, 58):  # the echo of the pump does not bring them back
+                        self.assertEqual(self.run_for(20, score), {0}, before)
+                elif before < 12:
+                    self.assertIsNone(left, "control: in 125 the new air weighs as someone")
+
+    def test_lying_partly_back_down_during_the_refill_keeps_the_weight(self):
+        self.asleep_on_a_soft_mat()
+        self.run_for(4, 0, weight=150)
+        self.pump()
+        self.assertEqual(self.run_for(2, 0), {1})
+        self.assertEqual(self.run_for(4, 100, weight=1600), {1})
+        self.assertGreater(self.air + self.weight - self.new.sim_get_stay_ref(), 1200)
+        self.assertEqual(self.run_for(600, 20), {1}, "in bed with no heartbeat felt")
+        self.assertLessEqual(self.seconds_until(0, 60, 0, weight=0), 36)
+
+    def test_lying_back_down_slowly_while_it_pumps_keeps_the_weight(self):
+        cases = ((1300, 4.0), (1300, 8.0), (1100, 4.0), (1100, 8.0))
+        for (weight, moving), (air, rate) in ((c, p) for c in cases for p in self.PUMPS):
+            self.asleep_on_a_soft_mat(air=air, rate=rate)
+            self.assertEqual(self.run_for(20, 120, weight=0), {1})  # off the middle, still felt
+            self.pump()
+            self.assertEqual(self.run_for(10, 60, weight=weight, moving=moving), {1})
+            self.assertGreater(self.air + self.weight - self.new.sim_get_stay_ref(), weight - 100)
+            self.assertEqual(self.run_for(600, 20), {1}, (weight, moving))
+
+    def test_on_the_edge_during_a_refill_stays_in_bed(self):
+        self.asleep_on_a_soft_mat()
+        self.run_for(20, 120, weight=300)
+        self.pump()
+        self.assertEqual(self.run_for(300, 120), {1})
+        self.assertEqual(self.run_for(60, 900, weight=4000), {1})
+
+    def test_without_a_daily_run_every_call_is_125s(self):
+        import random
+
+        rng = random.Random(126)
+        for calibrated in (False, True):
+            for sim in (self.plain125, self.new):
+                self.start(sim)
+                if calibrated:
+                    sim.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+            changes, last = 0, 0
+            for _ in range(1500):
+                press = self.EMPTY + rng.choice((-1500, 0, 0, 0, 60, 240, 450, 700, 900, 1300, 1600, 4000, 4000, 6000))
+                score = rng.choice((0, 0, 20, 58, 102, 147, 228, 313, 684, 900, 1021))
+                stock, peak, movement = rng.choice((0, 0, 0, 1)), rng.randrange(2500), rng.randrange(12000)
+                state, ago = rng.randrange(10), rng.choice((None, 300, 5000))
+                for _ in range(rng.choice((1, 3, 10, 40, 100))):
+                    tick = rng.random() < 0.8
+                    out = []
+                    for sim in (self.plain125, self.new):
+                        sim.sim_set_pump(state)
+                        sim.sim_set_clock(self.NOON, 0 if ago is None else self.NOON - ago)
+                        sim.sim_set_signals(peak, movement)
+                        report = sim.sim_step(press, tick, score, stock)
+                        out.append((report, sim.sim_get_idle_ref(), sim.sim_get_stay_ref(), sim.sim_get_stay_lie(),
+                                    sim.sim_get_partial(), sim.sim_get_empty_ticks(), sim.sim_get_dead_ticks()))
+                    self.assertEqual(out[0], out[1])
+                    changes += out[0][0] != last
+                    last = out[0][0]
+            self.assertGreater(changes, 30, "the walk gets in and out often enough to mean something")
+
+
 class PresenceImage111(unittest.TestCase):
     """The same exit rule through the real build 111 image: the hook in the extension calls the code linked into the holes."""
 
@@ -2223,6 +2542,110 @@ class PresenceImage125(PresenceImage124):
             for _ in range(60):
                 step(8700, 720, 420, 6200)
             self.assertIn(0, [step(4700 + w, s, p, m) for w, s, p, m in E.LEFT_WITH_PARTNER for _ in range(30)][:46])
+
+
+class PresenceImage126(PresenceImage125):
+    """The same rules through the real 126 image."""
+
+    VARIANT = "126"
+
+
+class Refill126(unittest.TestCase):
+    """The daily refill as the mat runs it: stock's own pressure control (0x96F4) decides when to pump, and its state byte
+    is what the presence hook of the real image reads. 125 next to 126."""
+
+    STATE_BYTE = 0x1FFF0D66
+
+    @classmethod
+    def setUpClass(cls):
+        if not B.STOCK_PATH.is_file():
+            raise unittest.SkipTest("set WSM02_STOCK_PATH")
+        cls.stock = B.read_pinned(B.STOCK_PATH)
+        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126")}
+
+    def test_the_acquisition_task_keeps_the_state_in_that_byte(self):
+        # 0x7FAE ldr r5,=state; 0x7FB2 ldrb.w fp,[r5]; ... 0x7FCE bl 0x96F4; 0x7FD2 strb r0,[r5]
+        for image in (self.stock, *self.images.values()):
+            word = lambda va: struct.unpack_from("<I", image, C.app_offset(va))[0]
+            self.assertEqual(word(0x812C), self.STATE_BYTE)
+            self.assertEqual(image[C.app_offset(0x7FAE) : C.app_offset(0x7FAE) + 2].hex(), "5f4d")
+            self.assertEqual(image[C.app_offset(0x7FD2) : C.app_offset(0x7FD2) + 2].hex(), "2870")
+
+    def mat(self, variant, mmhg, hour):
+        mat = BootMat(self.images[variant], mmhg)
+        am, u = mat.am, mat.am.uc
+        self.score, self.stock_present = 0, 0
+        for va in (0x318D8, 0x28780, 0x9040, 0x9E6C, 0x9C58):
+            am.stub_return(va, lambda uc: 0)
+        clock = bytearray(0x24)
+        struct.pack_into("<i", clock, 8, hour)  # tm_hour; tm_wday 0 = Sunday, so no weekday run
+        u.mem_write(mat.CTX, bytes(clock))
+        am.stub_return(0x4B120, lambda uc: mat.CTX)
+        window = 0x20009100  # stock's average over the last readings: +8 the average, +0x10 "full"
+        am.stub_return(0x4D3C2, lambda uc: window)
+        am.stub_return(0x4D3F2, lambda uc: (uc.mem_write(window, struct.pack("<5I", 0, 0, uc.reg_read(UC_ARM_REG_R1), 0, 1)) or 0))
+        ctx = 0x20009400
+
+        def stock_step(uc):
+            for off, fmt, value in ((0, "<I", 20000), (0x0C, "<i", 0), (0x2B4, "<i", 2840), (0x2B8, "<i", 9000), (0x2C8, "<i", 3000),
+                                    (0x2E8, "<i", 250), (0x304, "<h", 1), (0x306, "<h", self.score), (0x30C, "<i", self.stock_present)):
+                uc.mem_write(ctx + off, struct.pack(fmt, value))
+            return 1
+
+        am.stub_return(0x458CC, stock_step)
+        self.weight = 0.0
+
+        def tick():
+            """2 s: five pressure readings of the acquisition task, then one presence tick."""
+            for _ in range(5):
+                state = u.mem_read(self.STATE_BYTE, 1)[0]
+                state = mat.call(0x96F4, state, self.stock_present, round((mat.mmhg + self.weight) * 100), mat.now)
+                u.mem_write(self.STATE_BYTE, bytes([state]))
+                if mat.duty:
+                    mat.mmhg += 0.55  # about 1.4 mmHg a second, as on the mats
+            mat.now += 2
+            u.mem_write(B.STACK, struct.pack("<I", 0xCAFEBABE))
+            for reg, value in ((UC_ARM_REG_SP, B.STACK), (UC_ARM_REG_R0, ctx), (UC_ARM_REG_R1, round((mat.mmhg + self.weight) * 100)),
+                               (UC_ARM_REG_R2, 0x22), (UC_ARM_REG_R3, 0x33), (UC_ARM_REG_LR, B.STOP | 1)):
+                u.reg_write(reg, value)
+            am.call_at_hook(C.PRESENCE_STEP_HOOK_VA)
+            u.reg_write(UC_ARM_REG_R0, 0x20009900)
+            am.call_at_hook(C.PRESENCE_GET_HOOK_VA)
+            return u.reg_read(UC_ARM_REG_R0), u.mem_read(self.STATE_BYTE, 1)[0]
+
+        return mat, clock, tick
+
+    def test_noon_with_an_empty_bed(self):
+        for variant, expected in (("125", 1), ("126", 0)):
+            mat, clock, tick = self.mat(variant, 28.6, hour=11)
+            for _ in range(40):
+                self.assertEqual(tick(), (0, 0), "before noon nothing pumps")
+            struct.pack_into("<i", clock, 8, 12)
+            mat.am.uc.mem_write(mat.CTX, bytes(clock))
+            seen, states = 0, []
+            for i in range(60):
+                self.score = 900 if i < 20 else 58
+                report, state = tick()
+                seen |= report
+                states.append(state)
+            self.assertEqual(states[0], 3, "stock's daily run")
+            self.assertEqual(states[-1], 0)
+            self.assertTrue(40 <= mat.mmhg < 41.5, mat.mmhg)
+            self.assertEqual(seen, expected, variant)
+        self.weight, self.score = 25.0, 900
+        self.assertIn(1, [tick()[0] for _ in range(6)], "a sleeper two minutes after the refill is seen at once")
+
+    def test_getting_in_while_it_pumps(self):
+        mat, clock, tick = self.mat("126", 28.6, hour=11)
+        for _ in range(40):
+            tick()
+        struct.pack_into("<i", clock, 8, 12)
+        mat.am.uc.mem_write(mat.CTX, bytes(clock))
+        self.assertEqual(tick()[1], 3)
+        self.weight, self.score = 25.0, 900
+        reports = [tick() for _ in range(6)]
+        self.assertEqual(reports[0][1], 0, "the weight ends the refill")
+        self.assertIn(1, [r for r, _ in reports])
 
 
 class AdminV112Host(unittest.TestCase):
@@ -3663,6 +4086,10 @@ class RecorderImage125(RecorderImage):
     VARIANT = "125"
 
 
+class RecorderImage126(RecorderImage):
+    VARIANT = "126"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -4993,10 +5420,18 @@ class AdminV124Image(AdminV123Image):
     VARIANT = "124"
 
 
+class Recorder126(Recorder124):
+    VARIANT = "126"
+
+
 class Recorder125(Recorder124):
     """125 moves code around the recorder but changes nothing in it."""
 
     VARIANT = "125"
+
+
+class AdminV126Image(AdminV124Image):
+    VARIANT = "126"
 
 
 class AdminV125Image(AdminV124Image):
@@ -5428,6 +5863,12 @@ class BootSelftest125(BootSelftest124):
 
     VARIANT, PRIOR = "125", "124"
     MOVED = (*BootSelftest124.MOVED, *(va for _, va, _ in C.hole_commands_for("125")))
+
+
+class BootSelftest126(BootSelftest125):
+    """The same boot path on 126. Its rule sits in the hook file, so the functions behind the hook moved."""
+
+    VARIANT, PRIOR = "126", "125"
 
 
 if __name__ == "__main__":

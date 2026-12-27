@@ -46,6 +46,8 @@ HOST_HARNESS_C = r"""
 
 uint8_t host_ctx[0x400];
 uint32_t host_next_hr_peak = 0, host_next_movement = 0;
+uint8_t host_pump_state = 0; /* stock's pressure control and the start of its last daily run, read by 126 */
+uint32_t host_pump_start = 0;
 uint8_t host_db_sp = 1;
 int host_db_rc = 0;
 int32_t host_next_ret = 0;
@@ -400,6 +402,8 @@ void sim_set_sensitive(uint8_t val) { host_db_sp = val; host_db_rc = 0; }
 void sim_set_vitals(int32_t hr2, int32_t bcg_amp) { host_next_hr2 = hr2; host_next_bcg_amp = bcg_amp; }
 void sim_set_dp_norm(int32_t dp_norm) { host_next_dp_norm = dp_norm; }
 void sim_set_signals(uint32_t hr_peak, uint32_t movement) { host_next_hr_peak = hr_peak; host_next_movement = movement; }
+void sim_set_pump(uint8_t state) { host_pump_state = state; }
+void sim_set_clock(uint32_t now, uint32_t run_start) { host_epoch_now = now; host_pump_start = run_start; }
 #ifdef YOW_V125
 void sim_set_partner_rule(uint8_t ratio, uint8_t weight, uint16_t entry) {
     host_yow_state.cal_enabled = 1;
@@ -568,6 +572,8 @@ def compile_host_sim(defines=()):
     lib.sim_set_vitals.argtypes = [ctypes.c_int32, ctypes.c_int32]
     lib.sim_set_dp_norm.argtypes = [ctypes.c_int32]
     lib.sim_set_signals.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    lib.sim_set_pump.argtypes = [ctypes.c_uint8]
+    lib.sim_set_clock.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
     if "-DYOW_V125" in defines:
         lib.sim_set_partner_rule.argtypes = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint16]
         lib.sim_get_limits.restype = ctypes.c_uint16

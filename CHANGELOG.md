@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.13.1
 
 ### Fixed
 - `openthings.get_nights` no longer writes a deprecation warning to the Home Assistant log.
+
+### Firmware
+- **Test build 126: a mat no longer takes its own refill for a person.** When it is low on air, a mat pumps itself up around noon. One mat reported someone in an empty bed because of that, for an hour. With 126 the refill does not count as someone getting in, and it does not keep someone "in bed" who has just got up. Install it by naming version `126`; the recommended firmware stays `119`.
 
 ## 0.13.0
 

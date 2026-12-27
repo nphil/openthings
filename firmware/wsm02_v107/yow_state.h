@@ -51,7 +51,7 @@ typedef struct {
     int32_t last_delta_p;
 #endif
     uint32_t saved_sync_flags;
-    uint8_t dead_ticks;
+    union { uint8_t dead_ticks; uint8_t pump_ticks; }; /* pump_ticks: 126, out of bed (pump_v126.h) */
     uint8_t prev_stock_pres;
     uint8_t boot_warmed;
     uint8_t pending_cmd;

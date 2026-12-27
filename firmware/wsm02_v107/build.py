@@ -206,7 +206,9 @@ def build(source, variant="109"):
     "124": 123 whose presence exit also needs the heartbeat score of an empty mat (presence_v111.h, YOW_V124), so
     someone lying on the edge with little weight on the mat stays in bed;
     "125": 124 whose live frame (version 2) carries the movement signal and the heartbeat peak of the stock presence
-    step (YOW_V125) in place of the weight difference, which the hub works out itself, and the microphone level.
+    step (YOW_V125) in place of the weight difference, which the hub works out itself, and the microphone level;
+    "126": 125 that asks stock's pressure control whether it is moving air (pump_v126.h, YOW_V126): the daily refill of
+    an empty mat is no longer taken for someone getting in, and its air does not weigh as someone.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -244,6 +246,8 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V124")
             if variant in C.V125:
                 v112.append("-DYOW_V125")
+            if variant in C.V126:
+                v112.append("-DYOW_V126")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [
