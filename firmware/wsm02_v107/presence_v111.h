@@ -23,6 +23,13 @@
  * 125 (YOW_V125): a calibration can tell the two apart for one bed (yow_v125_partner). Off until the hub has set its
  * two limits, and then 124's rule stands for everyone the limits do not name as the partner.
  *
+ * 127 (YOW_V127): the hour really ends a stay (bug B42). Stock forgets the pressure levels it learned every day at
+ * 11:59; when it then learns a wrong one, the empty mat scores 218 minute after minute. Above 200 that counted as
+ * someone alive and started the hour over for ever. Now yow_presence_hook counts every tick in bed since the last score
+ * above 240 (V127_CLEAR), whatever else is true, and when the hour is over nothing holds the stay and a lower score is
+ * no heartbeat. Until then 127 decides exactly like 126. Someone on the edge of the mat went 22 minutes without a score
+ * above 240 at most.
+ *
  * State (see yow_state.h): in bed partial_cnt/partial_hi (tick count), stay_ref, stay_lie; out of bed
  * idle_ref and idle_hold (ticks the empty level has looked different). */
 #ifndef PRESENCE_V111_H
@@ -72,7 +79,11 @@ V124_FN void yow_v111_stay_end(void) {
 
 /* 1 when weight has been on the mat for a while with no heartbeat: awake, whatever the stock flag says. */
 V124_FN uint8_t yow_v111_no_pulse(void) {
+#ifdef YOW_V127
+    return (uint8_t)(YOW_STATE->partial_hi >> 7); /* V111_ASLEEP_BLOCK times V127_NO_PULSE */
+#else
     return (v111_partial_get(YOW_STATE) >= V111_ASLEEP_BLOCK) ? 1u : 0u;
+#endif
 }
 #endif
 
@@ -165,7 +176,11 @@ V111_FN void yow_v111_stay_begin(int32_t base_p, int32_t p_dc) {
  * stay_lie follow the weight (down fast, up slowly). */
 V111_FN void yow_v111_alive(int32_t p_dc) {
     volatile yow_state_t *const st = YOW_STATE;
+#ifdef YOW_V127
+    st->partial_hi &= 0x0Fu; /* the hour is the hook's */
+#else
     v111_partial_set(st, 0);
+#endif
     int32_t load = p_dc - (int32_t)st->stay_ref;
     if (st->stay_ref != 0u && load > 0) {
         int32_t lie = st->stay_lie;
@@ -191,17 +206,26 @@ V111_FN uint8_t yow_v111_stay_tick(int32_t p_dc, int16_t p_forest) {
         thr = V111_FLOOR;
     }
 #ifdef YOW_V124
+#ifndef YOW_V127
     uint32_t n = v111_partial_get(st);
     if (n >= V124_PARTIAL_MAX) {
         return 0;
     }
+#endif
     if (load >= thr) {
         if (p_forest > 150) {
             return 1;
         }
         p_forest = V124_NOBODY; /* enough weight: no score needed */
     }
+#ifdef YOW_V127
+    uint8_t hi = st->partial_hi;
+    if (hi < V111_ASLEEP_BLOCK * V127_NO_PULSE) {
+        st->partial_hi = (uint8_t)(hi + V127_NO_PULSE);
+    }
+#else
     v111_partial_set(st, (uint16_t)(n + 1u));
+#endif
     if (p_forest < V124_NOBODY) {
         return 0;
     }

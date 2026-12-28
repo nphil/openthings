@@ -320,6 +320,29 @@ V101_FN int yow_presence_hook(
 #define V125_SCORE p_forest
 #endif
 
+#ifdef YOW_V127
+    /* An hour in bed without one clear heartbeat (presence_v111.h): what the mat feels is nobody. */
+    uint8_t nobody = 0;
+    if (ret != 0 && st->fast_in_bed != 0u) {
+        uint32_t n = ((uint32_t)st->partial_hi << 8) | st->partial_cnt;
+        if (p_forest > V127_CLEAR) {
+            n &= 0xF000u;
+        } else if ((n & V127_HOUR) != V127_HOUR) {
+            n++;
+        } else {
+            nobody = 1u;
+            p_forest = 0;
+        }
+        st->partial_cnt = (uint8_t)n;
+        st->partial_hi = (uint8_t)(n >> 8);
+    }
+#define V127_SOMEBODY (nobody == 0u)
+#define V127_STAY_SCORE V125_SCORE
+#else
+#define V127_SOMEBODY 1
+#define V127_STAY_SCORE p_forest
+#endif
+
     if (st->fast_in_bed == 0) {
         if (st->boot_warmed == 0u) {
             st->enter_high_cnt = 0;
@@ -448,7 +471,7 @@ V101_FN int yow_presence_hook(
                 st->exit_ema = (uint16_t)((st->exit_ema + boost) >> 1);
 #ifdef YOW_PRESENCE_V111
                 yow_v111_alive(p_dc);
-            } else if (V125_SLEEPER && yow_v111_stay_tick(p_dc, p_forest) != 0u) {
+            } else if (V125_SLEEPER && yow_v111_stay_tick(p_dc, V127_STAY_SCORE) != 0u && V127_SOMEBODY) {
                 /* Weight on the mat, no heartbeat shown: in bed and awake. Nothing counts towards an exit. */
                 st->empty_ticks = 0;
                 st->dead_ticks = 0;

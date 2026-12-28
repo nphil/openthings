@@ -128,6 +128,8 @@ V111_STEP = 400
 V111_ADOPT_TICKS = 30
 V124_PARTIAL_MAX = 1792
 V124_NOBODY = 50
+V127_CLEAR = 240
+HOUR_ENDS_STAY_MIN_FIRMWARE = 127
 REF_SEEN = 255
 SAMPLES_PER_TICK = 250
 
@@ -144,6 +146,7 @@ class PresenceSettings:
     ratio: int = 0
     weight: int = 0  # units of 0.25 mmHg
     cal_anchor: int = 0  # captured empty level while the anchor is active
+    hour_ends: bool = False  # firmware 127: an hour without a clear heartbeat ends a stay
 
     @property
     def thresholds(self) -> tuple[int, int, int]:
@@ -162,7 +165,9 @@ class PresenceSettings:
 
 
 class PresenceModel:
-    """Port of `yow_presence_hook` (build 125, `presence_v111.h`) stepping one 2 s tick at a time.
+    """Port of `yow_presence_hook` (builds 125 to 127, `presence_v111.h`) stepping one 2 s tick at a time.
+
+    The pump rule of build 126 is left out: no calibration and no night runs during a refill.
 
     One :meth:`step` is 250 samples of the hook with constant inputs: 249 quiet samples and the
     one that runs the tick. Weights are in 0.01 mmHg. The boot warm-up is taken as over.
@@ -180,6 +185,7 @@ class PresenceModel:
         "enter_high",
         "exit_ema",
         "forest_in",
+        "hour",
         "idle_hold",
         "idle_ref",
         "in_bed",
@@ -205,6 +211,7 @@ class PresenceModel:
         self.stay_ref = 0
         self.stay_lie = 0
         self.partial = 0
+        self.hour = 0
         self.idle_ref = 0
         self.idle_hold = 0
         self.enter_high = 0
@@ -225,6 +232,7 @@ class PresenceModel:
             self.stay_ref,
             self.stay_lie,
             self.partial,
+            self.hour,
             self.idle_ref,
             self.idle_hold,
             self.enter_high,
@@ -343,6 +351,14 @@ class PresenceModel:
         pf = 0 if partner else p_forest
         if partner:
             falling = False  # the stay ends by the count of quiet ticks, never at once
+        nobody = False
+        if self.settings.hour_ends and self.in_bed:
+            if pf > V127_CLEAR:
+                self.hour = 0
+            elif self.hour < V124_PARTIAL_MAX:
+                self.hour += 1
+            else:
+                nobody, pf = True, 0
         delta = p_dc - base_p if base_p > 0 else 0
         _, p_enter, req_empty = self.settings.thresholds
 
@@ -386,7 +402,7 @@ class PresenceModel:
             self.empty = self.dead = 0
             self.exit_ema = ((self.exit_ema + max(pf, 768)) >> 1) & 0xFFFF
             self._alive(p_dc)
-        elif not partner and self._stay_tick(p_dc, pf):
+        elif not partner and self._stay_tick(p_dc, p_forest) and not nobody:
             self.empty = self.dead = 0
             falling = False
         elif dc_min > 0 and dc_span >= 300 and delta < 100 and dp_norm <= 120 and pf < 780:
@@ -416,7 +432,7 @@ class PresenceModel:
             self.in_bed = self.stock_seen = False
             self.empty = self.dead = self.idle_hold = 0
             self.idle_ref = self.stay_ref
-            self.stay_ref = self.stay_lie = self.partial = 0
+            self.stay_ref = self.stay_lie = self.partial = self.hour = 0
             self.enter_high = self.enter_drop = self.forest_in = 0
 
     def _ema_fast(self, score: int) -> None:
@@ -436,7 +452,7 @@ class PresenceModel:
         self.stay_ref = ref & 0xFFFF
         load = p_dc - ref if ref else 0
         self.stay_lie = max(0, min(65535, load))
-        self.partial = 0
+        self.partial = self.hour = 0
 
     def _idle_track(self, p_dc: int, p_forest: int) -> None:
         """`yow_v111_idle_track`: follow the empty level while the score shows nobody."""
@@ -491,7 +507,7 @@ class PresenceModel:
         load = p_dc - self.stay_ref
         threshold = max(self.stay_lie >> 2, V111_FLOOR)
         ticks = self.partial
-        if ticks >= V124_PARTIAL_MAX:
+        if ticks >= V124_PARTIAL_MAX and not self.settings.hour_ends:
             return False
         if load >= threshold:
             if p_forest > 150:
@@ -1851,6 +1867,7 @@ class CalibrationManager:
             ratio=int(frame.get("partner_ratio") or 0),
             weight=int(frame.get("partner_weight") or 0),
             cal_anchor=anchor,
+            hour_ends=firmware_at_least(dev.firmware_version, HOUR_ENDS_STAY_MIN_FIRMWARE),
         )
 
     # -- apply and check ---------------------------------------------------
