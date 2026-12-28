@@ -58,6 +58,9 @@ URL parameters, all optional and combinable:
                           moves on a `openthings/demo_next` call, to the next screen
                           (openthings/demo_deaf makes the last mat stop taking settings)
     bed=single            a bed with one mat (one sleeper)
+    clips=1               six snoring clips in the first sleeper's last night, minutes apart, with a made-up sound
+                          (with chart=snoring)
+    chart=<name>          the chart tab to open: hr, rr, hrv or snoring
     report=fail|slow      "Copy report for GitHub" answers with an error, or after 3 seconds
     mats=quiet            the first mat went quiet 3 hours ago, the second has never checked in
                           (the card shows both as not reporting: no bed state, vitals or pressure)
@@ -115,6 +118,7 @@ from custom_components.openthings.const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MO
 from custom_components.openthings.firmware_images import FirmwareBuildError  # noqa: E402
 from custom_components.openthings.hub import OpenThingsHub  # noqa: E402
 from custom_components.openthings.onboarding import classify_onboarding_error  # noqa: E402
+from custom_components.openthings.snore_clips import wav_bytes  # noqa: E402
 from custom_components.openthings.support_report import NEW_ISSUE_URL, build_support_report  # noqa: E402
 from custom_components.openthings.wifi_change import WifiChangeError, WifiChangeManager  # noqa: E402
 from custom_components.openthings.websocket_api import (  # noqa: E402
@@ -265,6 +269,26 @@ def seed_detail_rows(hub: OpenThingsHub, seed: int = 7) -> None:
                     **dict(zip(("score_awake", "score_light", "score_deep", "score_rem"), scores)),
                 }
         hub._apply_debug_rows(dev.mac, {"ASLEEP": rows})
+
+
+def _demo_clips(hub: OpenThingsHub, on: bool) -> None:
+    """Three clips inside minutes with snoring and three outside, close together like in a real night."""
+    dev = next(iter(hub.devices.values()))
+    hub._clip_index.pop(dev.mac, None)
+    if not on:
+        return
+    night = max(dev.engine.nights.values(), key=lambda n: n.start_ts)
+    snoring = [ts for ts, row in sorted(night.samples.items()) if row.snoring]
+    start = snoring[len(snoring) // 2]
+    times = [start + 9, start - 1800, start - 1190, start + 610, start + 1230, snoring[-1] + 16]
+    hub._clip_index[dev.mac] = [{"epoch": ts, "duration_s": 4.1} for ts in sorted(set(times))]
+
+
+def _demo_sound() -> bytes:
+    """Four seconds of soft noise that swells once, as a breath would."""
+    rng, rate = random.Random(4), 4076
+    level = [math.exp(-(((i / rate) - 1.8) ** 2) / 0.4) for i in range(int(4.1 * rate))]
+    return wav_bytes([int((300 + 6000 * v) * rng.uniform(-1, 1)) for v in level], rate)
 
 
 def _devices(hub: OpenThingsHub) -> list[dict[str, Any]]:
@@ -899,6 +923,7 @@ async def _answer(
     step: str = "",
     bed: str = "",
     speed: float = 8,
+    clips: bool = False,
 ) -> Any:
     """The card's WebSocket commands, answered from the demo hub."""
     command = str(msg.get("type", "")).split("/", 1)[-1]
@@ -913,6 +938,7 @@ async def _answer(
         if dev.engine.in_bed != occupied:
             dev.engine.in_bed = occupied
             dev.engine._rev += 1  # the hub caches snapshots by this revision
+    _demo_clips(hub, clips)
     first, second = list(hub.devices.values())[:2]
     if mats == "quiet":
         first.last_seen = time.time() - 3 * 3600
@@ -979,15 +1005,20 @@ def make_app(hub: OpenThingsHub) -> web.Application:
             await _answer(
                 hub, await request.json(), q.get("scenario", ""), q.get("report", ""), q.get("wifi", ""),
                 q.get("mats", ""), q.get("step", ""), q.get("bed", ""), float(q.get("speed", 8)),
+                q.get("clips", "") == "1",
             )
         )
 
     async def index(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(HERE / "index.html")
 
+    async def clip(_request: web.Request) -> web.Response:
+        return web.Response(body=_demo_sound(), content_type="audio/wav")
+
     app = web.Application()
     app.router.add_get("/", index)
     app.router.add_post("/ws", ws)
+    app.router.add_get("/api/openthings/snore_clip/{mac}/{epoch}", clip)
     app.router.add_static("/openthings/", WWW)
     return app
 

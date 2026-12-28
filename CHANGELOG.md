@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.4
+
+### Changed
+- **Snoring clips are easy to pick.** Every clip has its own button with its time under the Snoring chart. Before, the play buttons sat on the time line and covered each other when clips were a few minutes apart. An orange play sign means the mat also detected snoring around that minute, and dots in the chart show where in the night the clips are.
+
+### Fixed
+- The chart tabs (Heart Rate, Resp Rate, HRV RMSSD, Snoring) no longer run off the card on narrow phones.
+
 ## 0.13.3
 
 ### Fixed

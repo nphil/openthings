@@ -116,6 +116,7 @@
 
       const card = document.createElement("openthings-sleep-card");
       card.setConfig({ title: "Sleep Insights", show_header: true });
+      if (params.get("chart")) card._curveMetric = params.get("chart"); // ?chart=hr|rr|hrv|snoring
       card.hass = hass;
       document.getElementById("stage").appendChild(card);
       window.card = card;

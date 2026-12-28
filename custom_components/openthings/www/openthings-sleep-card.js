@@ -1,7 +1,7 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.13.3";
-import "./openthings-onboarding-wizard.js?v=0.13.3";
-import { calibrationWasRunning } from "./openthings-calibration-wizard.js?v=0.13.3";
-import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.13.3";
+import { OT_BRAND } from "./openthings-brand.js?v=0.13.4";
+import "./openthings-onboarding-wizard.js?v=0.13.4";
+import { calibrationWasRunning } from "./openthings-calibration-wizard.js?v=0.13.4";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.13.4";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -42,6 +42,11 @@ function fmtTime(epoch) {
   if (!epoch || epoch <= 0) return "--:--";
   const d = new Date(Number(epoch) * 1000);
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+// The time on a clip button: no leading zero, so that three of them fit side by side on a phone.
+function fmtClipTime(epoch) {
+  return new Date(Number(epoch) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
 // Instant sleep status for one sleeper. Returns null when the data predates the instant-sleep fields
@@ -1872,29 +1877,41 @@ export class OpenThingsSleepCard extends HTMLElement {
     await this._fetchData(true);
   }
 
-  // Play markers under the Snoring chart, one per stored clip. Nothing is drawn when the night has none.
-  _renderClipStrip(detail, series) {
-    if (!this._clipMarkersShown() || !series?.t?.length) return "";
-    const axis = chartAxis(series.t);
+  // The night's clips, oldest first. `heard`: the mat flagged snoring in that minute or the one beside it.
+  _nightClips(detail) {
+    const series = detail?.series;
+    if (!this._clipMarkersShown() || !series?.t?.length) return [];
+    const flagged = new Set();
+    (series.snoring || []).forEach((v, i) => Number(v) > 0 && flagged.add(Math.floor(Number(series.t[i]) / 60)));
+    return detail.snore_clips
+      .map((c) => Number(c.epoch))
+      .filter((epoch) => Number.isFinite(epoch))
+      .sort((a, b) => a - b)
+      .map((epoch) => {
+        const m = Math.floor(epoch / 60);
+        return { epoch, heard: [m - 1, m, m + 1].some((k) => flagged.has(k)) };
+      });
+  }
+
+  // One button per clip under the Snoring chart, with its time: clips are often minutes apart, so buttons placed on
+  // the time line would lie on top of each other. Where they sit in the night is shown by dots in the chart.
+  _renderClipList(detail) {
+    const clips = this._nightClips(detail);
+    if (!clips.length) return "";
     const cur = this._clip;
-    const marks = detail.snore_clips
-      .map((c) => ({ epoch: Number(c.epoch) }))
-      .filter((c) => Number.isFinite(c.epoch))
-      .map((c) => {
-        const pct = Math.max(3, Math.min(97, ((axis.x(c.epoch) + axis.minuteW / 2) / CHART_W) * 100));
-        const on = cur?.epoch === c.epoch;
-        const label = `${on ? "Stop" : "Play"} snoring clip at ${fmtTime(c.epoch)}`;
-        const glyph = on
-          ? `<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><rect x="2" y="2" width="6" height="6" fill="currentColor"/></svg>`
-          : `<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2.5 1.2 8.6 5 2.5 8.8z" fill="currentColor"/></svg>`;
-        return `<button type="button" class="ot-clip-mark ${on ? "on" : ""} ${on && cur.state === "loading" ? "busy" : ""}" style="left:${pct.toFixed(2)}%" data-clip="${c.epoch}" aria-label="${esc(label)}" title="${esc(label)}">${glyph}</button>`;
+    const buttons = clips
+      .map(({ epoch, heard }) => {
+        const on = cur?.epoch === epoch;
+        const label = `${on ? "Stop" : "Play"} the clip from ${fmtTime(epoch)}${heard ? ", snoring detected" : ""}`;
+        const glyph = on ? `<rect x="1.5" y="1.5" width="7" height="7" rx="1"/>` : `<path d="M2 .8 9 5 2 9.2z"/>`;
+        const cls = `ot-clip-btn${heard ? " heard" : ""}${on ? " on" : ""}${on && cur.state === "loading" ? " busy" : ""}`;
+        return `<button type="button" class="${cls}" data-clip="${epoch}" aria-label="${esc(label)}"><svg viewBox="0 0 10 10" width="10" height="10" fill="currentColor" aria-hidden="true">${glyph}</svg><span class="num">${esc(fmtClipTime(epoch))}</span></button>`;
       })
       .join("");
-    const caption = cur
-      ? `<span class="num">${cur.state === "loading" ? "Loading" : "Playing"} ${esc(fmtTime(cur.epoch))}</span><button type="button" class="ot-btn-mini" data-clip="${cur.epoch}">Stop</button>`
-      : `<span>Snoring clips: tap a marker to listen</span>`;
-    const err = this._clipError ? `<span class="ot-clip-err">${esc(this._clipError)}</span>` : "";
-    return `<div class="ot-clips"><div class="ot-clip-track">${marks}</div><div class="ot-clip-cap">${caption}${err}</div></div>`;
+    const caption = this._clipError
+      ? `<span class="ot-clip-err">${esc(this._clipError)}</span>`
+      : `Tap a time to listen${clips.some((c) => c.heard) ? " · orange = snoring detected" : ""}`;
+    return `<div class="ot-clips" role="group" aria-label="Snoring clips"><div class="ot-clip-list">${buttons}</div><div class="ot-clip-cap" aria-live="polite">${caption}</div></div>`;
   }
 
   _hwFor(mac) {
@@ -2764,6 +2781,14 @@ export class OpenThingsSleepCard extends HTMLElement {
       snoreBarsSvg = parts.join("");
       if (layers.intensity) curvePath = "";
     }
+    const clipDotsSvg = this._nightClips(detail)
+      .map(({ epoch, heard }) => {
+        const x = (axis.x(epoch) + axis.minuteW / 2).toFixed(1);
+        const on = this._clip?.epoch === epoch;
+        const line = on ? `<line x1="${x}" y1="${curveTop}" x2="${x}" y2="${H - 14}" stroke="#f59e0b" stroke-width="2.5" />` : "";
+        return `${line}<circle cx="${x}" cy="${H - 7}" r="${on ? 7 : 5.5}" fill="${heard || on ? "#f59e0b" : "#94a3b8"}" />`;
+      })
+      .join("");
 
     return `
       <div class="ot-chart-head">
@@ -2782,12 +2807,13 @@ export class OpenThingsSleepCard extends HTMLElement {
         ${afibMarks}
         ${missingSvg}
         ${snoreBarsSvg}
+        ${clipDotsSvg}
         ${confStripSvg}
         ${limbTicksSvg}
         <line id="ot-scrub-line" x1="${scrubX.toFixed(1)}" y1="4" x2="${scrubX.toFixed(1)}" y2="${H - 4}" stroke="currentColor" stroke-opacity="0.65" stroke-dasharray="3 3" style="visibility:${scrubVis}" />
       </svg>
       <div class="ot-time-axis num">${ticks.map((tk) => `<span>${esc(tk)}</span>`).join("")}</div>
-      ${this._renderClipStrip(detail, series)}
+      ${this._renderClipList(detail)}
       <div class="ot-legend">
         <span><i style="background:#4338ca"></i>Deep</span>
         <span><i style="background:#8b5cf6"></i>REM</span>
@@ -4977,17 +5003,21 @@ export class OpenThingsSleepCard extends HTMLElement {
         .ot-btn-mini.danger { background: #b91c1c; color: #fff; border-color: #b91c1c; }
         .ot-btn-mini:disabled { opacity: 0.55; cursor: default; }
         .ot-clip-del-btns { display: flex; gap: 6px; }
-        .ot-clips { margin-top: 6px; }
-        .ot-clip-track { position: relative; height: 32px; border-radius: 8px; background: var(--ot-surface); border: 1px solid var(--ot-border); }
-        .ot-clip-mark {
-          position: absolute; top: 50%; transform: translate(-50%, -50%); width: 24px; height: 24px; padding: 0;
-          border-radius: 999px; border: 1.5px solid #f59e0b; background: var(--ot-bg); color: var(--ot-fg);
-          display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+        .ot-clips { margin-top: 10px; }
+        .ot-clip-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(86px, 1fr)); gap: 8px; }
+        .ot-clip-btn {
+          min-height: 44px; padding: 6px 8px; border-radius: 10px; border: 1px solid var(--ot-border);
+          background: var(--ot-surface); color: var(--ot-fg); font: inherit; font-size: 12.5px; font-weight: 600;
+          display: inline-flex; align-items: center; justify-content: center; gap: 7px; white-space: nowrap; cursor: pointer;
+          touch-action: manipulation;
         }
-        .ot-clip-mark.on { background: #f59e0b; color: #fff; }
-        .ot-clip-mark.busy { opacity: 0.6; }
-        .ot-clip-mark:focus-visible { outline: 2px solid var(--ot-accent); outline-offset: 2px; }
-        .ot-clip-cap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--ot-muted); margin-top: 4px; }
+        .ot-clip-btn svg { flex: none; color: var(--ot-muted); }
+        .ot-clip-btn.heard svg { color: #f59e0b; }
+        .ot-clip-btn.on { background: #f59e0b; border-color: #f59e0b; color: #1c1300; }
+        .ot-clip-btn.on svg { color: inherit; }
+        .ot-clip-btn.busy { opacity: 0.6; }
+        .ot-clip-btn:focus-visible { outline: 2px solid var(--ot-accent); outline-offset: 2px; }
+        .ot-clip-cap { font-size: 11px; color: var(--ot-muted); margin: 8px 0 10px; }
         .ot-clip-err { color: #dc2626; font-weight: 600; }
         .ot-kv-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; }
         .ot-kv-list > div { display: flex; justify-content: space-between; padding: 6px 10px; border-radius: 8px; background: var(--ot-bg); }
@@ -5039,6 +5069,8 @@ export class OpenThingsSleepCard extends HTMLElement {
           .ot-night-bar { gap: 8px; }
           .ot-date-trigger { padding: 0 10px 0 11px; font-size: 12.5px; }
           .ot-seg-inline button { padding: 0 9px; font-size: 12px; }
+          .ot-chart-head .ot-seg-inline { flex-wrap: wrap; }
+          .ot-chart-head .ot-seg-inline button { flex: 1 0 auto; min-height: 32px; padding: 0 clamp(5px, 5.4vw - 14px, 9px); }
           .ot-cal-backdrop { background: rgba(2, 6, 23, 0.52); }
           .ot-cal-popover {
             left: 0 !important;

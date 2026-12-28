@@ -87,3 +87,29 @@ test("AFib marks are drawn on asleep minutes only", () => {
   assert.equal(marks.length, 1);
   assert.ok(Number(marks[0][1]) >= chartAxis(series.t).x(T0 + 5 * 60) - 0.1);
 });
+
+test("snoring clips minutes apart each get their own button with its time", () => {
+  const series = nightSeries(300);
+  series.snoring = series.t.map((_t, i) => (i >= 100 && i <= 104 ? 1 : 0));
+  const card = chartCard(series, "snoring");
+  card._hass = { ...(card._hass || {}), user: { is_admin: true } };
+  const at = [T0 + 102 * 60 + 9, T0 + 92 * 60, T0 + 112 * 60 + 7]; // ten minutes apart, not in order
+  const detail = { night_id: "n1", series, snore_clips: at.map((epoch) => ({ epoch, duration_s: 4.1 })) };
+  card._activeDetail = () => detail;
+  const list = card._renderClipList(detail);
+  const buttons = [...list.matchAll(/<button type="button" class="([^"]+)" data-clip="(\d+)" aria-label="([^"]+)">.*?<span class="num">([^<]+)<\/span><\/button>/g)];
+  assert.deepEqual(buttons.map((m) => Number(m[2])), [...at].sort((a, b) => a - b));
+  assert.equal(new Set(buttons.map((m) => m[4])).size, 3); // told apart by their time
+  assert.doesNotMatch(list, /left:/); // not placed on the time line, where they would cover each other
+  assert.deepEqual(buttons.map((m) => / heard/.test(m[1])), [false, true, false]);
+  assert.match(buttons[1][3], /^Play the clip from .*, snoring detected$/);
+  assert.equal((card._renderHypnogramSvg(detail).match(/<circle /g) || []).length, 3);
+
+  card._clip = { epoch: at[0], state: "playing" };
+  const playing = card._renderClipList(detail);
+  assert.match(playing, new RegExp(`class="ot-clip-btn heard on" data-clip="${at[0]}" aria-label="Stop the clip`));
+  assert.equal((playing.match(/<button /g) || []).length, 3); // nothing is added, so nothing moves
+  card._curveMetric = "hr";
+  assert.equal(card._renderClipList(detail), "");
+  assert.doesNotMatch(card._renderHypnogramSvg(detail), /<circle /);
+});
