@@ -297,6 +297,7 @@ V101_FN int yow_presence_hook(
     }
 
 #ifdef YOW_V125
+#define V125_SCORE (*(const int16_t *)(cb + 0x306)) /* the score as the stock step left it */
     /* What the mat feels is the partner: no heartbeat of its own counts, neither for getting in nor for staying. */
 #ifdef YOW_V126
     /* The mat's own refill is as little a sleeper as the partner is. */
@@ -312,9 +313,15 @@ V101_FN int yow_presence_hook(
     if (partner != 0u) {
         p_forest = 0;
         stock_falling = 0u; /* the stay ends by the count of quiet ticks, never at once */
+#ifdef YOW_V128
+        /* It may still be the sleeper: a beat put down to the partner breaks the silence that lets a light weight go.
+         * Out of bed the count is 0 (yow_v111_stay_end). */
+        if (st->partial_hi > V128_SILENCE && V125_SCORE >= V128_BEAT) {
+            st->partial_hi &= 0x8Fu;
+        }
+#endif
     }
 #define V125_SLEEPER (partner == 0u)
-#define V125_SCORE (*(const int16_t *)(cb + 0x306)) /* the score as the stock step left it */
 #else
 #define V125_SLEEPER 1
 #define V125_SCORE p_forest
@@ -563,7 +570,7 @@ V101_FN int yow_presence_hook(
     st->snap_base_p = base_p;
 #ifdef YOW_V125
     /* Live frame version 2: the stock step's movement signal (pft_mvt_dsp) and heartbeat peak (pft_hr_buffer_max),
-     * the two that best tell a sleeper from a partner felt through the mattress. Both change every 2 s. */
+     * the two that best tell a sleeper from a partner felt through the mattress. They change every 1 and 2 s. */
     st->snap_delta_p = *(const int32_t *)(cb + 0x2e0);
     uint32_t hr_peak = *(const uint32_t *)(cb + 0x2c0);
     st->mic_rms_snap = (uint16_t)((hr_peak > 65535u) ? 65535u : hr_peak);

@@ -13,7 +13,8 @@
  * someone itself; that enters as in 125.
  *
  * Stock keeps the start and the state of the run; pump_ticks (yow_state.h, out of bed only) counts the 5 minutes.
- * Units: 0.01 mmHg, 125 calls a second, one tick = 2 s. */
+ * Units: 0.01 mmHg, 250 calls a second, one tick = 1 s (126 and 127 were written for 125 and 2 s, so there the 5 minutes
+ * are 2.5; that covers a refill and its echo, and 128 keeps it). */
 #ifndef PUMP_V126_H
 #define PUMP_V126_H
 
@@ -51,12 +52,16 @@ static inline uint8_t v126_run(void) {
 }
 
 /* During the run, every call before the entry and exit rules. While the pump works, the empty level goes after the
- * pressure by 0.01 mmHg in five of six calls, 1.04 mmHg a second: a little less than the pump adds (1.07 to 1.30 in five
+ * pressure by 0.01 mmHg in five of twelve calls, 1.04 mmHg a second: a little less than the pump adds (1.07 to 1.30 in five
  * refills). So it cannot take the weight of someone who gets in meanwhile for air, however slowly they do; what it lags,
  * under 4 mmHg, yow_v111_idle_track catches up. Never past where the refill ends, and in bed only once the weight counts
  * as gone (the limit of yow_v111_stay_tick). */
 LIVE_NOINLINE void v126_air(volatile yow_state_t *st, int32_t p_dc, int32_t press, uint32_t call) {
+#ifdef YOW_V128
+    if (PUMP_STATE != 3u || call % 12u > 4u) { /* 250 calls a second: 126 and 127 rise 2.08 mmHg a second, over the pump */
+#else
     if (PUMP_STATE != 3u || call % 6u == 0u) {
+#endif
         return;
     }
     volatile uint16_t *level = &st->idle_ref;

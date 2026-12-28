@@ -49,6 +49,7 @@ PINNED_IMAGES = {
     "125": "56cb8ac6a8baa3edc13f7827d2a41145b82d738797780e4de2e746b369bb40a3",
     "126": "8db6eab79ac3d1b2c011de445665db45f70926e954c1e409d2829f61f54df91c",
     "127": "220728abea936904c0b2a5e29fb7a308a80e9c5e1ba181a4241dcfd9d44a7a5d",
+    "128": "31593224258c5cfe519dde706f4c2c02bb2d0fca1f6ce2463a76f7096f81583d",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -1496,6 +1497,8 @@ class PresenceExit111(unittest.TestCase):
 
     EMPTY, LIE, DC_MIN, DC_MAX = 4700, 4000, 4300, 9000
 
+    HOUR = 1800  # ticks a weight without a heartbeat holds a stay; 1,792 since 124
+
     @classmethod
     def setUpClass(cls):
         cls.new_dir, cls.new = B.compile_host_sim(("-DYOW_PRESENCE_V111",))
@@ -1573,7 +1576,7 @@ class PresenceExit111(unittest.TestCase):
     def test_propped_up_stays_in_bed_for_an_hour_then_the_hold_ends(self):
         self.learn_empty()
         self.lie_down()
-        self.assertIsNone(self.ticks(self.EMPTY + 1600, 0, 1790))
+        self.assertIsNone(self.ticks(self.EMPTY + 1600, 0, self.HOUR - 10))
         exited = self.ticks(self.EMPTY + 1600, 0, 100)
         self.assertIsNotNone(exited)
         self.assertLessEqual(exited, 30)
@@ -1689,6 +1692,8 @@ class PresenceExit124(PresenceExit111):
     # awake on the outer edge, about 5 mmHg over the empty mat
     EDGE_25 = (102, 102, 119, 147, 147, 147, 151, *(147,) * 15, 313, 313, 313, 70, 313, 163, 313, 313, 190, 100, 341)
 
+    HOUR = 1792
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -1795,7 +1800,7 @@ class PresenceExit124(PresenceExit111):
         self.assertIsNone(flicker(600))
         self.assertLessEqual(self.ticks(self.EMPTY + 300, 0, 40), 16)
         self.in_bed(self.new)
-        self.assertLessEqual(flicker(2000), 1792 + 60)
+        self.assertLessEqual(flicker(self.HOUR + 200), self.HOUR + 60)
 
     def test_a_partner_felt_now_and_then_does_not_delay_the_exit(self):
         # quiet half minutes come soon after getting up
@@ -2102,13 +2107,15 @@ class PresenceExit125(PresenceExit124):
 class PresenceExit126(PresenceExit125):
     """126 behaves like 125 (every test above) except in the first 5 minutes of stock's daily refill.
 
-    The refill tests run at the mat's rate, 125 calls a second with a presence tick every 250, because the empty level
+    The refill tests run at RATE calls a second (126 was written for 125; the mat makes 250) with a presence tick every 250, because the empty level
     follows the pump call by call. Pressures are raw; PUMP is what the pump adds in a second (seen: 1.07 to 1.30 mmHg)."""
 
     SOFT, PUMP = 2860, 130  # 28.6 mmHg before its refill, 39.3 after
     PUMPING, WAITING, RELEASING = 3, 9, 4
     PUMPS = [(air, rate) for air in (2200, 2860) for rate in (107, 130)]
     ONE_COUNT = True
+    RATE = 125  # calls a second
+    STILL = 20  # the score of someone who lies there without a heartbeat felt
     NOON = 1_800_000_000
 
     @classmethod
@@ -2132,6 +2139,10 @@ class PresenceExit126(PresenceExit125):
         self.calls, self.air, self.weight = 0, float(self.SOFT), 0.0
         self.stock_stops, self.rate = False, self.PUMP
 
+    def nearly_over(self):
+        """The next ticks may differ from the older build's (127 and later)."""
+        return False
+
     def noon(self, sim=None, air=None, drift=0, rate=PUMP):
         """An empty soft mat two minutes before its refill."""
         self.start(sim or self.new)
@@ -2145,19 +2156,19 @@ class PresenceExit126(PresenceExit125):
     def pump(self, target=4000, now=True):
         self.state, self.target = self.PUMPING, target
         if now:
-            self.run_start = self.NOON + self.calls // 125
+            self.run_start = self.NOON + self.calls // self.RATE
         self.sim.sim_set_pump(self.state)
 
     def run_for(self, seconds, score, weight=None, moving=1.5, stock=0, leak=0.0, shake=0):
         """Runs the mat for some seconds and returns the set of reports. The weight on it changes to `weight` (0.01 mmHg)
         evenly over `moving` seconds. Stock ends the refill at its target, looked at every 50 calls like on the mat."""
         reports = set()
-        step = 0.0 if weight is None else (weight - self.weight) / (moving * 125)
-        for i in range(int(seconds * 125)):
-            if weight is not None and i < moving * 125:
+        step = 0.0 if weight is None else (weight - self.weight) / (moving * self.RATE)
+        for i in range(int(seconds * self.RATE)):
+            if weight is not None and i < moving * self.RATE:
                 self.weight += step
             if self.state == self.PUMPING:
-                self.air += self.rate / 125 - leak
+                self.air += self.rate / self.RATE - leak * 125 / self.RATE
             elif self.state == self.RELEASING:
                 self.air -= 1.0
             press = int(self.air + self.weight) + (shake if i % 2 else -shake)
@@ -2170,12 +2181,12 @@ class PresenceExit126(PresenceExit125):
                 elif self.state == self.PUMPING and press >= self.target:
                     self.state = self.WAITING if self.target > 4000 else 0
                     self.waited = self.calls
-                elif self.state == self.WAITING and self.calls - self.waited >= 60 * 125:
+                elif self.state == self.WAITING and self.calls - self.waited >= 60 * self.RATE:
                     self.state = self.RELEASING
                 elif self.state == self.RELEASING and press <= 4000:
                     self.state = 0
                 self.sim.sim_set_pump(self.state)
-            self.sim.sim_set_clock(self.NOON + self.calls // 125, self.run_start)
+            self.sim.sim_set_clock(self.NOON + self.calls // self.RATE, self.run_start)
             self.sim.sim_set_sample_count(20000 + self.calls)
             reports.add(self.sim.sim_step(press, self.calls % 250 == 0, score, stock))
         return reports
@@ -2313,7 +2324,7 @@ class PresenceExit126(PresenceExit125):
         for minute in range(20):  # stock's presence comes and goes, so its run starts again and again
             for stock, seconds in ((0, 45), (1, 5)):
                 if entered is None and 1 in self.run_for(seconds, 900 if not stock else 300, weight=135, stock=stock, leak=1.04):
-                    entered = self.calls // 125 - 120
+                    entered = self.calls // self.RATE - 120
         self.assertIsNotNone(entered)
         self.assertLessEqual(entered, 360)
 
@@ -2357,7 +2368,7 @@ class PresenceExit126(PresenceExit125):
                     self.assertLessEqual(left, 45)
                     for score in (900, 700, 228, 58):  # the echo of the pump does not bring them back
                         self.assertEqual(self.run_for(20, score), {0}, before)
-                elif before < 12:
+                elif before * self.RATE < 12 * 125:  # 125 ends the stay after 12 ticks unless the air comes first
                     self.assertIsNone(left, "control: in 125 the new air weighs as someone")
 
     def test_lying_partly_back_down_during_the_refill_keeps_the_weight(self):
@@ -2378,7 +2389,7 @@ class PresenceExit126(PresenceExit125):
             self.pump()
             self.assertEqual(self.run_for(10, 60, weight=weight, moving=moving), {1})
             self.assertGreater(self.air + self.weight - self.new.sim_get_stay_ref(), weight - 100)
-            self.assertEqual(self.run_for(600, 20), {1}, (weight, moving))
+            self.assertEqual(self.run_for(600, self.STILL), {1}, (weight, moving))
 
     def test_on_the_edge_during_a_refill_stays_in_bed(self):
         self.asleep_on_a_soft_mat()
@@ -2414,6 +2425,9 @@ class PresenceExit126(PresenceExit125):
                                     sim.sim_get_empty_ticks(), sim.sim_get_dead_ticks(),
                                     sim.sim_get_partial() if self.ONE_COUNT else 0))
                     self.assertEqual(out[0], out[1])
+                    if report and self.nearly_over():
+                        for sim in (self.plain125, self.new):
+                            sim.sim_step(self.EMPTY + 4000, 1, 720, stock)
                     changes += out[0][0] != last
                     last = out[0][0]
             self.assertGreater(changes, 30, "the walk gets in and out often enough to mean something")
@@ -2424,7 +2438,8 @@ class PresenceExit127(PresenceExit126):
     above, the empty mat that scored 218 all afternoon, and 126 next to 127 step by step."""
 
     ONE_COUNT = False
-    HOUR = 1792
+    SILENT_HOLD = 600
+    MINUTE = 30  # ticks in the minutes below; 128 knows that it is 60
 
     @classmethod
     def setUpClass(cls):
@@ -2440,6 +2455,10 @@ class PresenceExit127(PresenceExit126):
         for p in Path(cls.plain126_dir).iterdir():
             p.unlink(missing_ok=True)
         Path(cls.plain126_dir).rmdir()
+
+    def nearly_over(self):
+        """The next ticks may differ from the older build's."""
+        return self.new.sim_get_partial() & 0xFFF >= self.HOUR - 1
 
     def false_stay(self, sim, load):
         """Nobody there: the air of a refill was taken for someone, and then the mat scores 218."""
@@ -2475,7 +2494,7 @@ class PresenceExit127(PresenceExit126):
             self.assertEqual(self.idle(self.EMPTY + 1070, 900, 8), 1)
             left = None
             for minute in range(600):
-                if self.ticks(self.EMPTY + 1070 - minute, 786 if minute in high else 218, 30):
+                if self.ticks(self.EMPTY + 1070 - minute, 786 if minute in high else 218, self.MINUTE):
                     left = minute
                     break
             if sim is self.plain126:
@@ -2495,7 +2514,7 @@ class PresenceExit127(PresenceExit126):
         for sim in (self.plain126, self.new):
             self.in_bed(sim)
             self.assertIsNone(self.ticks(self.EMPTY + 480, 205, 8))
-            self.assertIsNone(self.ticks(self.EMPTY + 480, 0, 600))
+            self.assertIsNone(self.ticks(self.EMPTY + 480, 0, self.SILENT_HOLD))
         # a score of 241 is someone, for as long as it lasts
         self.in_bed(self.new)
         self.assertIsNone(self.ticks(self.EMPTY + 1600, 241, 5000))
@@ -2565,8 +2584,8 @@ class PresenceExit127(PresenceExit126):
                     unclear += bool(report and 200 < score <= 240)
                     changes += report != last
                     last = report
-                    if report and self.new.sim_get_partial() & 0xFFF >= self.HOUR - 1:
-                        for sim in (self.plain126, self.new):  # the hour is nearly over: a clear heartbeat for both
+                    if report and self.nearly_over():
+                        for sim in (self.plain126, self.new):  # nearly over: a clear heartbeat for both
                             sim.sim_set_signals(0, 0)
                             sim.sim_step(self.EMPTY + 4000, 1, 720, stock)
         self.assertGreater(ticks, 200_000)
@@ -2599,6 +2618,184 @@ class PresenceExit127(PresenceExit126):
             sim.sim_sleep_hook(1, 100)
             sim.sim_sleep_hook(0, 160)
             self.assertEqual(sim.sim_sleep_sent(), 0)
+
+
+class PresenceExit128(PresenceExit127):
+    """128 is 127 where a little weight stops holding a stay after 3 minutes of unbroken silence: an empty mat keeps some
+    air after a night (5.6 mmHg, "in bed" long after its sleeper had gone)."""
+
+    STILL, SILENT_HOLD, HOUR, MINUTE, RATE = 50, 160, 3584, 60, 250
+    AIR = (400, 440, 560, 710, 840, 1250, 1599)  # left on empty mats: 4.4 to 12.5 mmHg on 6 of 23 mornings
+    # A mat's score, one a minute, with its sleeper on the outer edge until the last two.
+    EDGE_MORNING = (102, 102, 119, 147, 147, 147, 151, *(147,) * 15, 313, 313, 313, 70, 313, 163, 313, 313, 190, 100, 341,
+                    486, 1017, 870, 341, 163)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.plain127_dir, cls.plain127 = cls.new_dir, cls.new
+        cls.new_dir, cls.new = B.compile_host_sim(
+            ("-DYOW_PRESENCE_V111", "-DYOW_V124", "-DYOW_V125", "-DYOW_V126", "-DYOW_V127", "-DYOW_V128")
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        for p in Path(cls.plain127_dir).iterdir():
+            p.unlink(missing_ok=True)
+        Path(cls.plain127_dir).rmdir()
+
+    def nearly_over(self):
+        return super().nearly_over() or self.new.sim_get_partial() >> 12 >= 13
+
+    def lie_lightly(self, sim, load, phase=0):
+        """Someone who still shows a heartbeat while most of the weight goes: the mat learns the lighter weight."""
+        self.in_bed(sim)
+        self.assertIsNone(self.ticks(self.EMPTY + load, 320, 16 + phase))
+
+    def test_air_left_in_an_empty_mat_ends_after_three_minutes(self):
+        for air in self.AIR:
+            for score in (0, 21, 49):
+                for unclear in (0, 1, 7, 9, 15, 23, 31, 300):  # any phase of the count
+                    self.lie_lightly(self.new, max(air, 560))
+                    if unclear:
+                        self.assertIsNone(self.ticks(self.EMPTY + max(air, 560), 100, unclear))
+                    left = self.ticks(self.EMPTY + air, score, 3600)
+                    self.assertIsNotNone(left, (air, score, unclear))
+                    self.assertTrue(170 <= left <= 225, (air, score, unclear, left))
+                self.lie_lightly(self.plain127, max(air, 560))
+                self.assertGreater(self.ticks(self.EMPTY + air, score, 3600), 1700, "control: 127 waits half an hour")
+        # that air is the new empty level soon after, and the next sleeper is seen at once
+        self.assertEqual(self.idle(self.EMPTY + 560, 0, 600), 0)
+        self.assertEqual(self.idle(self.EMPTY + 560 + self.LIE, 720, 6), 1)
+
+    def test_the_morning_on_the_edge_stays_in_bed(self):
+        for load in (400, 480, 600):
+            for lost in (0, 40, 59):  # and with up to 59 s of every minute in silence
+                self.lie_lightly(self.new, load)
+                for score in self.EDGE_MORNING:
+                    self.assertIsNone(self.ticks(self.EMPTY + load, score, 60 - lost), (load, lost))
+                    self.assertIsNone(self.ticks(self.EMPTY + load, 0, lost), (load, lost))
+                self.assertIsNotNone(self.ticks(self.EMPTY + 30, 0, 60), "and getting up is seen")
+
+    def test_a_heartbeat_however_weak_holds_all_night(self):
+        for load in (400, 560, 1250):
+            for score in (50, 60, 102, 147, 205):
+                self.lie_lightly(self.new, load)
+                for _ in range(4):
+                    self.assertIsNone(self.ticks(self.EMPTY + load, score, 3500), (load, score))
+                    self.assertIsNone(self.ticks(self.EMPTY + load, 241, 1), (load, score))
+
+    def test_one_weak_beat_starts_the_three_minutes_over(self):
+        for load in (400, 560, 1250):
+            for beat in (50, 100, 160, 205, 241):
+                for phase in (0, 5, 15, 31):
+                    self.lie_lightly(self.new, load)
+                    self.assertIsNone(self.ticks(self.EMPTY + load, 147, 600 + phase))  # long unclear before
+                    for _ in range(12):
+                        self.assertIsNone(self.ticks(self.EMPTY + load, 0, 160), (load, beat, phase))
+                        self.assertIsNone(self.ticks(self.EMPTY + load, beat, 1), (load, beat, phase))
+
+    def test_a_beat_put_down_to_the_partner_breaks_the_silence_too(self):
+        # every other tick a beat that looks like the partner's: never two silent ticks in a row
+        for sim, first in ((sim, first) for sim in (self.plain127, self.new) for first in (0, 1)):
+            self.start(sim)
+            sim.sim_set_signals(0, 0)
+            self.idle(self.EMPTY, 0, 300)
+            sim.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+            sim.sim_set_signals(420, 6200)
+            self.assertEqual(self.idle(self.EMPTY + self.LIE, 720, 40), 1)
+            self.assertEqual(self.idle(self.EMPTY + 560, 320, 16), 1)
+            for i in range(1500):
+                partner = i % 2 == first
+                sim.sim_set_signals(*((1500, 900) if partner else (200, 7000)))
+                self.assertEqual(sim.sim_step(self.EMPTY + 560, 1, 720 if partner else 0, 0), 1, (first, i))
+
+    def test_coming_back_lightly_without_any_heartbeat_holds_for_three_minutes(self):
+        """What 127 held for an hour: 11 mmHg during a refill and not one beat. No recorded minute in bed looks like it."""
+        self.asleep_on_a_soft_mat()
+        self.assertEqual(self.run_for(20, 120, weight=0), {1})
+        self.pump()
+        self.assertEqual(self.run_for(10, 60, weight=1100, moving=4.0), {1})
+        self.assertEqual(self.run_for(160, 20), {1})
+        self.assertIsNotNone(self.seconds_until(0, 80, 20))
+        self.assertIn(1, self.run_for(20, 720, weight=self.LIE), "and lying down properly is seen at once")
+
+    def test_the_rare_run_to_150_mmhg_is_nobody(self):
+        """Such a run takes about 4 minutes and has never been seen on a mat. The rule is over after 150 ticks, on purpose:
+        longer would hide a light sleeper longer. After that the air can pass for someone, as in 125."""
+        self.noon()
+        self.pump(target=15000)
+        self.assertEqual(self.run_for(148, 900), {0})
+        self.assertGreater(self.air, 4400)
+
+    def test_settling_in_slowly_during_a_refill_is_not_taken_for_air(self):
+        """16.5 mmHg within 8 s from the start of the pump on, on a calibrated bed: at the mat's 250 calls a second the
+        level of 126 and 127 rose faster than the pump and swallowed enough of the sleeper to hide them for good."""
+        keep, seen = self.new, {}
+        try:
+            for sim in (self.plain127, keep):
+                self.new = sim
+                self.noon(air=2860, rate=107)
+                self.run_for(600, 0)
+                sim.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+                self.pump()
+                sim.sim_set_signals(300, 9000)
+                seen[sim is keep] = self.seconds_until(1, 330, 900, weight=1650, moving=8.0)
+        finally:
+            self.new = keep
+        self.assertIsNone(seen[False], "control: 127 never sees them")
+        self.assertLessEqual(seen[True], 160)
+
+    def test_more_weight_than_air_keeps_the_hour_and_breaks_the_silence(self):
+        for load in (1600, 2400, self.LIE):
+            for sim in (self.plain127, self.new):
+                self.in_bed(sim)
+                hour = 1792 if sim is self.plain127 else 3584
+                self.assertIsNone(self.ticks(self.EMPTY + load, 0, hour - 12), load)
+                self.assertIsNotNone(self.ticks(self.EMPTY + load, 0, 60), load)
+        self.lie_lightly(self.new, 560)
+        for _ in range(15):
+            self.assertIsNone(self.ticks(self.EMPTY + 560, 0, 160))
+            self.assertIsNone(self.ticks(self.EMPTY + 1700, 0, 1))
+
+    def test_every_other_tick_is_127s(self):
+        """127 next to 128 over any weight, score, stock presence and partner: they part only after the full silence."""
+        import random
+
+        rng = random.Random(1280)
+        ticks = parted = 0
+        for calibrated in (False, True):
+            def fresh():
+                for sim in (self.plain127, self.new):
+                    self.start(sim)
+                    sim.sim_set_signals(0, 0)
+                    self.idle(self.EMPTY, 0, 300)
+                    if calibrated:
+                        sim.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+            fresh()
+            quiet_run = 0  # ticks in a row without a score of 50 or with 16 mmHg, whoever the mat thinks it is
+            for _ in range(6000):
+                press = self.EMPTY + rng.choice((-900, 0, 0, 60, 240, 390, 450, 700, 1300, 1600, 2000, 4000, 4000, 6000))
+                score = rng.choice((0, 0, 20, 49, 50, 102, 150, 151, 180, 201, 218, 240, 241, 313, 500, 684, 1021))
+                stock, peak, movement = rng.choice((0, 0, 0, 1)), rng.randrange(2500), rng.randrange(12000)
+                for _ in range(rng.choice((1, 3, 7, 12, 40, 250))):
+                    out, light = [], press - self.new.sim_get_stay_ref() < 1600
+                    for sim in (self.plain127, self.new):
+                        sim.sim_set_signals(peak, movement)
+                        report = sim.sim_step(press, 1, score, stock)
+                        out.append((report, sim.sim_get_idle_ref(), sim.sim_get_stay_ref(), sim.sim_get_stay_lie(),
+                                    sim.sim_get_empty_ticks(), sim.sim_get_dead_ticks(), sim.sim_get_partial() & 0xFFF))
+                    ticks += 1
+                    quiet_run = quiet_run + 1 if score < 50 and light else 0
+                    if out[0] != out[1]:
+                        self.assertGreater(quiet_run, 161, (press, score, out))
+                        parted += 1
+                        quiet_run = 0
+                        fresh()
+                        break
+        self.assertGreater(ticks, 200_000)
+        self.assertGreater(parted, 10)
 
 
 class PresenceImage111(unittest.TestCase):
@@ -2738,7 +2935,7 @@ class PresenceImage126(PresenceImage125):
 class PresenceImage127(PresenceImage126):
     """The same rules through the real 127 image, and the hour that ends a stay on an empty mat scoring 218."""
 
-    VARIANT = "127"
+    VARIANT, HOUR = "127", 1792
 
     def test_an_empty_mat_that_scores_218_is_empty_after_an_hour(self):
         for load in (1070, 230):
@@ -2747,10 +2944,34 @@ class PresenceImage127(PresenceImage126):
                 self.assertEqual(step(4700, 0), 0)
             for _ in range(8):
                 step(4700 + 1070, 900)
-            left = next((i for i in range(2000) if step(4700 + load, 218) == 0), None)
+            left = next((i for i in range(4000) if step(4700 + load, 218) == 0), None)
             self.assertIsNotNone(left, load)
-            self.assertTrue(1700 < left <= 1792 + 40, (load, left))
+            self.assertTrue(self.HOUR - 92 < left <= self.HOUR + 40, (load, left))
             self.assertIn(1, [step(8700, 720) for _ in range(6)])
+
+
+class PresenceImage128(PresenceImage127):
+    """The same rules through the real 128 image, and the air left in an empty mat."""
+
+    VARIANT, HOUR = "128", 3584
+
+    def test_air_left_in_an_empty_mat_ends_after_three_minutes(self):
+        step = self.machine()
+        for _ in range(40):
+            self.assertEqual(step(4700, 0), 0)
+        for _ in range(40):
+            step(8700, 720)
+        for _ in range(16):
+            self.assertEqual(step(5400, 320), 1)
+        for score in PresenceExit128.EDGE_MORNING:
+            for _ in range(60):
+                self.assertEqual(step(5260, score), 1)
+        for _ in range(6):  # one weak beat every 160 s
+            self.assertEqual({step(5260, 0) for _ in range(160)} | {step(5260, 60)}, {1})
+        left = next((i for i in range(400) if step(5260, 0) == 0), None)
+        self.assertIsNotNone(left)
+        self.assertTrue(170 <= left <= 225, left)
+        self.assertIn(1, [step(9260, 720) for _ in range(6)])
 
 
 class Refill126(unittest.TestCase):
@@ -2764,7 +2985,7 @@ class Refill126(unittest.TestCase):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
         cls.stock = B.read_pinned(B.STOCK_PATH)
-        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126", "127")}
+        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126", "127", "128")}
 
     def test_the_acquisition_task_keeps_the_state_in_that_byte(self):
         # 0x7FAE ldr r5,=state; 0x7FB2 ldrb.w fp,[r5]; ... 0x7FCE bl 0x96F4; 0x7FD2 strb r0,[r5]
@@ -2819,7 +3040,7 @@ class Refill126(unittest.TestCase):
         return mat, clock, tick
 
     def test_noon_with_an_empty_bed(self):
-        for variant, expected in (("125", 1), ("126", 0), ("127", 0)):
+        for variant, expected in (("125", 1), ("126", 0), ("127", 0), ("128", 0)):
             mat, clock, tick = self.mat(variant, 28.6, hour=11)
             for _ in range(40):
                 self.assertEqual(tick(), (0, 0), "before noon nothing pumps")
@@ -4297,6 +4518,10 @@ class RecorderImage127(RecorderImage):
     VARIANT = "127"
 
 
+class RecorderImage128(RecorderImage):
+    VARIANT = "128"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -5635,6 +5860,10 @@ class Recorder127(Recorder124):
     VARIANT = "127"
 
 
+class Recorder128(Recorder124):
+    VARIANT = "128"
+
+
 class Recorder125(Recorder124):
     """125 moves code around the recorder but changes nothing in it."""
 
@@ -5647,6 +5876,10 @@ class AdminV126Image(AdminV124Image):
 
 class AdminV127Image(AdminV124Image):
     VARIANT = "127"
+
+
+class AdminV128Image(AdminV124Image):
+    VARIANT = "128"
 
 
 class AdminV125Image(AdminV124Image):
@@ -6090,6 +6323,12 @@ class BootSelftest127(BootSelftest126):
     """The same boot path on 127."""
 
     VARIANT, PRIOR = "127", "126"
+
+
+class BootSelftest128(BootSelftest127):
+    """The same boot path on 128."""
+
+    VARIANT, PRIOR = "128", "127"
 
 
 if __name__ == "__main__":

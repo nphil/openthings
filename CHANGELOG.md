@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.3
+
+### Fixed
+- **The bed calibration replays its recording at the mat's real pace.** A mat decides once a second, not every two seconds as assumed, so the replay counted every wait twice as long as the mat does.
+
+### Firmware
+- **Test build 128: getting up is noticed although the mat is still a little firm.** After a night an empty mat can keep some air for a while. One mat took that for its sleeper for 30 minutes. With 128, little weight without any heartbeat counts as nobody after about 3 minutes in a row; the faintest beat starts the 3 minutes over, and someone sitting up or propped up is kept as before.
+- 128 also doubles how long a mat waits for a clear heartbeat before it ends a stay: a full hour. That was meant to be so in 127, where it is 30 minutes.
+- 128 no longer overlooks someone who lies down very slowly while the mat pumps itself up at noon (calibrated beds only).
+- 128 contains everything in 127. Install it by naming version `128`; the recommended firmware stays `119`.
+
 ## 0.13.2
 
 ### Firmware

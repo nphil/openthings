@@ -42,6 +42,7 @@ from custom_components.openthings.calibration_session import (
     STAGE_EMPTY,
     PresenceSettings,
     check_nights,
+    model_ticks,
     usable,
     window_weight,
 )
@@ -1294,3 +1295,40 @@ def test_the_urgent_switch_off_stops_when_the_mat_sees_its_sleeper(monkeypatch) 
         assert not mat.writes and dev.calibration_profile["pending_off"] == "limits"
 
     scenario(run)
+
+
+def test_a_recording_is_replayed_once_per_step_of_the_mat() -> None:
+    """The mat steps once a second, in batches: 0.8 and 1.2 s apart in turn, and every other step can look different."""
+    steps = [round(2.0 * (k // 2) + 0.8 * (k % 2) + 0.03, 2) for k in range(120)]
+    for late in (0.0, 0.1):  # frames come ten times a second, so a step is seen up to 0.1 s late
+        signals = [[t + (late if k % 3 else 0.0), k % 2 * 900 + k % 7] for k, t in enumerate(steps)]
+        pressure = [[k / 10, 5000] for k in range(1201)]
+        ticks = [values[0] for _, _, values in model_ticks({"pressure": pressure, "signals": signals})]
+        assert abs(len(ticks) - 119) <= 2
+        assert abs(sum(score >= 900 for score in ticks) - len(ticks) / 2) <= 2  # both kinds of step are seen
+    quiet = {"pressure": pressure, "signals": [[0.0, 0]]}
+    assert len(list(model_ticks(quiet))) == 120  # nothing changes on an empty mat: one step a second
+
+
+def test_the_hour_and_the_three_minutes_of_firmware_128() -> None:
+    """Little weight and no heartbeat holds a stay for 3 minutes on 128 and for half an hour on 127; one beat starts it over."""
+
+    def held(load: int, *, air: bool, beat_every: int = 0) -> int | None:
+        model = session_module.PresenceModel(PresenceSettings(sensitive=True, hour_ends=True, air_is_nobody=air), ref_seen=True)
+        for _ in range(60):
+            model.step(3400, 0, dc_min=3380, dc_max=9000)
+        for _ in range(40):
+            model.step(7400, 900, True, dc_min=3380, dc_max=9000)
+        for _ in range(16):
+            model.step(3400 + load, 320, dc_min=3380, dc_max=9000)
+        assert model.in_bed
+        for tick in range(1, 4000):
+            score = 60 if beat_every and tick % beat_every == 0 else 0
+            if not model.step(3400 + load, score, dc_min=3380, dc_max=9000):
+                return tick
+        return None
+
+    assert 170 <= held(560, air=True) <= 225
+    assert held(560, air=True, beat_every=160) > 3500
+    assert 1750 <= held(560, air=False) <= 1850
+    assert 3500 <= held(2000, air=True) <= 3650

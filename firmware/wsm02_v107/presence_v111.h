@@ -3,8 +3,9 @@
  * Included by clip.c in the image (so the code is linked into the dead UART-shell holes, the extension
  * area has no room left) and by v101_features.c in the host test build.
  *
- * Units: pressure in 0.01 mmHg, in the p_dc domain of the stock presence code. One tick = 2 s
- * (the stock step returns non-zero once per 250 samples at 125 Hz).
+ * Units: pressure in 0.01 mmHg, in the p_dc domain of the stock presence code. One tick = 1 s: the stock step returns
+ * non-zero once per 250 samples, 250 a second (measured on two mats: what it writes once per tick changes
+ * twice in 2 s). Builds before 128 took a tick for 2 s, so a time named for them below is half as long on a mat.
  *
  * Out of bed the hook learns the empty level of the mat (idle_ref). Entering a bed freezes it as
  * stay_ref, so load = p_dc - stay_ref is the weight on the mat during this stay. stay_lie follows the
@@ -30,6 +31,12 @@
  * no heartbeat. Until then 127 decides exactly like 126. Someone on the edge of the mat went 22 minutes without a score
  * above 240 at most.
  *
+ * 128 (YOW_V128): leftover air is not a person (bug B34). After hours of weight an empty mat can keep 4 to 12 mmHg over
+ * its old empty level, which held the stay for up to an hour. Weight under V128_AIR stops holding a stay after about 3
+ * minutes in a row with a score under V124_NOBODY; one tick at that score or more, or more weight, starts the 3 minutes
+ * over. More weight than that keeps 127's hour. The top 4 bits of partial_hi count the silence: 8 ticks to V111_ASLEEP_BLOCK
+ * as before, then a step every 32 ticks of the hour's count. The hour is one now, not 30 minutes.
+ *
  * State (see yow_state.h): in bed partial_cnt/partial_hi (tick count), stay_ref, stay_lie; out of bed
  * idle_ref and idle_hold (ticks the empty level has looked different). */
 #ifndef PRESENCE_V111_H
@@ -47,6 +54,8 @@ enum {
     V111_ASLEEP_BLOCK = 8,    /* ticks of weight without heartbeat after which "asleep" is not claimed */
     V124_PARTIAL_MAX = 1792,  /* 124: V111_PARTIAL_MAX as a number that takes less code (59.7 min) */
     V124_NOBODY = 50,         /* heartbeat score an empty mat stays under */
+    V128_AIR = 1600,          /* 128: weight below this can be air that has not left the mat yet */
+    V128_SILENT = 0xE0,       /* 128: partial_hi once such weight was silent for 161 to 200 ticks (about 3 min) */
     V125_REF_SEEN = 255,      /* nv_loaded once the mat was empty for 8.5 minutes since the start: its empty level is real */
     V125_WEIGHT_UNIT = 25     /* cal_weight counts in 0.25 mmHg */
 };
@@ -212,15 +221,30 @@ V111_FN uint8_t yow_v111_stay_tick(int32_t p_dc, int16_t p_forest) {
         return 0;
     }
 #endif
+#ifdef YOW_V128
+    uint8_t silent = (p_forest < V128_BEAT && load < V128_AIR) ? 1u : 0u;
+    if (silent == 0u && st->partial_hi > V128_SILENCE) {
+        st->partial_hi &= 0x8Fu;
+    }
+#endif
     if (load >= thr) {
         if (p_forest > 150) {
             return 1;
         }
-        p_forest = V124_NOBODY; /* enough weight: no score needed */
+#ifdef YOW_V128
+        if (st->partial_hi < V128_SILENT)
+#endif
+        {
+            p_forest = V124_NOBODY; /* enough weight: no score needed */
+        }
     }
 #ifdef YOW_V127
     uint8_t hi = st->partial_hi;
+#ifdef YOW_V128
+    if (hi < V111_ASLEEP_BLOCK * V127_NO_PULSE || (silent != 0u && hi < V128_SILENT && (st->partial_cnt & 31u) == 0u)) {
+#else
     if (hi < V111_ASLEEP_BLOCK * V127_NO_PULSE) {
+#endif
         st->partial_hi = (uint8_t)(hi + V127_NO_PULSE);
     }
 #else

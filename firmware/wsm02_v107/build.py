@@ -210,7 +210,9 @@ def build(source, variant="109"):
     "126": 125 that asks stock's pressure control whether it is moving air (pump_v126.h, YOW_V126): the daily refill of
     an empty mat is no longer taken for someone getting in, and its air does not weigh as someone;
     "127": 126 that needs a score above 240 instead of 200 to restart the hour after which a stay without a clear
-    heartbeat ends, and ends it then (YOW_V127): an empty mat can score 218 all day.
+    heartbeat ends, and ends it then (YOW_V127): an empty mat can score 218 all day;
+    "128": 127 where a little weight without a heartbeat holds a stay for 3 minutes, not an hour (YOW_V128): after a
+    night the empty mat can keep some mmHg of air.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -252,6 +254,8 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V126")
             if variant in C.V127:
                 v112.append("-DYOW_V127")
+            if variant in C.V128:
+                v112.append("-DYOW_V128")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [

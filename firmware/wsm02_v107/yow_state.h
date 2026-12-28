@@ -24,9 +24,19 @@ enum { YOW_CALIB_ITEM = 0x1F2u };
 enum { YOW_LIVE_UDP_PORT = 8446u };
 #ifdef YOW_V127
 /* 127 keeps two counts of a stay in partial_hi and partial_cnt. Low 12 bits: the ticks since the last heartbeat score
- * above V127_CLEAR, stopping at V127_HOUR (59.7 min); the hook keeps it. Top 4 bits: the ticks that speak against
+ * above V127_CLEAR, stopping at V127_HOUR (29.9 min on 127, which took a tick for 2 s; 59.7 min on 128); the hook keeps it. Top 4 bits: the ticks that speak against
  * "asleep", up to 8, kept by yow_v111_stay_tick as before. An empty mat reaches a score of 228. */
-enum { V127_CLEAR = 240, V127_HOUR = 0x700, V127_NO_PULSE = 0x10 };
+#ifdef YOW_V128
+enum { V127_HOUR = 0xE00 };
+#else
+enum { V127_HOUR = 0x700 };
+#endif
+enum { V127_CLEAR = 240, V127_NO_PULSE = 0x10 };
+#endif
+#ifdef YOW_V128
+/* 128 counts on in those top 4 bits: past V128_SILENCE (the 8 ticks above) one step per 32 ticks without a score of
+ * V128_BEAT, the lowest that is a heartbeat (V124_NOBODY in presence_v111.h). */
+enum { V128_SILENCE = 0x80, V128_BEAT = 50 };
 #endif
 
 typedef struct {

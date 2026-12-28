@@ -50,7 +50,7 @@ LINK_LOST_S = 60  # ... and after this long the step fails
 VIOLATION_S = 10  # the position may break this long during a hold
 CHECK_WAIT_S = 90
 CHECK_EXIT_MAX_S = 120
-CHECK_EMPTY_S = 600  # after a restart the partner rule needs the mat empty this long (8.5 min, rounded up)
+CHECK_EMPTY_S = 600  # after a restart the partner rule needs the mat empty for 255 ticks (4.25 min); with room
 YOUNG_UPTIME_MS = 12 * 60 * 1000  # a mat started this recently may not have its partner rule on yet
 CHECK_END_S = 300  # after the last exit, the session ends by itself
 APPLY_LEAD_S = 180  # settings are not sent with less of the session left
@@ -107,7 +107,9 @@ _RECORDING_PHASES = ("connecting", "ready", "move", "hold", "failed_step")
 NIGHT_WEIGHT_TOLERANCE = 0.30
 NIGHT_LIMIT = 40
 NIGHT_MIN_MINUTES = 30
-NIGHT_TICKS_PER_MINUTE = 30
+MAT_TICK_S = 1  # the mat decides once a second (measured; taken for 2 s before 0.13.3)
+MAT_TICK_JITTER_S = 0.35
+NIGHT_TICKS_PER_MINUTE = 60 // MAT_TICK_S
 STAGE_EMPTY = 15
 ASLEEP_STAGES = (1, 2, 3)
 
@@ -126,10 +128,14 @@ GUARD_HR_RANGE = (30, 150)
 V111_FLOOR = 400
 V111_STEP = 400
 V111_ADOPT_TICKS = 30
-V124_PARTIAL_MAX = 1792
+V124_PARTIAL_MAX = 1792  # 29.9 minutes
 V124_NOBODY = 50
 V127_CLEAR = 240
 HOUR_ENDS_STAY_MIN_FIRMWARE = 127
+V128_AIR = 1600
+V128_HOUR = 3584  # 59.7 minutes
+V128_SILENT = 14  # steps of the silence count at which such weight stops holding (about 3 minutes)
+AIR_IS_NOBODY_MIN_FIRMWARE = 128
 REF_SEEN = 255
 SAMPLES_PER_TICK = 250
 
@@ -146,7 +152,8 @@ class PresenceSettings:
     ratio: int = 0
     weight: int = 0  # units of 0.25 mmHg
     cal_anchor: int = 0  # captured empty level while the anchor is active
-    hour_ends: bool = False  # firmware 127: an hour without a clear heartbeat ends a stay
+    hour_ends: bool = False  # firmware 127: half an hour without a clear heartbeat ends a stay
+    air_is_nobody: bool = False  # firmware 128: that is an hour, and a little silent weight holds for 3 minutes only
 
     @property
     def thresholds(self) -> tuple[int, int, int]:
@@ -165,7 +172,7 @@ class PresenceSettings:
 
 
 class PresenceModel:
-    """Port of `yow_presence_hook` (builds 125 to 127, `presence_v111.h`) stepping one 2 s tick at a time.
+    """Port of `yow_presence_hook` (builds 125 to 128, `presence_v111.h`) stepping one tick (1 s) at a time.
 
     The pump rule of build 126 is left out: no calibration and no night runs during a refill.
 
@@ -192,6 +199,7 @@ class PresenceModel:
         "partial",
         "loaded",
         "prev_bcg",
+        "quiet",
         "settings",
         "stay_lie",
         "stay_ref",
@@ -211,6 +219,7 @@ class PresenceModel:
         self.stay_ref = 0
         self.stay_lie = 0
         self.partial = 0
+        self.quiet = 0
         self.hour = 0
         self.idle_ref = 0
         self.idle_hold = 0
@@ -232,6 +241,7 @@ class PresenceModel:
             self.stay_ref,
             self.stay_lie,
             self.partial,
+            self.quiet,
             self.hour,
             self.idle_ref,
             self.idle_hold,
@@ -351,11 +361,13 @@ class PresenceModel:
         pf = 0 if partner else p_forest
         if partner:
             falling = False  # the stay ends by the count of quiet ticks, never at once
+            if self.settings.air_is_nobody and self.in_bed and p_forest >= V124_NOBODY:
+                self.quiet = min(self.quiet, 8)  # it may still be the sleeper: the silence is broken
         nobody = False
         if self.settings.hour_ends and self.in_bed:
             if pf > V127_CLEAR:
                 self.hour = 0
-            elif self.hour < V124_PARTIAL_MAX:
+            elif self.hour < (V128_HOUR if self.settings.air_is_nobody else V124_PARTIAL_MAX):
                 self.hour += 1
             else:
                 nobody, pf = True, 0
@@ -432,7 +444,7 @@ class PresenceModel:
             self.in_bed = self.stock_seen = False
             self.empty = self.dead = self.idle_hold = 0
             self.idle_ref = self.stay_ref
-            self.stay_ref = self.stay_lie = self.partial = self.hour = 0
+            self.stay_ref = self.stay_lie = self.partial = self.quiet = self.hour = 0
             self.enter_high = self.enter_drop = self.forest_in = 0
 
     def _ema_fast(self, score: int) -> None:
@@ -452,7 +464,7 @@ class PresenceModel:
         self.stay_ref = ref & 0xFFFF
         load = p_dc - ref if ref else 0
         self.stay_lie = max(0, min(65535, load))
-        self.partial = self.hour = 0
+        self.partial = self.quiet = self.hour = 0
 
     def _idle_track(self, p_dc: int, p_forest: int) -> None:
         """`yow_v111_idle_track`: follow the empty level while the score shows nobody."""
@@ -487,7 +499,7 @@ class PresenceModel:
 
     def _alive(self, p_dc: int) -> None:
         """`yow_v111_alive`: the score shows someone: follow the weight they lie with."""
-        self.partial = 0
+        self.partial = self.quiet = 0
         load = p_dc - self.stay_ref
         if self.stay_ref == 0 or load <= 0:
             return
@@ -509,11 +521,17 @@ class PresenceModel:
         ticks = self.partial
         if ticks >= V124_PARTIAL_MAX and not self.settings.hour_ends:
             return False
+        silent = self.settings.air_is_nobody and p_forest < V124_NOBODY and load < V128_AIR
+        if not silent:
+            self.quiet = min(self.quiet, 8)
         if load >= threshold:
             if p_forest > 150:
                 return True
-            p_forest = V124_NOBODY
+            if self.quiet < V128_SILENT:
+                p_forest = V124_NOBODY
         self.partial = ticks + 1
+        if self.quiet < 8 or (silent and self.quiet < V128_SILENT and self.hour % 32 == 0):
+            self.quiet += 1
         return p_forest >= V124_NOBODY
 
 
@@ -576,11 +594,15 @@ def leave_time(rec: Mapping[str, Any], mac: str, index: int) -> float:
 
 
 def model_ticks(mat: Mapping[str, Any]) -> Iterator[tuple[float, int, list[int]]]:
-    """The recording on the mat's 2 s grid: (time, pressure, signals) for every tick it covers."""
+    """The recording tick by tick: (time, pressure, signals) for every tick it covers.
+
+    The mat works in batches, so its ticks come 0.8 and 1.2 s apart in turn. A changed reading
+    marks one; without a change the next is taken a second later.
+    """
     pressure, signals = mat["pressure"], mat["signals"]
     if not pressure or not signals:
         return
-    t = max(pressure[0][0], signals[0][0]) + 2
+    t = max(pressure[0][0], signals[0][0]) + MAT_TICK_S
     i = j = 0
     while t <= pressure[-1][0]:
         while i + 1 < len(pressure) and pressure[i + 1][0] <= t:
@@ -589,7 +611,11 @@ def model_ticks(mat: Mapping[str, Any]) -> Iterator[tuple[float, int, list[int]]
             j += 1
         if t - pressure[i][0] <= MODEL_GAP_S:
             yield t, pressure[i][1], signals[j][1:]
-        t += 2
+        k = j + 1
+        while k < len(signals) and signals[k][0] < t + MAT_TICK_S - MAT_TICK_JITTER_S:
+            k += 1
+        changed = k < len(signals) and signals[k][0] <= t + MAT_TICK_S + MAT_TICK_JITTER_S
+        t = signals[k][0] if changed else t + MAT_TICK_S
 
 
 def run_model(rec: Mapping[str, Any], mac: str, settings: PresenceSettings) -> list[tuple[float, bool]]:
@@ -1868,6 +1894,7 @@ class CalibrationManager:
             weight=int(frame.get("partner_weight") or 0),
             cal_anchor=anchor,
             hour_ends=firmware_at_least(dev.firmware_version, HOUR_ENDS_STAY_MIN_FIRMWARE),
+            air_is_nobody=firmware_at_least(dev.firmware_version, AIR_IS_NOBODY_MIN_FIRMWARE),
         )
 
     # -- apply and check ---------------------------------------------------
