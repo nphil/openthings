@@ -50,6 +50,7 @@ PINNED_IMAGES = {
     "126": "8db6eab79ac3d1b2c011de445665db45f70926e954c1e409d2829f61f54df91c",
     "127": "220728abea936904c0b2a5e29fb7a308a80e9c5e1ba181a4241dcfd9d44a7a5d",
     "128": "31593224258c5cfe519dde706f4c2c02bb2d0fca1f6ce2463a76f7096f81583d",
+    "129": "610f675c303960472bb55ebfb856723ba08389a0d88cc12446f74831c5a6a45a",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -310,6 +311,9 @@ class Images(unittest.TestCase):
 
 class Recorder(unittest.TestCase):
     VARIANT = "109"
+    AVERAGED, RATE = 2, 4076  # microphone samples in one output sample, and the rate that leaves
+    PARTS = 2  # microphone blocks in one wire block
+    TONE = 440  # Hz, a tenth of the output rate
 
     @classmethod
     def setUpClass(cls):
@@ -445,7 +449,7 @@ class Recorder(unittest.TestCase):
         amp = 2_000_000 // scale if amp is None else amp
         noise = 20_000 // scale if noise is None else noise
         rnd = random.Random(seed + k)
-        return [int(amp * math.sin(2 * math.pi * 440 * (k * BLOCK + i) / 8152) + rnd.uniform(-noise, noise)) for i in range(BLOCK)]
+        return [int(amp * math.sin(2 * math.pi * self.TONE * (k * BLOCK + i) / 8152) + rnd.uniform(-noise, noise)) for i in range(BLOCK)]
 
     def feed(self, k=0, snore=None, samples=None, track=False):
         if snore is not None:
@@ -456,12 +460,12 @@ class Recorder(unittest.TestCase):
         return s
 
     def record(self, nblocks=56, start_k=0):
-        """Feed the rising edge and enough microphone blocks for `nblocks` wire blocks (two microphone blocks each)."""
+        """Feed the rising edge and enough microphone blocks for `nblocks` wire blocks (PARTS microphone blocks each)."""
         sig = []
         sig += self.feed(start_k, 0)
-        sig += self.feed(start_k, 1)  # rising edge, starts the clip (this block is the first half of block 0)
+        sig += self.feed(start_k, 1)  # rising edge, starts the clip (this block is the first part of block 0)
         sig = sig[BLOCK:]
-        for k in range(1, 2 * nblocks):
+        for k in range(1, self.PARTS * nblocks):
             sig += self.feed(start_k + k, 1)
         return sig
 
@@ -470,7 +474,7 @@ class Recorder(unittest.TestCase):
         return C.CLIP_SHIFTS[cls.VARIANT]
 
     @staticmethod
-    def pair_avg(sig, shift):
+    def averaged(sig, shift):
         """What the recorder encodes: each pair of microphone samples, shifted to 16 bits, averaged (floor)."""
         s16 = [max(-32768, min(32767, s >> shift)) for s in sig]
         return [(s16[i] + s16[i + 1]) >> 1 for i in range(0, len(s16) - 1, 2)]
@@ -500,33 +504,33 @@ class Recorder(unittest.TestCase):
         self.assertEqual(body[4:6], bytes([1, 1]))
         self.assertEqual(body[6], self.shift())
         self.assertEqual(body[7], 0)
-        self.assertEqual(struct.unpack_from("<HHI", body, 8), (4076, 1200, 1_700_000_123))
+        self.assertEqual(struct.unpack_from("<HHI", body, 8), (self.RATE, 1200, 1_700_000_123))
         hdr, dec, consistent = decode_clip(body)
         self.assertTrue(consistent, "block header states must equal the previous block's end state")
         self.assertEqual(len(dec), 56 * BLOCK)
-        self.assertEqual(len(sig), 2 * len(dec), "two microphone samples per output sample")
-        ref = self.pair_avg(sig, self.shift())
-        # the same 440 Hz tone without noise, pair-averaged in floating point at the microphone rate
+        self.assertEqual(len(sig), self.AVERAGED * len(dec), "microphone samples per output sample")
+        ref = self.averaged(sig, self.shift())
+        # the same tone without noise, averaged in floating point at the microphone rate
         shift = self.shift()
-        mic = [(2_000_000 >> (8 - shift)) * math.sin(2 * math.pi * 440 * i / 8152) for i in range(len(sig))]
-        clean = [((mic[i] + mic[i + 1]) / 2) / (1 << shift) for i in range(0, len(mic), 2)]
+        mic = [(2_000_000 >> (8 - shift)) * math.sin(2 * math.pi * self.TONE * i / 8152) for i in range(len(sig))]
+        clean = [sum(mic[i : i + self.AVERAGED]) / self.AVERAGED / (1 << shift) for i in range(0, len(mic), self.AVERAGED)]
         def snr(a, b):
             return 10 * math.log10(sum(x * x for x in a) / sum((x - y) ** 2 for x, y in zip(a, b)))
         enc_snr, tone_snr = snr(ref, dec), snr(clean, dec)
-        print(f"SNR decoded vs encoder input {enc_snr:.1f} dB, decoded vs clean pair-averaged 440 Hz tone {tone_snr:.1f} dB")
+        print(f"SNR decoded vs encoder input {enc_snr:.1f} dB, decoded vs clean averaged {self.TONE} Hz tone {tone_snr:.1f} dB")
         self.assertGreater(enc_snr, 22)  # 4-bit ADPCM: about 24 dB measured
         self.assertGreater(tone_snr, 20)
         self.assertEqual(hdr["flags"], 0)
-        self.assertEqual(hdr["rate"] * 2, 8152)
+        self.assertEqual(hdr["rate"] * self.AVERAGED, 8152)
 
     def test_known_input_decodes_to_the_pair_average(self):
-        # +1,000,000 and -1,000,000 alternate around an offset: the pair average is a constant, not either sample
+        # +1,000,000 and -1,000,000 alternate around an offset: the average is a constant, not either sample
         div = 1 << (8 - self.shift())
         offset, amp = 300_000 // div, 1_000_000 // div
         samples = [offset + (amp if i % 2 == 0 else -amp) for i in range(BLOCK)]
         self.feed(0, 0, samples=samples)
         self.feed(0, 1, samples=samples)
-        for _ in range(3):
+        for _ in range(2 * self.PARTS - 1):
             self.feed(0, 1, samples=samples)
         self.u.mem_write(WIFIM, b"\x02")
         self.feed(0, 1, samples=samples)
@@ -534,7 +538,7 @@ class Recorder(unittest.TestCase):
         self.assertEqual(len(body), 16 + 2 * WIRE_BLOCK)
         _hdr, dec, ok = decode_clip(body)
         self.assertTrue(ok)
-        want = ((offset + amp) >> self.shift()) + ((offset - amp) >> self.shift()) >> 1
+        want = self.averaged(samples, self.shift())[0]
         self.assertTrue(abs(want - 1171) <= 1, want)
         self.assertTrue(all(abs(d - want) <= 40 for d in dec[200:]), (min(dec[200:]), max(dec[200:])))
         # an encoder that kept every sample would decode to +-3000 around the offset
@@ -544,7 +548,7 @@ class Recorder(unittest.TestCase):
         """Decode a clip whose every microphone sample is `value`; returns the decoded samples after the ADPCM settles."""
         samples = [value] * BLOCK
         self.feed(0, 0, samples=samples)
-        for _ in range(4):
+        for _ in range(2 * self.PARTS):
             self.feed(0, 1, samples=samples)
         self.u.mem_write(WIFIM, b"\x02")
         self.feed(0, 1, samples=samples)
@@ -580,8 +584,8 @@ class Recorder(unittest.TestCase):
         self.feed(4, 1)
         body = self.wire()
         _hdr, dec, _ = decode_clip(body)
-        # an independent reference encoder run on the same pair-averaged samples must produce the same bytes
-        avg = self.pair_avg(sig, self.shift())
+        # an independent reference encoder run on the same averaged samples must produce the same bytes
+        avg = self.averaged(sig, self.shift())
         pred, idx = avg[0], 0
         out = bytearray()
         for b in range(2):
@@ -668,8 +672,8 @@ class Recorder(unittest.TestCase):
         self.assertEqual(self.blocks_for_heap(heap_for(MIN_BLOCKS) - 1), (0, []))
         self.assertEqual(self.blocks_for_heap(0), (0, []))
         self.assertEqual(self.blocks_for_heap(1000), (0, []), "a heap below the keep-free sum must not wrap around")
-        # 14 blocks of 1,200 samples at 4,076 Hz: 4.1 s (13 blocks: 3.8 s)
-        self.assertAlmostEqual(14 * 1200 / 4076, 4.12, places=2)
+        # 14 blocks of 1,200 samples at 4,076 Hz: 4.1 s (13 blocks: 3.8 s); at 1,019 Hz: 16.5 s (15.3 s)
+        self.assertAlmostEqual(14 * 1200 / self.RATE, 4.12 * self.AVERAGED / 2, places=1)
 
     def test_allocation_is_exactly_what_the_chosen_blocks_need(self):
         for blocks in (8, 13, 14, 30, 56):
@@ -677,7 +681,8 @@ class Recorder(unittest.TestCase):
             self.assertEqual((n, sizes), (blocks, [alloc_for(blocks)]))
             # reply buffer and 14 bookkeeping bytes in front, then the 16-byte header and whole blocks
             self.assertEqual(alloc_for(blocks), 270 + 16 + blocks * 604)
-            for k in range(2, 2 * blocks + 1):  # the start block was the first half of block 0
+            for k in range(2, self.PARTS * blocks + 1):  # the start block was the first part of block 0
+                self.assertEqual(self.pushes, [], "not finished before the last part")
                 self.feed(k, 1)
             self.assertEqual(len(self.wire()), 16 + blocks * 604)
             self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
@@ -686,7 +691,7 @@ class Recorder(unittest.TestCase):
     def test_the_clip_stops_at_its_allocation(self):
         n, _ = self.blocks_for_heap(heap_for(9))
         self.assertEqual(n, 9)
-        for k in range(2, 2 * 9 + 10):
+        for k in range(2, self.PARTS * 9 + 10):
             self.feed(k, 1)
         self.assertEqual(len(self.wire()), 16 + 9 * 604)
         self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)], "finished once")
@@ -804,14 +809,19 @@ class Recorder(unittest.TestCase):
         self.assertEqual(self.wire()[7], 1)
 
     def test_an_unfinished_block_is_not_sent(self):
-        self.record(nblocks=3)
-        self.feed(6, 1)  # first half of block 3
-        self.u.mem_write(WIFIM, b"\x02")
-        self.feed(7, 1)
-        body = self.wire()
-        self.assertEqual(len(body), 16 + 3 * WIRE_BLOCK)
-        self.assertEqual(body[7], 1)
-        self.assertTrue(decode_clip(body)[2])
+        for parts in range(1, self.PARTS):
+            self.setUp()
+            sig = self.record(nblocks=3)
+            for part in range(parts):  # the first parts of block 3
+                self.feed(3 * self.PARTS + part, 1)
+            self.u.mem_write(WIFIM, b"\x02")
+            self.feed(0, 1)
+            body = self.wire()
+            self.assertEqual(len(body), 16 + 3 * WIRE_BLOCK, parts)
+            self.assertEqual(body[7], 1)
+            _hdr, dec, ok = decode_clip(body)
+            self.assertTrue(ok)
+            self.assertEqual(len(dec) * self.AVERAGED, len(sig))
 
     def test_abort_inside_the_first_block_leaves_nothing_to_send(self):
         self.edge()  # first half of block 0
@@ -867,7 +877,7 @@ class Recorder(unittest.TestCase):
         """A finished clip of `blocks` blocks waiting for the upload; the mute item reads clear."""
         n, _ = self.blocks_for_heap(heap_for(blocks))
         self.assertEqual(n, blocks)
-        for k in range(2, 2 * blocks + 1):
+        for k in range(2, self.PARTS * blocks + 1):
             self.feed(k, 1)
         self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)])
         self.db[0xF4] = b"\x00"
@@ -2974,6 +2984,12 @@ class PresenceImage128(PresenceImage127):
         self.assertIn(1, [step(9260, 720) for _ in range(6)])
 
 
+class PresenceImage129(PresenceImage128):
+    """129 changes nothing in the presence rules: the same rules through the real 129 image."""
+
+    VARIANT = "129"
+
+
 class Refill126(unittest.TestCase):
     """The daily refill as the mat runs it: stock's own pressure control (0x96F4) decides when to pump, and its state byte
     is what the presence hook of the real image reads. 125 next to 126."""
@@ -2985,7 +3001,7 @@ class Refill126(unittest.TestCase):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
         cls.stock = B.read_pinned(B.STOCK_PATH)
-        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126", "127", "128")}
+        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126", "127", "128", "129")}
 
     def test_the_acquisition_task_keeps_the_state_in_that_byte(self):
         # 0x7FAE ldr r5,=state; 0x7FB2 ldrb.w fp,[r5]; ... 0x7FCE bl 0x96F4; 0x7FD2 strb r0,[r5]
@@ -3040,7 +3056,7 @@ class Refill126(unittest.TestCase):
         return mat, clock, tick
 
     def test_noon_with_an_empty_bed(self):
-        for variant, expected in (("125", 1), ("126", 0), ("127", 0), ("128", 0)):
+        for variant, expected in (("125", 1), ("126", 0), ("127", 0), ("128", 0), ("129", 0)):
             mat, clock, tick = self.mat(variant, 28.6, hour=11)
             for _ in range(40):
                 self.assertEqual(tick(), (0, 0), "before noon nothing pumps")
@@ -4522,6 +4538,10 @@ class RecorderImage128(RecorderImage):
     VARIANT = "128"
 
 
+class RecorderImage129(RecorderImage):
+    VARIANT = "129"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -5788,7 +5808,7 @@ class Recorder123(Recorder122):
                     self.w8(AMP_RING + 2 * slot, struct.pack("<H", level))
                     peak = min(8 * level, 2**23 - 1)  # a peak eight times the block's mean still fits
                     self.feed(0, 1, samples=[peak] * BLOCK)
-                    for k in range(1, 4):
+                    for k in range(1, 2 * self.PARTS):
                         self.feed(k, samples=[peak] * BLOCK)
                     self.u.mem_write(WIFIM, b"\x02")
                     self.feed()
@@ -5805,7 +5825,7 @@ class Recorder123(Recorder122):
                 self.setUp()
                 self.amplitudes(100)  # shift 2 chosen from a quiet half minute
                 self.feed(0, 1, samples=[value] * BLOCK)
-                for k in range(1, 4):
+                for k in range(1, 2 * self.PARTS):
                     self.feed(k, samples=[value] * BLOCK)
                 self.u.mem_write(WIFIM, b"\x02")
                 self.feed()
@@ -5864,6 +5884,102 @@ class Recorder128(Recorder124):
     VARIANT = "128"
 
 
+class Recorder129(Recorder128):
+    """129 averages eight microphone samples instead of two: every 128 test at that rate, and what the lower rate brings."""
+
+    VARIANT, AVERAGED, RATE, PARTS, TONE = "129", 8, 1019, 8, 110
+
+    @staticmethod
+    def averaged(sig, shift):
+        """Eight microphone samples summed, divided by eight and shifted (floor), then limited to 16 bits."""
+        return [max(-32768, min(32767, sum(sig[i : i + 8]) >> (shift + 3))) for i in range(0, len(sig) - 7, 8)]
+
+    def clip_of(self, sound, seconds, shift_level=1500):
+        """The decoded clip of `sound(t)` in raw microphone units, recorded at the free heap of a mat at night."""
+        self.setUp()
+        self.set_heap(24_152)
+        self.amplitudes(shift_level)
+        self.hear(*[900] * (LIVE_RUN - 1))
+        blocks = int(seconds * 8152 / BLOCK)
+        for k in range(blocks):
+            self.feed(k, 1 if k == 0 else None, samples=[int(sound((k * BLOCK + i) / 8152)) for i in range(BLOCK)])
+            if self.pushes:
+                break
+        self.assertEqual(self.pushes, [(5, 7, 0xFFFFFFFF)], "the clip is full and asks for its upload")
+        hdr, dec, ok = decode_clip(self.wire())
+        self.assertTrue(ok)
+        self.assertEqual(hdr["flags"], 0)
+        return hdr, dec
+
+    @staticmethod
+    def level(samples):
+        mean = sum(samples) / len(samples)
+        return math.sqrt(sum((s - mean) ** 2 for s in samples) / len(samples))
+
+    def test_a_clip_holds_16_seconds_and_every_breath_in_them(self):
+        """A low swell every 4.3 s over a hum and hiss, at the levels of real clips: the same memory as before holds four."""
+        rnd = random.Random(129)
+
+        def sound(t):
+            breath = math.exp(-(((t % 4.3) - 2.0) ** 2) / 0.05)
+            return 1500 * math.sin(2 * math.pi * 54.9 * t) + 9000 * breath * math.sin(2 * math.pi * 80 * t) + rnd.gauss(0, 600)
+
+        hdr, dec = self.clip_of(sound, 20)
+        self.assertEqual(self.malloc_calls, [alloc_for(14)], "the memory of a 4.1 s clip")
+        self.assertEqual((hdr["rate"], len(dec)), (1019, 14 * 1200))
+        self.assertAlmostEqual(len(dec) / hdr["rate"], 16.5, places=1)
+        part = 1019 // 10
+        loud = [self.level(dec[i : i + part]) for i in range(0, len(dec) - part, part)]
+        floor = sorted(loud)[len(loud) // 2]
+        swells = [i / 10 for i in range(1, len(loud) - 1) if loud[i] > 3 * floor and loud[i - 1] <= loud[i] > loud[i + 1]]
+        self.assertEqual(len(swells), 4, swells)
+        for n, at in enumerate(swells):
+            self.assertAlmostEqual(at, 2.0 + 4.3 * n, delta=0.25)
+
+    def test_hiss_is_averaged_away_and_the_sound_of_a_snore_is_not(self):
+        shift = 2
+        for hz, keep in ((40, 0.99), (80, 0.98), (130, 0.96), (200, 0.92), (400, 0.75)):
+            _hdr, dec = self.clip_of(lambda t: 8000 * math.sin(2 * math.pi * hz * t), 20)
+            self.assertGreater(self.level(dec) / (8000 / math.sqrt(2) / (1 << shift)), keep, hz)
+        for hz in (2038, 3057, 4070):  # far above: 26 dB down or more
+            _hdr, dec = self.clip_of(lambda t: 8000 * math.sin(2 * math.pi * (hz + 60) * t), 20)
+            self.assertLess(self.level(dec) / (8000 / math.sqrt(2) / (1 << shift)), 0.05, hz)
+        rnd = random.Random(7)
+        noise = [rnd.gauss(0, 2000) for _ in range(20 * 8152)]
+        _hdr, dec = self.clip_of(lambda t: noise[min(int(t * 8152), len(noise) - 1)], 20)
+        self.assertAlmostEqual(self.level(dec) / (2000 / (1 << shift)), 1 / math.sqrt(8), delta=0.04)
+
+    def test_the_loudest_and_quietest_samples_do_not_overflow_the_sum(self):
+        for value, want in ((2**23 - 1, 32767), (-(2**23), -32768)):
+            for shift, level in ((2, 100), (5, 65_535)):
+                self.setUp()
+                self.amplitudes(level)
+                self.feed(0, 1, samples=[value] * BLOCK)
+                for k in range(1, 2 * self.PARTS):
+                    self.feed(k, samples=[value] * BLOCK)
+                self.u.mem_write(WIFIM, b"\x02")
+                self.feed()
+                _hdr, dec, ok = decode_clip(self.wire())
+                self.assertTrue(ok)
+                self.assertTrue(all(abs(d - want) < 1500 for d in dec[400:]), (value, shift, min(dec), max(dec)))
+
+    def test_recording_costs_less_work_than_on_128(self):
+        def cost(case):
+            case.setUp()
+            case.record(nblocks=1)
+            costs = []
+            for k in range(1, 20):
+                case.feed(k, 1)
+                costs.append(case.count)
+            return max(costs)
+
+        Recorder128.setUpClass()
+        old = cost(Recorder128("test_wrong_block_size_is_ignored"))
+        new = cost(self)
+        print(f"\nmicrophone block while recording: 128 {old}, 129 {new} instructions")
+        self.assertLess(new, old // 2)
+
+
 class Recorder125(Recorder124):
     """125 moves code around the recorder but changes nothing in it."""
 
@@ -5880,6 +5996,10 @@ class AdminV127Image(AdminV124Image):
 
 class AdminV128Image(AdminV124Image):
     VARIANT = "128"
+
+
+class AdminV129Image(AdminV124Image):
+    VARIANT = "129"
 
 
 class AdminV125Image(AdminV124Image):
@@ -6329,6 +6449,12 @@ class BootSelftest128(BootSelftest127):
     """The same boot path on 128."""
 
     VARIANT, PRIOR = "128", "127"
+
+
+class BootSelftest129(BootSelftest128):
+    """The same boot path on 129."""
+
+    VARIANT, PRIOR = "129", "128"
 
 
 if __name__ == "__main__":

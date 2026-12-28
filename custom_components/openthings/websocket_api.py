@@ -66,7 +66,7 @@ from .calibration_session import PARTS, PLACEMENTS, CalibrationError
 from .debug_streams import SECTION_NAMES
 from .hub import OVERVIEW_RECENT_NIGHTS
 from .presence import mat_freshness
-from .snore_clips import SNORE_CLIPS_MIN_FIRMWARE, valid_epoch
+from .snore_clips import SNORE_CLIPS_MIN_FIRMWARE, SOUNDS, valid_epoch
 from .importers import (
     async_discover_sleep_sources,
     async_import_from_ha_withings,
@@ -1336,7 +1336,7 @@ _CLIP_URL_EPOCH_RE = re.compile(r"\d{1,10}")
 class OpenThingsSnoreClipView(HomeAssistantView):
     """One stored snoring clip as audio/wav. Admin only; the path is validated strictly.
 
-    Quiet clips are served louder for listening; `?raw=1` returns the stored file.
+    `?sound=` picks one of `snore_clips.SOUNDS`: "clean" (the default), "original" or "raw", the stored file.
     """
 
     url = f"/api/{DOMAIN}/snore_clip/{{mac}}/{{epoch}}"
@@ -1347,7 +1347,8 @@ class OpenThingsSnoreClipView(HomeAssistantView):
         user = request.get("hass_user")
         if user is None or not user.is_admin:
             return web.Response(status=403)
-        if not _CLIP_URL_MAC_RE.fullmatch(mac) or not _CLIP_URL_EPOCH_RE.fullmatch(epoch):
+        sound = request.query.get("sound", "clean")
+        if not _CLIP_URL_MAC_RE.fullmatch(mac) or not _CLIP_URL_EPOCH_RE.fullmatch(epoch) or sound not in SOUNDS:
             return web.Response(status=400)
         hub, _entry = _get_hub_and_entry(request.app["hass"])
         if hub is None:
@@ -1356,9 +1357,7 @@ class OpenThingsSnoreClipView(HomeAssistantView):
         if norm_mac not in hub.devices:
             return web.Response(status=404)
         try:
-            wav = await hub.async_read_snore_clip(
-                norm_mac, valid_epoch(epoch), raw=request.query.get("raw") == "1"
-            )
+            wav = await hub.async_read_snore_clip(norm_mac, valid_epoch(epoch), sound)
         except ValueError:
             return web.Response(status=400)
         if wav is None:

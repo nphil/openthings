@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 firmware variants 106 through 123 from stock v6201."""
+"""Build WSM02 firmware variants 106 through 129 from stock v6201."""
 
 import argparse
 import hashlib
@@ -212,7 +212,9 @@ def build(source, variant="109"):
     "127": 126 that needs a score above 240 instead of 200 to restart the hour after which a stay without a clear
     heartbeat ends, and ends it then (YOW_V127): an empty mat can score 218 all day;
     "128": 127 where a little weight without a heartbeat holds a stay for 3 minutes, not an hour (YOW_V128): after a
-    night the empty mat can keep some mmHg of air.
+    night the empty mat can keep some mmHg of air;
+    "129": 128 whose snoring clips are recorded at an eighth of the microphone rate instead of half (clip.c,
+    YOW_V129): the same memory holds about 16 s, several breaths, and the hiss above the snoring is averaged away.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -256,6 +258,8 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V127")
             if variant in C.V128:
                 v112.append("-DYOW_V128")
+            if variant in C.V129:
+                v112.append("-DYOW_V129")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [

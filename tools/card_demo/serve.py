@@ -7,7 +7,7 @@ real person, no Home Assistant is involved. The numbers go through the real hub 
 what it would show for such nights.
 
     uv run --no-project --python 3.14 \
-        --with aiohttp,cryptography,voluptuous,homeassistant,pyyaml,bleak-retry-connector \
+        --with aiohttp,cryptography,voluptuous,homeassistant,pyyaml,bleak-retry-connector,numpy \
         python tools/card_demo/serve.py [--port 8099] [--nights 21] [--detail]
 
 Then open http://127.0.0.1:8099/ (add ?theme=dark for the dark theme).
@@ -58,7 +58,7 @@ URL parameters, all optional and combinable:
                           moves on a `openthings/demo_next` call, to the next screen
                           (openthings/demo_deaf makes the last mat stop taking settings)
     bed=single            a bed with one mat (one sleeper)
-    clips=1               six snoring clips in the first sleeper's last night, minutes apart, with a made-up sound
+    clips=1               six snoring clips in the first sleeper's last night, minutes apart, all with one made-up sound
                           (with chart=snoring)
     chart=<name>          the chart tab to open: hr, rr, hrv or snoring
     report=fail|slow      "Copy report for GitHub" answers with an error, or after 3 seconds
@@ -118,7 +118,7 @@ from custom_components.openthings.const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MO
 from custom_components.openthings.firmware_images import FirmwareBuildError  # noqa: E402
 from custom_components.openthings.hub import OpenThingsHub  # noqa: E402
 from custom_components.openthings.onboarding import classify_onboarding_error  # noqa: E402
-from custom_components.openthings.snore_clips import wav_bytes  # noqa: E402
+from custom_components.openthings.snore_audio import clean_wav, original_wav  # noqa: E402
 from custom_components.openthings.support_report import NEW_ISSUE_URL, build_support_report  # noqa: E402
 from custom_components.openthings.wifi_change import WifiChangeError, WifiChangeManager  # noqa: E402
 from custom_components.openthings.websocket_api import (  # noqa: E402
@@ -281,14 +281,19 @@ def _demo_clips(hub: OpenThingsHub, on: bool) -> None:
     snoring = [ts for ts, row in sorted(night.samples.items()) if row.snoring]
     start = snoring[len(snoring) // 2]
     times = [start + 9, start - 1800, start - 1190, start + 610, start + 1230, snoring[-1] + 16]
-    hub._clip_index[dev.mac] = [{"epoch": ts, "duration_s": 4.1} for ts in sorted(set(times))]
+    hub._clip_index[dev.mac] = [{"epoch": ts, "duration_s": 16.5} for ts in sorted(set(times))]
 
 
-def _demo_sound() -> bytes:
-    """Four seconds of soft noise that swells once, as a breath would."""
-    rng, rate = random.Random(4), 4076
-    level = [math.exp(-(((i / rate) - 1.8) ** 2) / 0.4) for i in range(int(4.1 * rate))]
-    return wav_bytes([int((300 + 6000 * v) * rng.uniform(-1, 1)) for v in level], rate)
+def _demo_sound(sound: str) -> bytes:
+    """Four breaths of made-up snoring over the hum and hiss of a made-up noise machine, as a mat on 129 records it."""
+    rng, rate = random.Random(4), 1019
+    samples = []
+    for i in range(14 * 1200):
+        t = i / rate
+        breath = max(0.0, math.sin(math.pi * min(1.0, ((t - 1.0) % 4.3) / 1.4))) if t > 1.0 else 0.0
+        flutter = sum(math.sin(2 * math.pi * 72 * k * t + k) / k**2 for k in range(1, 5))
+        samples.append(round(1500 * breath * flutter + 420 * math.sin(2 * math.pi * 54.9 * t) + rng.gauss(0, 260)))
+    return original_wav(rate, samples) if sound == "original" else clean_wav(rate, samples, 2)
 
 
 def _devices(hub: OpenThingsHub) -> list[dict[str, Any]]:
@@ -1012,8 +1017,8 @@ def make_app(hub: OpenThingsHub) -> web.Application:
     async def index(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(HERE / "index.html")
 
-    async def clip(_request: web.Request) -> web.Response:
-        return web.Response(body=_demo_sound(), content_type="audio/wav")
+    async def clip(request: web.Request) -> web.Response:
+        return web.Response(body=_demo_sound(request.query.get("sound", "clean")), content_type="audio/wav")
 
     app = web.Application()
     app.router.add_get("/", index)

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.13.5
+
+### Added
+- **The noise of the room is taken out of snoring clips.** A noise machine, a fan or a hum is turned down when you play a clip, and the snoring keeps its level: with recordings of real snoring next to nothing of it was lost. It works on the clips you already have. A switch under them plays the untouched "Original", which is what stays stored.
+- **Snoring clips can be heard on a phone.** Through a mattress snoring is so low that the speaker of a phone does not play it, so it gets overtones that it does.
+- Clips of 16 seconds, from mats on firmware 129 (see below). A line on the playing clip's button shows how far it is.
+
+### Changed
+- The integration now needs `numpy`. Home Assistant OS and the Home Assistant container already have it.
+- For scripts: `?sound=clean`, `original` or `raw` on the address of a clip's audio replaces `?raw=1`.
+
+### Firmware
+- **Test build 129: snoring clips of about 16 seconds instead of 4.** The mat averages away most of the high hiss, which held no snoring, so the same memory holds about four breaths in a row: enough to tell snoring from a bump. Everything else works as in 128. Install it by naming version `129`; the recommended firmware stays `119`.
+
 ## 0.13.4
 
 ### Changed

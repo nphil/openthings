@@ -107,9 +107,60 @@ test("snoring clips minutes apart each get their own button with its time", () =
 
   card._clip = { epoch: at[0], state: "playing" };
   const playing = card._renderClipList(detail);
-  assert.match(playing, new RegExp(`class="ot-clip-btn heard on" data-clip="${at[0]}" aria-label="Stop the clip`));
-  assert.equal((playing.match(/<button /g) || []).length, 3); // nothing is added, so nothing moves
+  assert.match(playing, new RegExp(`class="ot-clip-btn heard on run" data-clip="${at[0]}" aria-label="Stop the clip`));
+  assert.equal((playing.match(/<button /g) || []).length, (list.match(/<button /g) || []).length); // nothing is added, so nothing moves
   card._curveMetric = "hr";
   assert.equal(card._renderClipList(detail), "");
   assert.doesNotMatch(card._renderHypnogramSvg(detail), /<circle /);
+});
+
+test("a clip plays without the room's noise unless the original is chosen, and switching restarts it", async () => {
+  const series = nightSeries(300);
+  const card = chartCard(series, "snoring");
+  const [first, second] = [T0 + 90 * 60, T0 + 100 * 60];
+  const detail = { night_id: "n1", series, snore_clips: [first, second].map((epoch) => ({ epoch, duration_s: 16.5 })) };
+  card._activeDetail = () => detail;
+  card._selectedMac = MAC_A;
+  const asked = [];
+  card._hass.fetchWithAuth = async (url) => (asked.push(url), { ok: true, blob: async () => ({}) });
+  const [oldAudio, oldCreate, oldRevoke] = [globalThis.Audio, URL.createObjectURL, URL.revokeObjectURL];
+  const sounds = [];
+  globalThis.Audio = class {
+    constructor() { sounds.push(this); this.currentTime = 0; this.playing = false; }
+    async play() { this.playing = true; }
+    pause() { this.playing = false; }
+    removeAttribute() {}
+    load() {}
+  };
+  URL.createObjectURL = () => `blob:${sounds.length}`;
+  URL.revokeObjectURL = () => {};
+  const chosen = () => card._renderClipList(detail).match(/data-clip-sound="(\w+)" aria-pressed="true"/)[1];
+  try {
+    assert.equal(chosen(), "clean");
+    await card._playClip(first);
+    assert.match(asked[0], new RegExp(`/snore_clip/${encodeURIComponent(MAC_A)}/${first}\\?sound=clean$`));
+
+    sounds[0].currentTime = 5.25; // a redraw picks the progress line up where the sound is
+    assert.match(card._renderClipList(detail), /style="--clip-s:16.5s;--clip-at:-5.25s"/);
+
+    card._setClipSound("original");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(chosen(), "original");
+    assert.match(asked[1], new RegExp(`/${first}\\?sound=original$`), "the same clip again, as recorded");
+    assert.deepEqual(sounds.map((a) => a.playing), [false, true], "one sound at a time");
+
+    card._setClipSound("original"); // already chosen: the playing clip goes on
+    assert.equal(asked.length, 2);
+    assert.match(card._renderClipList(detail), / on run" /);
+    sounds[1].onpause(); // the phone takes the sound away: the button is a play button again
+    assert.doesNotMatch(card._renderClipList(detail), / on /);
+    card._stopClip();
+    card._setClipSound("clean"); // nothing plays: nothing starts
+    assert.equal(asked.length, 2);
+    await card._playClip(second);
+    assert.match(asked[2], new RegExp(`/${second}\\?sound=clean$`));
+  } finally {
+    card._stopClip(false);
+    [globalThis.Audio, URL.createObjectURL, URL.revokeObjectURL] = [oldAudio, oldCreate, oldRevoke];
+  }
 });

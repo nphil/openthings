@@ -2928,18 +2928,15 @@ class OpenThingsHub:
         self._notify_update(norm)
         return int(result["deleted"])
 
-    async def async_read_snore_clip(self, mac: str, epoch: int, raw: bool = False) -> bytes | None:
-        """WAV bytes of one stored clip (None when it is gone or past retention).
-
-        A quiet clip comes back louder for listening; `raw` returns the stored file.
-        """
+    async def async_read_snore_clip(self, mac: str, epoch: int, sound: str = "clean") -> bytes | None:
+        """WAV bytes of one stored clip in one of `snore_clips.SOUNDS` (None when it is gone or past retention)."""
         store = self._clip_store
         if store is None:
             return None
         norm = normalize_mac(mac)
         if not any(c["epoch"] == epoch for c in self._live_clips(norm)):
             return None
-        return await self._run_blocking(store.read_wav_sync, norm, epoch, not raw)
+        return await self._run_blocking(store.read_wav_sync, norm, epoch, sound)
 
     async def async_start(self) -> None:
         self._shipped_firmware_digests = await self._run_blocking(_shipped_firmware_digests)

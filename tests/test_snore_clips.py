@@ -159,7 +159,8 @@ def test_round_trip_tone_and_wav_header() -> None:
         lambda b: b"XSNC" + b[4:],  # wrong magic
         lambda b: b[:4] + bytes([2]) + b[5:],  # unknown version
         lambda b: b[:5] + bytes([2]) + b[6:],  # unknown codec
-        lambda b: b[:8] + struct.pack("<H", 100) + b[10:],  # absurd sample rate
+        lambda b: b[:8] + struct.pack("<H", 999) + b[10:],  # below any rate a mat records at
+        lambda b: b[:8] + struct.pack("<H", 16001) + b[10:],  # above it
         lambda b: b[:10] + struct.pack("<H", 70000 & 0xFFFF) + b[12:],  # absurd block size
         lambda b: b[:10] + struct.pack("<H", 1201) + b[12:],  # odd block size
         lambda b: b[:18] + b"\xff" + b[19:],  # step index beyond the table
@@ -226,13 +227,54 @@ FIRMWARE_109_CLIP = bytes.fromhex(
 FIRMWARE_109_SAMPLES_SHA256 = "d44ce8681b38492d622d16cbb558e565d5133dcad695e9cadef84618459537aa"
 
 
-def test_decodes_a_clip_made_by_the_firmware_emulator() -> None:
-    clip = parse_clip(FIRMWARE_109_CLIP)
-    assert (clip.sample_rate, clip.shift, clip.aborted, clip.start_epoch) == (4076, 8, True, 1_700_000_123)
-    assert len(clip.samples) == 2 * SPB and clip.duration_s == 0.6
-    assert hashlib.sha256(struct.pack(f"<{len(clip.samples)}h", *clip.samples)).hexdigest() == FIRMWARE_109_SAMPLES_SHA256
+# The same from the firmware 129 emulator, which records at an eighth of the microphone rate.
+FIRMWARE_129_CLIP = bytes.fromhex(
+    "59534e4301010501fb03b00481f15365c90800007077ffff4f14c8cb285301cb8b4024a0bc0a3404b99d283481cc8a41"
+    "23b0bd195312ca9c2034a1db8a4223c8ac194482ca9b402490bc8a5313b9ae102482db9a4133a8bd1a5303c99c283481"
+    "cc8a3215a8bc194402caab312591cc0a4213c8ac183402db9b312698ac0a5312c9bb203592db8b4114a0bc094402ba9d"
+    "203491cc8a4223b9ad194482ca9b402490bc8a5313b9ae102482cb9b4124a0cc094303c9ac203481cc8a3215a8bc1944"
+    "02caab312591cc0a4213c8ac183402db9b3135a0bd094313c9ac284481cb8b4124a8bc094402ba9d383491cc8a4223b9"
+    "ad194482ca9b402490bc8a5313b9bd283581cb9b4124a0cc094303c99c283481cc8a3215a8bc194402caab312591cc0a"
+    "4213c8ac183402db9b3135a0bd094313c9ac284481cb8b4114a0bc094402ba9d203491cc8a4223c8ac185382ca9b4043"
+    "90bc8a5313b9ae104382db9a4123a0bd1a5303c9ac203481cc8a3215b0bc194402caab404390db0a4213c8ac183402db"
+    "9b3125a1ad0a4313c9ac283482cc8b4124a8bc094402c9ab484391bc8a4224a9ad193402cb9c302590bc0a5313c9ac28"
+    "3482bc8c3134b0bd095303c99c283481cc8a3215b0bc194402caab404390db0a4213c8ac183402db9b3125a1ad0a4313"
+    "c9ac283482cc8b4124a8bc094402c9ab203591bc8b6213b8ad193483daab312690bc894323c9bc282582cb9b4124a0bc"
+    "0a4403c9ac203481cc8a4123b0bd193403ea9b303491bd8a4314b8ad183482da9b4024a0db094213baad283482cc9a41"
+    "24a8bc094402c9ab383591eb0a4122b8ad193483daab313590cc0a4213c8ac283482bc9c4133a8bd095303c901044400"
+    "9c283481bc8c3215b0bc194402caab404390db894213c8cb183402db9b3135a0cc094213baad283482cc9a4124a8bc09"
+    "4402c9ab383591eb0a4122b8ad193483daab313590cc0a4213c8ac285301cb9b4124a0bc1a5312c9ac203481cc8a4123"
+    "b0bd196382c9aa303491cc8a4214b8bc184482ca9b4024a0db094213c9ac283492db9a4124a8bc094402c9ab383591db"
+    "8b5213b8bc194402ca9c303490cc894213c8ac285381ca9b4124a0bc1a5312c9ac203481cc8a4123b0bd195303da9b30"
+    "3491cc8a4214b8bc184401ca9b4024a0db094213c9ac283482cc8a3125a8bc093404c9ab383591eb0a3124b8ad193402"
+    "daab313590cc0a4213c8ac285301cb9b4124a0bc0a3404b9ad203481cc8a4123a8bd195303da9b303491cc8a4214b8bc"
+    "184401ca9b4024a0db094213c9ac283482bc8c3125a8bc094402c9ab383591db8b5222b8bc193502daab313590cc0a42"
+    "13c8ac285381ca9b4124a0bc1a5312c99c283481cc8a4123b0bd195312daaa303491cc8a4223c8bc184482ca9b402490"
+    "bc8a6312b9ac283482cc9a4124a8bc093404c9ab383591db8b4214a8bc295302ca9c303490cc894213c8ac183402db9b"
+    "4133a0be095312c9bb203581db8b4124a8bc094402ba9d2034a1db8a4223c8ac194482ca9b402490bc8a5313b9ae1024"
+    "82cb9b4124a0ad1a4313daab203581cc8a3215a8bc194402caab312591cc0a4213c8ac183402db9b311690cb0a5312c9"
+    "ab283592db8b4124a8bc094402ba9d2034a1db8a4223c8ac194482ca9b402490bc8a5313b9ae102482cb9b4124a0cc09"
+    "4303c9ac203481cc8a3215a8bc194402caab312591cc0a42"
+)
+FIRMWARE_129_SAMPLES_SHA256 = "a116e9bf222a5800d8f22ccada18b1596c6abca330ec20d02fae29d7a5f3b53b"
+
+
+@pytest.mark.parametrize(
+    ("body", "header", "seconds", "samples_sha256"),
+    [
+        (FIRMWARE_109_CLIP, (4076, 8, True, 1_700_000_123), 0.6, FIRMWARE_109_SAMPLES_SHA256),
+        (FIRMWARE_129_CLIP, (1019, 5, True, 1_700_000_129), 2.4, FIRMWARE_129_SAMPLES_SHA256),
+    ],
+)
+def test_decodes_a_clip_made_by_the_firmware_emulator(
+    body: bytes, header: tuple[int, int, bool, int], seconds: float, samples_sha256: str
+) -> None:
+    clip = parse_clip(body)
+    assert (clip.sample_rate, clip.shift, clip.aborted, clip.start_epoch) == header
+    assert len(clip.samples) == 2 * SPB and clip.duration_s == seconds
+    assert hashlib.sha256(struct.pack(f"<{len(clip.samples)}h", *clip.samples)).hexdigest() == samples_sha256
     with wave.open(io.BytesIO(wav_bytes(clip.samples, clip.sample_rate)), "rb") as w:
-        assert w.getframerate() == 4076
+        assert w.getframerate() == header[0]
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +283,52 @@ def test_decodes_a_clip_made_by_the_firmware_emulator() -> None:
 
 NOW = 1_800_000_000
 DAY = 86400
+
+
+def test_a_sixteen_second_clip_is_stored_as_recorded_and_played_at_a_rate_browsers_know(tmp_path: Path) -> None:
+    """Fourteen blocks at 1,019 Hz are what a mat on firmware 129 has memory for."""
+    store = SnoreClipStore(tmp_path / "snore_clips")
+    assert store.ingest_sync(MAC_A, make_body(NOW - 100, 14, rate=1019), NOW)["stored"] is True
+    (item,) = store.list_sync(MAC_A)
+    assert item["duration_s"] == 16.5
+    for sound, rate in (("raw", 1019), ("original", 8152), ("clean", 8152)):
+        wav = store.read_wav_sync(MAC_A, NOW - 100, sound, NOW)
+        assert wav is not None
+        with wave.open(io.BytesIO(wav)) as w:
+            assert (w.getframerate(), w.getnframes()) == (rate, 14 * SPB * rate // 1019), sound
+
+
+def test_the_noise_of_the_room_is_learned_from_the_clips_of_the_same_night_and_mat(tmp_path: Path) -> None:
+    """One long snore without a pause: the clip alone does not tell how loud the room is."""
+    snore = [
+        round(3000 * (0.55 + 0.45 * math.sin(i / 340)) * math.sin(2 * math.pi * 80 * i / 1019)) for i in range(14 * SPB)
+    ]
+    quiet = [round(40 * math.sin(2 * math.pi * 80 * i / 1019)) for i in range(14 * SPB)]
+
+    def played(others: list[tuple[str, int]], now: int = NOW) -> bytes:
+        store = SnoreClipStore(tmp_path / f"clips_{now}_{others}".replace(":", ""))
+        store.ingest_sync(MAC_A, make_body(NOW - 100, rate=1019, samples=snore), NOW)
+        for mac, start in others:
+            store.ingest_sync(mac, make_body(start, rate=1019, samples=quiet), NOW)
+        wav = store.read_wav_sync(MAC_A, NOW - 100, "clean", now)
+        assert wav is not None
+        return wav
+
+    alone = played([])
+    assert played([(MAC_A, NOW - 100 - 2 * 3600)]) != alone, "two hours earlier"
+    assert played([(MAC_A, NOW - 100 - 20 * 3600)]) == alone, "the night before"
+    assert played([(MAC_B, NOW - 100 - 2 * 3600)]) == alone, "the other side of the bed"
+    assert played([(MAC_A, NOW - 100 - 2 * 3600)], NOW + 7 * DAY - 3600) == alone, "past its week, though not deleted yet"
+
+
+def test_a_stored_file_without_usable_sound_is_served_as_it_is(tmp_path: Path) -> None:
+    store = SnoreClipStore(tmp_path / "snore_clips")
+    folder = tmp_path / "snore_clips" / "aabbccddee66"
+    folder.mkdir(parents=True)
+    for epoch, wav in ((NOW - 300, wav_bytes([], RATE)), (NOW - 200, wav_bytes(tone(SPB), 5))):
+        (folder / f"{epoch}.wav").write_bytes(wav)
+        for sound in ("clean", "original", "raw"):
+            assert store.read_wav_sync(MAC_A, epoch, sound, NOW) == wav, sound
 
 
 def test_store_writes_wav_and_index(tmp_path: Path) -> None:
@@ -354,11 +442,11 @@ def _wav_peak(wav: bytes) -> int:
     ("amp", "check"),
     [
         # Near silence: the gain stops at its limit instead of turning noise into full volume.
-        (30, lambda raw, loud: loud == raw * 256),
+        (30, lambda raw, loud: loud == pytest.approx(raw * 256, rel=0.03)),
         # Quiet: raised to the listening level.
-        (2000, lambda raw, loud: 22000 < loud <= 23000),
+        (2000, lambda raw, loud: loud == pytest.approx(23000, rel=0.03)),
         # Already loud: served as stored.
-        (30000, lambda raw, loud: loud == raw),
+        (30000, lambda raw, loud: loud == pytest.approx(raw, rel=0.03)),
     ],
 )
 def test_quiet_clips_are_served_louder_and_the_file_keeps_the_mats_level(
@@ -368,8 +456,8 @@ def test_quiet_clips_are_served_louder_and_the_file_keeps_the_mats_level(
     store.ingest_sync(MAC_A, make_body(NOW - 100, samples=tone(4 * SPB, amp=amp)), NOW)
     stored = (tmp_path / "snore_clips" / "aabbccddee66" / f"{NOW - 100}.wav").read_bytes()
     raw = store.read_wav_sync(MAC_A, NOW - 100)
-    loud = store.read_wav_sync(MAC_A, NOW - 100, boost=True)
-    assert raw == stored and len(loud) == len(raw)
+    loud = store.read_wav_sync(MAC_A, NOW - 100, "original")
+    assert raw == stored
     (item,) = store.list_sync(MAC_A)
     assert item["peak"] == _wav_peak(raw), "the listed level is the recorded one, not the boosted one"
     assert check(_wav_peak(raw), _wav_peak(loud)), (_wav_peak(raw), _wav_peak(loud))
@@ -487,7 +575,7 @@ def test_http_view_serves_wav_to_admin_only_and_refuses_escapes(tmp_path: Path) 
     async def _run() -> None:
         hub = _bare_hub(tmp_path)
         start = int(time.time()) - 600
-        await _put_clip(hub, MAC_A, start)
+        await _put_clip(hub, MAC_A, start, blocks=8)
         # A file outside the clip folder that a path escape would reach.
         (tmp_path / "data" / "secret.wav").write_bytes(b"RIFFsecret")
         view = OpenThingsSnoreClipView()
@@ -499,10 +587,15 @@ def test_http_view_serves_wav_to_admin_only_and_refuses_escapes(tmp_path: Path) 
         assert resp.headers["Cache-Control"] == "no-store"
         assert resp.body[:4] == b"RIFF"
         assert (await view.get(_Req(hub, admin), "aabbccddee66", str(start))).status == 200
-        # The player gets the louder version; ?raw=1 is the stored file.
-        raw = await view.get(_Req(hub, admin, {"raw": "1"}), MAC_A, str(start))
+        # The player gets the version with the steady noise turned down unless it asks for another one.
         stored = (tmp_path / "data" / "snore_clips" / "aabbccddee66" / f"{start}.wav").read_bytes()
-        assert raw.body == stored and resp.body != stored and len(resp.body) == len(stored)
+        by_name = {
+            name: (await view.get(_Req(hub, admin, {"sound": name}), MAC_A, str(start))).body
+            for name in ("clean", "original", "raw")
+        }
+        assert by_name["raw"] == stored and by_name["clean"] == resp.body
+        assert len({resp.body, by_name["original"], stored}) == 3
+        assert (await view.get(_Req(hub, admin, {"sound": "loud"}), MAC_A, str(start))).status == 400
 
         assert (await view.get(_Req(hub, SimpleNamespace(is_admin=False)), MAC_A, str(start))).status == 403
         assert (await view.get(_Req(hub, None), MAC_A, str(start))).status == 403

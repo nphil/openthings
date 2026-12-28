@@ -60,7 +60,7 @@ All screenshots come from the built-in demo with made-up sleepers, never from a 
 - **Guided setup.** The card finds the mat over Bluetooth, prepares and installs the firmware, connects the mat to Wi-Fi and adds it to Home Assistant. It is built to work with factory-reset mats and with mats still linked to a Withings account (with that mat's key). When a step fails it says why and what to do, and **Copy report for GitHub** collects what is needed for a bug report.
 - **Updates and Wi-Fi from Home Assistant.** Each mat has a `Firmware` update entity, and Settings > Firmware > Change Wi-Fi moves a mat to another network. Both refuse while someone is in that bed.
 - **History.** Up to 365 nights per mat, with export and import. Earlier history can be imported from Home Assistant's Withings integration, from Recorder history, or from a Withings data export (`.zip`, `sleep.csv` or `.json`).
-- **Optional and experimental.** Detailed night data (the mat's stage confidence, snoring intensity and limb movements), a live heart and breathing view, and snoring clips. Snoring clips are off by default, follow the microphone switch and are kept for 7 days.
+- **Optional and experimental.** Detailed night data (the mat's stage confidence, snoring intensity and limb movements), a live heart and breathing view, and snoring clips. Snoring clips are off by default, follow the microphone switch and are kept for 7 days; when you play one, the steady noise of the room (a noise machine, a fan) is turned down.
 
 ## Supported Hardware
 

@@ -34,11 +34,11 @@ HEADER_LEN = 16
 SUPPORTED_VERSION = 1
 CODEC_IMA_ADPCM = 1
 FLAG_ABORTED = 0x01
-# The mat sends 8 to 56 blocks of 1200 samples at 4,076 Hz (up to about 34 KB, 16.5 s), as many as its
-# free memory allows. Anything larger is not a clip.
+# The mat sends 8 to 56 blocks of 1200 samples (up to about 34 KB), as many as its free memory allows: at
+# 4,076 Hz 14 of them are 4 s, at 1,019 Hz (firmware 129 and newer) 16 s. Anything larger is not a clip.
 MAX_BLOCKS = 64
 MAX_BODY_BYTES = 64 * 1024
-MIN_RATE_HZ = 4000
+MIN_RATE_HZ = 1000
 MAX_RATE_HZ = 16000
 MAX_SAMPLES_PER_BLOCK = 4096
 
@@ -52,10 +52,11 @@ _INDEX_FILE = "index.json"
 _CLIP_FILE_RE = re.compile(r"(\d{1,10})\.wav")
 _MAC_KEY_RE = re.compile(r"[0-9a-f]{12}")
 _WAV_HEADER_LEN = 44
-# Listening: a quiet clip is served louder, up to this peak and this gain. The stored file
-# keeps the level the mat recorded; `peak` and `rms` in the index are that level.
-PLAYBACK_TARGET_PEAK = 23000
-PLAYBACK_MAX_GAIN = 256.0
+# What a player can ask for (snore_audio.py): "clean", the room's steady noise turned down; "original", as recorded,
+# only louder; "raw", the stored file. That file keeps the level the mat recorded, as do `peak` and `rms` in the index.
+SOUNDS = ("clean", "original", "raw")
+# Clips this close to each other are of the same night: the room's steady noise is learned from all of them.
+SAME_NIGHT_S = 8 * 3600
 _LEVEL_KEYS = ("peak", "rms", "clipped_pct", "shift")
 
 _STEP_TABLE = (
@@ -198,32 +199,10 @@ def _wav_samples(wav: bytes) -> tuple[int, list[int]] | None:
     if len(wav) < _WAV_HEADER_LEN or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
         return None
     rate = struct.unpack_from("<I", wav, 24)[0]
-    if rate <= 0:
-        return None
     count = (len(wav) - _WAV_HEADER_LEN) // 2
+    if not MIN_RATE_HZ <= rate <= MAX_RATE_HZ or not count:
+        return None
     return rate, list(struct.unpack_from(f"<{count}h", wav, _WAV_HEADER_LEN))
-
-
-def playback_gain(peak: int) -> float:
-    """Factor a clip with this peak is played back with (1.0 = as recorded)."""
-    if peak <= 0:
-        return 1.0
-    return max(1.0, min(PLAYBACK_MAX_GAIN, PLAYBACK_TARGET_PEAK / peak))
-
-
-def boosted_wav(wav: bytes) -> bytes:
-    """The clip for listening: quiet audio raised towards ``PLAYBACK_TARGET_PEAK``.
-
-    Returns the input unchanged when it is already loud enough or cannot be read.
-    """
-    parsed = _wav_samples(wav)
-    if parsed is None:
-        return wav
-    rate, samples = parsed
-    gain = playback_gain(clip_level(samples)["peak"])
-    if gain <= 1.0:
-        return wav
-    return wav_bytes([max(-32768, min(32767, round(s * gain))) for s in samples], rate)
 
 
 def _wav_info(path: Path) -> tuple[int, int] | None:
@@ -520,16 +499,34 @@ class SnoreClipStore:
             self._write_index(mdir, entries)
         return {"deleted": deleted, "index": self._as_list(entries)}
 
-    def read_wav_sync(self, mac: str, epoch: Any, boost: bool = False) -> bytes | None:
-        """WAV bytes of one clip, or None when it does not exist.
+    def read_wav_sync(
+        self, mac: str, epoch: Any, sound: str = "raw", now: int | None = None
+    ) -> bytes | None:
+        """WAV bytes of one clip in one of ``SOUNDS``, or None when it does not exist."""
+        wav = self._read_file(mac, epoch)
+        parsed = None if wav is None or sound == "raw" else _wav_samples(wav)
+        if parsed is None:
+            return wav
+        from .snore_audio import clean_wav, original_wav  # numpy, only loaded when a clip is played
 
-        ``boost`` returns the listening version (see ``boosted_wav``) instead of the file.
-        """
+        if sound == "original":
+            return original_wav(*parsed)
+        entries = self._read_index(self.mat_dir(mac))
+        own = valid_epoch(epoch)
+        oldest = max(own - SAME_NIGHT_S, (int(time.time()) if now is None else int(now)) - self.keep_seconds)
+        night = [
+            (*other, entries[e]["shift"])
+            for e in entries
+            if e != own and oldest <= e <= own + SAME_NIGHT_S and "shift" in entries[e]
+            if (other := _wav_samples(self._read_file(mac, e) or b"")) is not None
+        ]
+        return clean_wav(*parsed, entries.get(own, {}).get("shift"), night)
+
+    def _read_file(self, mac: str, epoch: Any) -> bytes | None:
         path = self.clip_path(mac, epoch)
         if path.is_symlink():
             return None
         try:
-            wav = path.read_bytes()
+            return path.read_bytes()
         except OSError:
             return None
-        return boosted_wav(wav) if boost else wav

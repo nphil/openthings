@@ -1,7 +1,7 @@
-import { OT_BRAND } from "./openthings-brand.js?v=0.13.4";
-import "./openthings-onboarding-wizard.js?v=0.13.4";
-import { calibrationWasRunning } from "./openthings-calibration-wizard.js?v=0.13.4";
-import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.13.4";
+import { OT_BRAND } from "./openthings-brand.js?v=0.13.5";
+import "./openthings-onboarding-wizard.js?v=0.13.5";
+import { calibrationWasRunning } from "./openthings-calibration-wizard.js?v=0.13.5";
+import { createSupportReport, SUPPORT_REPORT_CSS } from "./openthings-support-report.js?v=0.13.5";
 
 const STAGE_META = {
   0: { label: "Awake", color: "#f59e0b", row: 0 },
@@ -446,6 +446,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._scrubRaf = null;
     // Snoring clip playback and deletion (admin only). The audio element lives here because _render() rebuilds the DOM.
     this._clip = null; // { epoch, state: "loading" | "playing", audio, objUrl }
+    this._clipSound = "clean"; // or "original": the recording without the noise turned down
     this._clipToken = 0;
     this._clipError = "";
     this._clipDeleteConfirm = false;
@@ -1797,6 +1798,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._clip = null;
     if (c?.audio) {
       c.audio.onended = null;
+      c.audio.onpause = null;
       c.audio.onerror = null;
       try {
         c.audio.pause();
@@ -1823,7 +1825,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     this._render();
     let objUrl = "";
     try {
-      const url = `/api/${OT_BRAND.domain}/snore_clip/${encodeURIComponent(this._selectedMac)}/${epoch}`;
+      const url = `/api/${OT_BRAND.domain}/snore_clip/${encodeURIComponent(this._selectedMac)}/${epoch}?sound=${this._clipSound}`;
       const resp = this._hass.fetchWithAuth
         ? await this._hass.fetchWithAuth(url)
         : await fetch(url, { headers: { Authorization: `Bearer ${this._hass.auth?.data?.access_token || ""}` } });
@@ -1832,19 +1834,22 @@ export class OpenThingsSleepCard extends HTMLElement {
       if (token !== this._clipToken) return;
       objUrl = URL.createObjectURL(blob);
       const audio = new Audio(objUrl);
-      const clip = { epoch, state: "playing", audio, objUrl };
+      const clip = { epoch, state: "loading", audio, objUrl };
       const done = () => {
         if (this._clip === clip) this._stopClip();
       };
       audio.onended = done;
+      audio.onpause = done; // the phone took the sound away, for a call for example
       audio.onerror = () => {
         if (this._clip !== clip) return;
         this._clipError = "Could not play that clip.";
         this._stopClip();
       };
       this._clip = clip;
-      this._render();
       await audio.play();
+      if (this._clip !== clip) return;
+      clip.state = "playing"; // from here the line runs along with the sound
+      this._render();
     } catch (_err) {
       if (token !== this._clipToken) {
         if (objUrl) URL.revokeObjectURL(objUrl);
@@ -1855,6 +1860,16 @@ export class OpenThingsSleepCard extends HTMLElement {
       else if (objUrl) URL.revokeObjectURL(objUrl);
       this._render();
     }
+  }
+
+  // Switches between the clip with the noise turned down and the recording as it is; a playing clip starts over in it.
+  _setClipSound(sound) {
+    if (sound === this._clipSound) return;
+    this._clipSound = sound;
+    const playing = this._clip?.epoch;
+    this._stopClip(false);
+    if (playing === undefined) this._render();
+    else this._playClip(playing);
   }
 
   async _deleteAllClips() {
@@ -1884,12 +1899,12 @@ export class OpenThingsSleepCard extends HTMLElement {
     const flagged = new Set();
     (series.snoring || []).forEach((v, i) => Number(v) > 0 && flagged.add(Math.floor(Number(series.t[i]) / 60)));
     return detail.snore_clips
-      .map((c) => Number(c.epoch))
-      .filter((epoch) => Number.isFinite(epoch))
-      .sort((a, b) => a - b)
-      .map((epoch) => {
-        const m = Math.floor(epoch / 60);
-        return { epoch, heard: [m - 1, m, m + 1].some((k) => flagged.has(k)) };
+      .map((c) => ({ epoch: Number(c.epoch), seconds: Number(c.duration_s) || 0 }))
+      .filter(({ epoch }) => Number.isFinite(epoch))
+      .sort((a, b) => a.epoch - b.epoch)
+      .map((c) => {
+        const m = Math.floor(c.epoch / 60);
+        return { ...c, heard: [m - 1, m, m + 1].some((k) => flagged.has(k)) };
       });
   }
 
@@ -1900,18 +1915,26 @@ export class OpenThingsSleepCard extends HTMLElement {
     if (!clips.length) return "";
     const cur = this._clip;
     const buttons = clips
-      .map(({ epoch, heard }) => {
+      .map(({ epoch, seconds, heard }) => {
         const on = cur?.epoch === epoch;
         const label = `${on ? "Stop" : "Play"} the clip from ${fmtTime(epoch)}${heard ? ", snoring detected" : ""}`;
         const glyph = on ? `<rect x="1.5" y="1.5" width="7" height="7" rx="1"/>` : `<path d="M2 .8 9 5 2 9.2z"/>`;
-        const cls = `ot-clip-btn${heard ? " heard" : ""}${on ? " on" : ""}${on && cur.state === "loading" ? " busy" : ""}`;
-        return `<button type="button" class="${cls}" data-clip="${epoch}" aria-label="${esc(label)}"><svg viewBox="0 0 10 10" width="10" height="10" fill="currentColor" aria-hidden="true">${glyph}</svg><span class="num">${esc(fmtClipTime(epoch))}</span></button>`;
+        const cls = `ot-clip-btn${heard ? " heard" : ""}${on ? ` on ${cur.state === "loading" ? "busy" : "run"}` : ""}`;
+        // the line along the bottom shows how far it is; a redraw picks it up where the sound is
+        const run = on ? ` style="--clip-s:${seconds}s;--clip-at:${-(cur.audio?.currentTime || 0)}s"` : "";
+        return `<button type="button" class="${cls}" data-clip="${epoch}" aria-label="${esc(label)}"${run}><svg viewBox="0 0 10 10" width="10" height="10" fill="currentColor" aria-hidden="true">${glyph}</svg><span class="num">${esc(fmtClipTime(epoch))}</span></button>`;
+      })
+      .join("");
+    const sounds = [["clean", "Noise removed"], ["original", "Original"]]
+      .map(([sound, name]) => {
+        const chosen = this._clipSound === sound;
+        return `<button type="button" class="${chosen ? "active" : ""}" data-clip-sound="${sound}" aria-pressed="${chosen}">${name}</button>`;
       })
       .join("");
     const caption = this._clipError
       ? `<span class="ot-clip-err">${esc(this._clipError)}</span>`
       : `Tap a time to listen${clips.some((c) => c.heard) ? " · orange = snoring detected" : ""}`;
-    return `<div class="ot-clips" role="group" aria-label="Snoring clips"><div class="ot-clip-list">${buttons}</div><div class="ot-clip-cap" aria-live="polite">${caption}</div></div>`;
+    return `<div class="ot-clips" role="group" aria-label="Snoring clips"><div class="ot-clip-list">${buttons}</div><div class="ot-clip-foot"><div class="ot-seg-inline ot-clip-sound" role="group" aria-label="Sound of the clips">${sounds}</div><div class="ot-clip-cap" aria-live="polite">${caption}</div></div></div>`;
   }
 
   _hwFor(mac) {
@@ -4086,6 +4109,10 @@ export class OpenThingsSleepCard extends HTMLElement {
     root.querySelectorAll("[data-clip]").forEach((btn) => {
       btn.addEventListener("click", () => this._playClip(Number(btn.getAttribute("data-clip"))));
     });
+
+    root.querySelectorAll("[data-clip-sound]").forEach((btn) => {
+      btn.addEventListener("click", () => this._setClipSound(btn.getAttribute("data-clip-sound")));
+    });
     root.querySelector("[data-clip-del]")?.addEventListener("click", () => {
       this._clipDeleteConfirm = true;
       this._render();
@@ -5009,15 +5036,24 @@ export class OpenThingsSleepCard extends HTMLElement {
           min-height: 44px; padding: 6px 8px; border-radius: 10px; border: 1px solid var(--ot-border);
           background: var(--ot-surface); color: var(--ot-fg); font: inherit; font-size: 12.5px; font-weight: 600;
           display: inline-flex; align-items: center; justify-content: center; gap: 7px; white-space: nowrap; cursor: pointer;
-          touch-action: manipulation;
+          touch-action: manipulation; position: relative; overflow: hidden;
         }
         .ot-clip-btn svg { flex: none; color: var(--ot-muted); }
         .ot-clip-btn.heard svg { color: #f59e0b; }
         .ot-clip-btn.on { background: #f59e0b; border-color: #f59e0b; color: #1c1300; }
         .ot-clip-btn.on svg { color: inherit; }
         .ot-clip-btn.busy { opacity: 0.6; }
+        .ot-clip-btn.run::after {
+          content: ""; position: absolute; inset: auto 0 0 0; height: 3px; background: currentColor; opacity: 0.6;
+          transform: scaleX(0); transform-origin: left; animation: ot-clip-run var(--clip-s) linear var(--clip-at) forwards;
+        }
+        @keyframes ot-clip-run { to { transform: scaleX(1); } }
         .ot-clip-btn:focus-visible { outline: 2px solid var(--ot-accent); outline-offset: 2px; }
-        .ot-clip-cap { font-size: 11px; color: var(--ot-muted); margin: 8px 0 10px; }
+        .ot-clip-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; margin: 10px 0; }
+        .ot-clip-sound { min-height: 44px; }
+        .ot-clip-sound button { position: relative; }
+        .ot-clip-sound button::before { content: ""; position: absolute; inset: -5px 0; }
+        .ot-clip-cap { font-size: 11px; color: var(--ot-muted); }
         .ot-clip-err { color: #dc2626; font-weight: 600; }
         .ot-kv-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; }
         .ot-kv-list > div { display: flex; justify-content: space-between; padding: 6px 10px; border-radius: 8px; background: var(--ot-bg); }

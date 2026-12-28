@@ -16,10 +16,12 @@
  * The clip length is chosen when the clip starts, from the heap that is really free: what a sync
  * needs (the larger of 11,264 bytes and the largest cost measured on this mat) plus a margin stay
  * free. Fewer than 8 blocks fit: no clip. The sample rate is halved (pairs of samples averaged), so
- * one wire block of 1200 samples covers two microphone blocks.
+ * one wire block of 1200 samples covers two microphone blocks. 129 (YOW_V129) averages eight samples
+ * instead: what a mattress lets through of a snore lies below 200 Hz, above that a clip held only hiss.
+ * One wire block then covers eight microphone blocks and the same memory four times the sound.
  *
  * Wire format (little endian): 16-byte header 'YSNC', version 1, codec 1, right shift,
- * flags (bit0 aborted), u16 rate 4076, u16 samples per block 1200, u32 epoch of the clip start;
+ * flags (bit0 aborted), u16 rate 4076 (129: 1019), u16 samples per block 1200, u32 epoch of the clip start;
  * then blocks of (int16 predictor, u8 step index, u8 zero, 600 bytes, low nibble first). The block
  * count is the body length; only complete blocks are sent.
  */
@@ -37,10 +39,16 @@
 
 enum {
     CLIP_MIC_SAMPLES = 1200, /* microphone samples per call of yow_clip_feed */
-    CLIP_SAMPLES = 1200,     /* output samples per wire block (two microphone blocks, pairs averaged) */
-    CLIP_HALF_BYTES = CLIP_SAMPLES / 4,
+    CLIP_SAMPLES = 1200,     /* output samples per wire block */
+#ifdef YOW_V129
+    CLIP_AVERAGED = 8, /* microphone samples averaged into one output sample */
+#else
+    CLIP_AVERAGED = 2,
+#endif
+    CLIP_PARTS = CLIP_SAMPLES * CLIP_AVERAGED / CLIP_MIC_SAMPLES, /* microphone blocks in one wire block */
+    CLIP_PART_BYTES = CLIP_SAMPLES / 2 / CLIP_PARTS,
     CLIP_BLOCK_BYTES = 4 + CLIP_SAMPLES / 2,
-    CLIP_RATE = 4076,
+    CLIP_RATE = 8152 / CLIP_AVERAGED,
     CLIP_MAX_BLOCKS = 56,
     CLIP_MIN_BLOCKS = 8,
     CLIP_HEADER_BYTES = 16,
@@ -71,7 +79,7 @@ typedef struct {
     uint8_t attempts;
     uint32_t sent;
     uint8_t cap;   /* blocks this allocation holds */
-    uint8_t phase; /* 0: the next microphone block opens a wire block, 1: it completes it */
+    uint8_t phase; /* microphone blocks already in the open wire block: 0 opens one, CLIP_PARTS - 1 completes it */
     uint8_t resp[CLIP_RESP_BYTES];
     uint8_t wire[]; /* CLIP_HEADER_BYTES, then cap blocks */
 } clip_t;
@@ -164,10 +172,21 @@ CLIP_INLINE int32_t to_pcm16(int32_t sample24, uint32_t shift) {
 #endif
 }
 
+#ifdef YOW_V129
+/* Average of eight microphone samples (24 bits each, so the sum fits), shifted to 16 bits. */
+CLIP_INLINE int32_t clip_avg(const int32_t *samples, uint32_t shift) {
+    int32_t sum = 0;
+    for (uint32_t i = 0; i < CLIP_AVERAGED; i++) {
+        sum += samples[i];
+    }
+    return to_pcm16(sum, shift + 3u);
+}
+#else
 /* Average of two microphone samples, each already shifted to 16 bits. */
-CLIP_INLINE int32_t pair_avg(const int32_t *samples, uint32_t shift) {
+CLIP_INLINE int32_t clip_avg(const int32_t *samples, uint32_t shift) {
     return (to_pcm16(samples[0], shift) + to_pcm16(samples[1], shift)) >> 1;
 }
+#endif
 
 CLIP_INLINE uint32_t ima_encode(int32_t *pred, int32_t *idx, int32_t s) {
     int32_t diff = s - *pred;
@@ -211,6 +230,42 @@ CLIP_INLINE uint32_t ima_encode(int32_t *pred, int32_t *idx, int32_t s) {
     return code;
 }
 
+#ifdef YOW_V129
+/* One microphone block: 1200 samples become 150 averaged samples, 75 bytes of an eighth of a wire block. */
+CLIP_FN void yow_clip_encode_part(clip_t *c, const int32_t *samples) {
+    uint8_t *out = c->wire + CLIP_HEADER_BYTES + (uint32_t)c->nblocks * CLIP_BLOCK_BYTES;
+    const uint32_t shift = c->wire[6];
+    int32_t pred = c->pred;
+    int32_t idx = c->idx;
+    uint32_t part = c->phase;
+    if (part == 0u) {
+        out[0] = (uint8_t)pred;
+        out[1] = (uint8_t)((uint32_t)pred >> 8);
+        out[2] = (uint8_t)idx;
+        out[3] = 0;
+    }
+    out += 4u + part * CLIP_PART_BYTES;
+    uint32_t low = 0u;
+    for (uint32_t i = 0; i < CLIP_MIC_SAMPLES / CLIP_AVERAGED; i++) {
+        uint32_t code = ima_encode(&pred, &idx, clip_avg(samples, shift));
+        samples += CLIP_AVERAGED;
+        if ((i & 1u) == 0u) {
+            low = code;
+        } else {
+            *out++ = (uint8_t)(low | (code << 4));
+        }
+    }
+    c->pred = (int16_t)pred;
+    c->idx = (uint8_t)idx;
+    part++;
+    if (part == CLIP_PARTS) {
+        part = 0u;
+        c->nblocks++;
+    }
+    c->phase = (uint8_t)part;
+}
+#define CLIP_ENCODE yow_clip_encode_part
+#else
 /* One microphone block: 1200 samples become 600 averaged samples, 300 bytes of half a wire block. */
 CLIP_FN void yow_clip_encode_half(clip_t *c, const int32_t *samples) {
     uint8_t *out = c->wire + CLIP_HEADER_BYTES + (uint32_t)c->nblocks * CLIP_BLOCK_BYTES;
@@ -228,11 +283,11 @@ CLIP_FN void yow_clip_encode_half(clip_t *c, const int32_t *samples) {
         out[3] = 0;
         out += 4;
     } else {
-        out += 4 + CLIP_HALF_BYTES;
+        out += 4 + CLIP_PART_BYTES;
     }
     for (uint32_t i = 0; i < CLIP_MIC_SAMPLES; i += 4) {
-        uint32_t lo = ima_encode(&pred, &idx, pair_avg(samples + i, shift));
-        uint32_t hi = ima_encode(&pred, &idx, pair_avg(samples + i + 2, shift));
+        uint32_t lo = ima_encode(&pred, &idx, clip_avg(samples + i, shift));
+        uint32_t hi = ima_encode(&pred, &idx, clip_avg(samples + i + 2, shift));
         *out++ = (uint8_t)(lo | (hi << 4));
     }
     c->pred = (int16_t)pred;
@@ -244,6 +299,8 @@ CLIP_FN void yow_clip_encode_half(clip_t *c, const int32_t *samples) {
         c->nblocks++;
     }
 }
+#define CLIP_ENCODE yow_clip_encode_half
+#endif
 
 CLIP_FN static void clip_drop(volatile yow_state_t *st, clip_t *c) {
     st->clip_buf = 0u;
@@ -359,7 +416,7 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     c->cap = (uint8_t)blocks;
     c->phase = 0u;
     c->idx = 0u;
-    c->pred = (int16_t)pair_avg(samples, shift);
+    c->pred = (int16_t)clip_avg(samples, shift);
     uint32_t epoch = CALL_EPOCH();
     w[0] = 'Y';
     w[1] = 'S';
@@ -384,7 +441,7 @@ CLIP_FN static void clip_start(volatile yow_state_t *st, const int32_t *samples)
     st->clip_last_ms = now;
     st->clip_flags |= FL_HAVE_LAST;
 #endif
-    yow_clip_encode_half(c, samples);
+    CLIP_ENCODE(c, samples);
     __asm__ volatile("dmb" ::: "memory");
     st->clip_buf = (uint32_t)c;
 }
@@ -428,7 +485,7 @@ CLIP_FN void yow_clip_feed(const int32_t *samples, int32_t count) {
         clip_finish(st, c);
         return;
     }
-    yow_clip_encode_half(c, samples);
+    CLIP_ENCODE(c, samples);
     if (c->phase == 0u && c->nblocks >= c->cap) {
         clip_finish(st, c);
     }
