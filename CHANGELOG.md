@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.2
 
 ### Firmware
 - **Test build 127: a mat can no longer stay stuck "in bed".** After reporting someone by mistake, one mat went on believing it for almost 11 hours, until it was restarted. With 127, an hour without a clear heartbeat always ends it. Everything else works as in 126.
