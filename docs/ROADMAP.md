@@ -37,7 +37,7 @@ Before `130` can be recommended (it holds everything of `128`), several nights o
 | B37 | The mat sometimes reports half the real heart rate for a few minutes | Firmware (vendor estimator) | A linked watch corrects it. Without one: open, low |
 | B38 | Lying on the outer edge was reported as out of bed | Firmware | Fixed in `124`; more nights to confirm |
 | B39 | The partner getting in first also set off the other mat | Firmware | Same answer as B36; the night report corrects it |
-| B40 | Lying still but awake (a film, a phone) is recorded as light sleep | Firmware (vendor classifier) | Open. The classifier's own certainty is a coin toss here, and movement or breathing is not enough. The variability between heartbeats looks promising on few minutes; it needs more nights with proof of being awake (a phone in use) before a rule can rest on it. A linked "awake" signal, such as a phone in use, corrects the night |
+| B40 | Lying still but awake (a film, a phone) is recorded as light sleep | Firmware (vendor classifier) | Open. Studied, no rule possible from the mat alone: movement, breathing, heartbeat variability and every score of the classifier were compared between proven wakefulness and real sleep. The best one would find about one awake minute in five and call 5 % of real sleep awake; variability, which looked promising at first, failed on new data. What does correct the night is a linked "awake" signal, such as a phone in use |
 | B41, B42 | The mat took its own refill for a person, and such a stay never ended | Firmware | Fixed in `126` and `127`, both part of `128` |
 
 Fixed and closed: B4, B11, B13, B14, B20, B21, B24, B25, B28, B31, B32, B33, B43. See `CHANGELOG.md`.
