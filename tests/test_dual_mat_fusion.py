@@ -445,6 +445,18 @@ def test_cuddle_gap_bridges_partner_side_drift_and_ignores_real_bathroom_trip() 
     assert any("partner-side drift" in line for line in view.recovery_score.get("insights", []))
     assert night.to_dict() == raw_before
 
+    # Bridged minutes with a faint pulse are smoothed like all others: a linked watch without readings
+    # for this night must not change them.
+    for i in range(15, 23):
+        night.samples[t0 + i * 60].hr = 60.0 + i % 3 * 6
+    plain = fuse_night_session(night, partner_eng, LEFT_MAC)
+    night.watch = {"source": "sensor.watch", "awake": []}
+    linked = fuse_night_session(night, partner_eng, LEFT_MAC)
+    assert len(plain.cuddle_gap_bridged_ts) == 8
+    assert {t: s.hr_filtered for t, s in plain.night.samples.items()} == {
+        t: s.hr_filtered for t, s in linked.night.samples.items()
+    }
+
 
 def test_cuddle_gap_direct_entry_mirror_and_partner_exit_guard() -> None:
     """Direct entry mirror bridges cleanly; partner leaving right after gap does not false-trigger."""

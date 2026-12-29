@@ -1162,7 +1162,7 @@ def fuse_night_session(
     watch = dict(night.watch)
     if watch:
         watch["stats"] = correct_by_watch(cloned_samples, cloned_summary, cloned_events, watch)
-    elif vital_suppressed_ts or motion_stage_smoothed_ts:
+    elif vital_suppressed_ts or motion_stage_smoothed_ts or cuddle_bridged_ts or cuddle_lockout_ts:
         filter_vitals(cloned_samples)
 
     start_ts, end_ts = night.start_ts, night.end_ts

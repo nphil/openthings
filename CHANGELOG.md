@@ -4,6 +4,7 @@
 
 ### Fixed
 - The live view works right after a mat has restarted. For its first 5 minutes every live reading was thrown away, because the mat's clock starts 5 minutes before zero.
+- Shared bed: heart rate and breathing in minutes filled in from the partner's mat are smoothed like all others. Before, linking a watch changed them slightly on nights the watch had no readings for.
 
 ## 0.14.0
 

@@ -47,7 +47,9 @@ Fixed and closed: B4, B11, B13, B14, B20, B21, B24, B25, B28, B31, B32, B33, B43
 One firmware change on a mat at a time, never with someone in the bed.
 
 1. **Nights on `130`** with the learned limits on both mats: short trips out of bed beside a partner, and nobody on the edge called away. The known limit is described in FIRMWARE_RESEARCH, v130.
-2. **Link a watch** to one test mat and compare its nights with and without it.
+2. **A watch is linked to one test mat:** compare its nights with and without it. First result, two nights: while asleep, mat and watch agree nearly always; most corrections fall into the time before sleep and after waking, and the mat had always read too low.
+   - **Several watches for one sleeper** (open): the link takes one heart rate sensor. Someone who owns two watches needs a list, and per night the one that was really worn: the one with the most readings in common with the mat. The proof of being awake counts from all of them. Build it when a second watch reports to Home Assistant, so that it can be tested on real nights.
+   - A partner's watch needs nothing new, every mat has its own link. A watch of another brand helps when Home Assistant gets its heart rate every few minutes, best through `librewatch`.
 3. **The 16 second clips of `129`**, joined with `130` under a new number, after `130` has shown the four points above.
 4. **Free more room in the firmware** when a change needs it: about 21 KB of vendor console code is known to be unreachable (FIRMWARE_RESEARCH, v130).
 5. **Raise the setup firmware** from `105`: reset a spare mat and complete the setup wizard with the recommended build.
