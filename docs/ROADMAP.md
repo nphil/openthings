@@ -1,0 +1,73 @@
+# OpenThings Roadmap
+
+What is running, which faults are known, and what comes next. B numbers are the fault numbers used in the changelog, the code and the other documents.
+
+Observations from real nights are not part of this project (see `AGENTS.md`, Privacy). This page holds only what follows from them.
+
+## State
+
+- **Integration:** 0.13.5 is released. 0.14.0 is prepared (`CHANGELOG.md`, Unreleased): the mats learn their limits from the stored nights, a watch or other sensors can check a night, limb movements go to the person who moved, no score before there is sleep to judge, no "asleep" right after lying down again, the mat alone decides who is in bed, and `Everyone asleep` for automations that wait for the last one.
+- **Recommended firmware:** `119`, offered to every mat. New mats are set up with `105`: the Wi-Fi join over Bluetooth was changed in `116` (B30) and has not run on a real mat since.
+- **Trial firmware:** `128` on the two test mats. `129` (16 second snoring clips) is built, tested and reviewed, on no mat yet. All builds: [Firmware Status](ONBOARDING.md#firmware-status).
+
+Before `128` can be recommended, several nights on two mats have to show:
+
+1. Nobody in bed is reported away, also at the edge of the mat or propped up.
+2. Getting up is seen within about 5 minutes, also with air left in the mat.
+3. The mat's own refill at noon reports nobody.
+4. Heart rate, breathing and the minute rows are as complete as on `119`, with no restart.
+
+## Open Faults
+
+| Bug | Fault | Where | State |
+|---|---|---|---|
+| B5 | The rule that spots a mat reading the partner lets go late, up to 20 minutes after the sleeper is back on their own mat | Hub | Open. The breathing-rate limit drops out on a lightly loaded mat, and rows arrive only every 30 minutes |
+| B7 | The mat says "asleep" for the first minutes of every bed entry and takes it back | Firmware (vendor classifier) | Handled in the hub: shown only if it still stands 4 minutes after lying down; counts as awake when the mat itself is 90 % sure of that |
+| B8 | No awake message before getting up | Firmware (vendor classifier) | Open. The hub ends `Asleep` after 20 awake minutes without a break |
+| B9 | A snoring clip can miss the snoring that started it | Firmware | Better since `123` (starts during the snoring, tries again). `129` records 16 seconds instead of 4 |
+| B10 | Clips dropped for lack of memory are not reported | Firmware | Open, low |
+| B12 | An empty mat loses about 1 mmHg an hour, and before `122` every restart pumped in about 10 | Firmware | Fixed in `122`; the loss itself is normal |
+| B17 | Sitting up awake was reported as out of bed | Firmware | Fixed in `111` and later; more nights to confirm |
+| B22 | The card updates slowly while someone is in bed: rows come every 3 minutes awake and every 30 asleep | Firmware (vendor cadence) | Open. The live view is real time. A small in-bed update would cost radio time, during which the microphone is off |
+| B26 | The live view once stayed empty with someone in bed | Network or firmware | Open, not seen again |
+| B30 | The Wi-Fi join test over Bluetooth used the factory address instead of the hub's | Firmware | Fixed in `116`, not yet proven on a real mat. The encrypted move over the check-in is the normal path |
+| B34 | Air left in the mat after a night kept a stay going after its sleeper had left | Firmware, hub | Fixed in `128`; the hub also reads such an exit from the rows |
+| B35 | The first Bluetooth connection between a proxy and a mat often fails, the next one works | Bluetooth | Open, low: the built-in retries get through |
+| B36 | Getting up is missed while the partner lies close: the mat still feels their heartbeat | Firmware | The partner rule of `125` answers it once it has limits, from the nights (0.14.0) or the guided calibration. |
+| B37 | The mat sometimes reports half the real heart rate for a few minutes | Firmware (vendor estimator) | A linked watch corrects it. Without one: open, low |
+| B38 | Lying on the outer edge was reported as out of bed | Firmware | Fixed in `124`; more nights to confirm |
+| B39 | The partner getting in first also set off the other mat | Firmware | Same answer as B36; the night report corrects it |
+| B40 | Lying still but awake (a film, a phone) is recorded as light sleep | Firmware (vendor classifier) | Open. The classifier's own certainty is a coin toss here, and movement or breathing is not enough. The variability between heartbeats looks promising on few minutes; it needs more nights with proof of being awake (a phone in use) before a rule can rest on it. A linked "awake" signal, such as a phone in use, corrects the night |
+| B41, B42 | The mat took its own refill for a person, and such a stay never ended | Firmware | Fixed in `126` and `127`, both part of `128` |
+
+Fixed and closed: B4, B11, B13, B14, B20, B21, B24, B25, B28, B31, B32, B33, B43. See `CHANGELOG.md`.
+
+## Next, in This Order
+
+One firmware change on a mat at a time, never with someone in the bed.
+
+1. **Release 0.14.0** and use the learned limits on both test mats. Judged on nights they were not learned from, the wrong minutes fall by about three quarters and nobody in bed is missed.
+2. **Link a watch** to one test mat and compare its nights with and without it.
+3. **`129` on one test mat**, after `128` has shown the four points above.
+4. **Someone at the edge with the partner in bed.** In the minute rows this looks exactly like having left, so only the mat, which sees every second, can decide it. The learned limits are the answer; check them on the detail records of a short trip out of bed.
+5. **Raise the setup firmware** from `105`: reset a spare mat and complete the setup wizard with the recommended build.
+6. **Firmware, from the review of `119`:** when the mat cannot read its replay history it drops a Wi-Fi change without a report. Answer with a storage error instead.
+7. **Signing firmware offers and commands with the admin key** does not fit in the flash that is left (about 250 to 400 bytes needed); space has to be freed first. Reasoning in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).
+
+8. **Fewer live rules.** Once 128 or newer is recommended, remove `_rows_show_exit`, the 60 minute limit and the edge exception from the hub: the mat does it itself (ARCHITECTURE, Every live rule has to earn its place).
+
+Needs nights, nothing to build first: B8, B9, B17, B38, and how the partner rule lets go (B5). The scorecard ([BED_STATE.md](BED_STATE.md)) puts a number on any change to the live state.
+
+## Judging Sleep Stages
+
+A watch is no reference for stages. Published tests against sleep-lab recordings: Withings Sleep Tracking Mat kappa 0.25 (75 people, doi 10.2196/50983), Garmin Vivosmart 4 0.21 and the first Withings ScanWatch 0.22 (62 people, doi 10.1093/sleepadvances/zpaf021). So do not tune the Sleep Score to a watch's score. Heart rate is different: there a watch is the better witness.
+
+An app that uses `openthings.get_nights` next to a watch should take a night's times and stages from one device, never join two timelines.
+
+## Long-Term Direction: Fully Own Firmware
+
+The goal is a firmware written from scratch for the mat's hardware, with no vendor code in it. Until then every image is the vendor's v6201 plus the OpenThings patch, which is why the integration ships recipes and builds the image inside Home Assistant.
+
+- **When that exists, the updater gets simpler, not different.** An image that is entirely OpenThings code can be published as a release file on GitHub. `async_ensure_firmware` then downloads that file and checks its pinned SHA-256 instead of downloading the vendor image and applying a recipe. The `Firmware` update entity, the bed rule, the named-version install and the Wi-Fi delivery stay as they are.
+- **The vendor stock image stays archived** (local `firmware_archive/`, never published) as the reference for that work and to rebuild every patched image if the vendor download disappears.
+- Not started. First steps would be the hardware map (MCU, pressure sensor, pump, microphone, Wi-Fi/BLE module) and which stock behaviours must be reproduced; see [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).

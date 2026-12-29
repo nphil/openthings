@@ -972,7 +972,7 @@ class CalibrationManager:
         if offline:
             names = " and ".join(f"{_person(d)}'s mat" for d in offline)
             raise CalibrationError("mat_offline", f"Could not reach {names}. Check it has power and Wi-Fi.")
-        if any(d.engine.occupied for d in devs):
+        if any(d.engine.in_bed for d in devs):
             raise CalibrationError("bed_occupied", "Get everyone out of bed first.")
         key = _bed_key(bed_id)
         if part == "together":

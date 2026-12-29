@@ -1247,49 +1247,6 @@ def fuse_night_session(
     )
 
 
-def live_left_since(self_engine: SleepEngine, partner_engine: SleepEngine) -> int:
-    """The minute this sleeper left while the mat still reports them in bed; 0 = no sign of it.
-
-    Only while the partner is in bed: a lone heartbeat is this sleeper's own, however little weight
-    is on the mat. Every missing reading speaks for staying in bed.
-    """
-    if not (self_engine.in_bed and partner_engine.in_bed):
-        return 0
-    night, partner_night = self_engine._latest_night(), partner_engine._latest_night()
-    empty, partner_empty = self_engine.stay_empty_press, partner_engine.stay_empty_press
-    stay = [load for _, load in self_engine.stay_loads()]
-    ref, lay = self_engine.load_reference(stay), self_engine.full_load(stay)
-    partner_loads = dict(partner_engine.stay_loads())
-    partner_ref = partner_engine.load_reference(list(partner_loads.values()))
-    if None in (night, partner_night, empty, partner_empty, ref, lay, partner_ref):
-        return 0
-    if lay < LIVE_WEAK_LOAD_RATIO * ref:
-        # Not lain down in this stay: the partner getting in set this mat off. Calling that "away" would be
-        # right, but the mat sends no new event when the sleeper does get in, and the minutes that show it
-        # come 10 to 40 minutes later. The night report corrects it (`_partner_reading_ts`).
-        return 0
-
-    rows = [(t, s) for t, s in sorted(night.samples.items()) if t >= self_engine.bed_entry_ts - 60]
-    loads = {t: s.press_mean - empty for t, s in rows if s.press_mean is not None}
-    run: list[int] = []  # newest first
-    for t, _ in reversed(rows):
-        if loads.get(t, ref) >= LEFT_LOAD_SHARE * ref or (run and run[-1] - t > NEIGHBOR_MAX_GAP_S):
-            break
-        run.append(t)
-    mirrors = {t: _mirrors_partner(night.samples[t], partner_night.samples.get(t)) for t in run}
-    if not _nobody_left_on_mat(list(mirrors.values())):
-        return 0
-    if run[0] - max(t for t, m in mirrors.items() if m is not None) > STALE_IN_BED_S:
-        return 0  # the partner's mat went silent: nothing newer to compare with
-    partner_load = _median_at(partner_loads, run)
-    if partner_load is None or partner_load < LIVE_WEAK_LOAD_RATIO * partner_ref:
-        return 0  # the partner is not lying on their own mat: whose heartbeat it is stays open
-    start = run[-1]
-    before = range(start - 60 * CUDDLE_FLANK_WINDOW, start, 60)
-    after = range(start, start + 60 * CUDDLE_FLANK_WINDOW, 60)
-    return start if _moved_to_partner(loads, partner_loads, before, after) is False else 0
-
-
 def live_partner_signal(self_engine: SleepEngine, partner_engine: SleepEngine) -> bool:
     """True when this mat's newest minutes carry the partner's heartbeat, not its sleeper's.
 
@@ -1379,17 +1336,17 @@ def build_fused_snapshot(
 
     cur_stage = (
         SLEEP_STAGE_MAP.get(latest_sample.stage, "awake")
-        if (self_engine.occupied and sample_is_fresh)
-        else ("awake" if self_engine.occupied else "not_in_bed")
+        if (self_engine.in_bed and sample_is_fresh)
+        else ("awake" if self_engine.in_bed else "not_in_bed")
     )
     # Push-capable mats keep the engine's confirmed/likely asleep values; only
     # sample-based mats take the fused latest-sample value.
     sample_asleep = bool(
-        self_engine.occupied and sample_is_fresh and latest_sample is not None and latest_sample.stage in (1, 2, 3)
+        self_engine.in_bed and sample_is_fresh and latest_sample is not None and latest_sample.stage in (1, 2, 3)
     )
     asleep_fields = self_engine._sleep_signal_fields(sample_asleep)
     snoring_now = bool(
-        self_engine.occupied
+        self_engine.in_bed
         and sample_is_fresh
         and latest_sample is not None
         and (latest_sample.snoring or 0) > 0
@@ -1397,12 +1354,12 @@ def build_fused_snapshot(
 
     cur_hr = (
         _effective_hr(latest_sample)
-        if (latest_sample is not None and (not self_engine.occupied or sample_is_fresh))
+        if (latest_sample is not None and (not self_engine.in_bed or sample_is_fresh))
         else None
     )
     cur_rr = (
         _effective_rr(latest_sample)
-        if (latest_sample is not None and (not self_engine.occupied or sample_is_fresh))
+        if (latest_sample is not None and (not self_engine.in_bed or sample_is_fresh))
         else None
     )
 
@@ -1431,11 +1388,11 @@ def build_fused_snapshot(
             if m["duration_to_wakeup_s"] is not None
             else None,
             # A live reading only (no fallback to the last sample or the nightly average).
-            "heart_rate": cur_hr if self_engine.occupied else None,
+            "heart_rate": cur_hr if self_engine.in_bed else None,
             "average_heart_rate": m["hr_avg"],
             "minimum_heart_rate": m["hr_min"],
             "maximum_heart_rate": m["hr_max"],
-            "respiratory_rate": cur_rr if self_engine.occupied else None,
+            "respiratory_rate": cur_rr if self_engine.in_bed else None,
             "average_respiratory_rate": m["rr_avg"],
             "hrv_rmssd": m["hrv_rmssd"],
             "hrv_sdnn": m["hrv_sdnn"],
@@ -1769,7 +1726,7 @@ def build_fused_overview(
             cache.put("rows", ident, key, row)
         history.append(row)
     return {
-        "in_bed": self_engine.occupied,
+        "in_bed": self_engine.in_bed,
         "snapshot": build_fused_snapshot(self_engine, partner_engine, partner_mac),
         "nights": history,
     }

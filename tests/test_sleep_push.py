@@ -6,6 +6,7 @@ from custom_components.openthings.const import (
     ASLEEP_CONFIRM_S,
     AWAKE_CONFIRM_S,
     BED_ASLEEP_CONFIRM_S,
+    BED_ENTRY_SETTLE_S,
     EVENT_ASLEEP,
     EVENT_AWAKE,
     EVENT_IN_BED,
@@ -49,7 +50,7 @@ def test_push_asleep_likely_at_once_confirmed_after_600s() -> None:
     assert eng.tick(T0 + 120 + ASLEEP_CONFIRM_S + 60) is False
 
 
-def test_asleep_push_at_bed_entry_is_ignored() -> None:
+def test_asleep_push_at_bed_entry_shows_only_if_it_stands() -> None:
     # What a mat sends: in bed at :40, "asleep" stamped :00 of the same
     # minute (arrives after), "awake" 2 minutes later, real sleep onset later on.
     eng = SleepEngine()
@@ -69,7 +70,12 @@ def test_asleep_push_at_bed_entry_is_ignored() -> None:
     eng.ingest_event(EVENT_OUT_OF_BED, T0 + 5000)
     eng.ingest_event(EVENT_IN_BED, T0 + 5600)
     eng.ingest_event(EVENT_ASLEEP, T0 + 5660)
+    eng.tick(T0 + 5600 + BED_ENTRY_SETTLE_S - 1)
     assert eng.current_snapshot()["likely_asleep"] is False
+    # Not taken back: this time it is true, someone went straight back to sleep.
+    eng.tick(T0 + 5600 + BED_ENTRY_SETTLE_S)
+    snap = eng.current_snapshot()
+    assert snap["likely_asleep"] is True and snap["asleep_since_ts"] == T0 + 5600 + BED_ENTRY_SETTLE_S
 
 
 def test_an_asleep_push_the_mat_itself_does_not_believe_is_ignored() -> None:
@@ -83,19 +89,25 @@ def test_an_asleep_push_the_mat_itself_does_not_believe_is_ignored() -> None:
     assert eng.current_snapshot()["likely_asleep"] is True
 
 
-def test_lying_down_again_after_a_missed_trip_starts_a_new_settle_time() -> None:
+def test_a_late_message_about_the_stay_before_is_not_this_stays_sleep() -> None:
     eng = _in_bed()
-    for i in range(5):
-        _add_sample(eng, T0 + 60 * i, 15, None)
-    assert eng.in_bed  # the mat still feels the partner
-    eng.ingest_event(EVENT_ASLEEP, T0 + 300, 0.0)
-    assert eng.current_snapshot()["likely_asleep"] is False
-    # A sleep stage in the settling minute is no evidence either; one after it is.
-    _add_sample(eng, T0 + 360, 1, None)
-    eng.tick(T0 + 370)
-    assert eng.current_snapshot()["likely_asleep"] is False
-    eng.ingest_event(EVENT_ASLEEP, T0 + 1500, 45.0)
-    assert eng.current_snapshot()["likely_asleep"] is True
+    eng.ingest_event(EVENT_OUT_OF_BED, T0)
+    eng.ingest_event(EVENT_IN_BED, T0 + 300)
+    eng.ingest_event(EVENT_ASLEEP, T0 - 120)
+    eng.tick(T0 + 2000)
+    assert eng.push_asleep is None and eng.current_snapshot()["asleep"] is False
+
+
+def test_the_settling_minutes_survive_a_restart() -> None:
+    eng = SleepEngine()
+    eng.set_sleep_push_supported(True)
+    eng.ingest_event(EVENT_IN_BED, T0)
+    eng.ingest_event(EVENT_ASLEEP, T0 + 30)
+    back = SleepEngine.from_storage_dict(eng.to_storage_dict())
+    back.set_sleep_push_supported(True)
+    assert back.current_snapshot()["likely_asleep"] is False
+    back.tick(T0 + BED_ENTRY_SETTLE_S)
+    assert back.current_snapshot()["likely_asleep"] is True
 
 
 def test_a_message_the_mat_doubts_counts_as_awake_so_older_rows_cannot_bring_sleep_back() -> None:

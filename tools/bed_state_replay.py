@@ -53,7 +53,7 @@ class Engine:
     SleepEngine: Any
     live_partner_signal: Any
     root: Path
-    live_left_since: Any = None  # None for an engine that predates it
+    live_left_since: Any = None  # only in versions before 0.14.0
 
 
 def load_engine(root: str | Path | None) -> Engine:
@@ -315,6 +315,7 @@ class HubModel:
             self.engines[mat].set_partner_signal(False)
             return
         for a, b in ((mat, other), (other, mat)):
+            self.engines[a].partner_in_bed = self.engines[b].in_bed
             self.engines[a].set_partner_signal(self.e.live_partner_signal(self.engines[a], self.engines[b]))
             if self.e.live_left_since is not None:
                 self.engines[a].set_left_since(self.e.live_left_since(self.engines[a], self.engines[b]))

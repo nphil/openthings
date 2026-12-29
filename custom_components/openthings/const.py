@@ -117,12 +117,16 @@ def firmware_at_least(version: int | None, minimum: int) -> bool:
 ASLEEP_CONFIRM_S = 600  # push must say asleep this long before "Asleep" turns on
 AWAKE_CONFIRM_S = 300  # push must say awake this long before "Asleep" turns off
 LONG_AWAKE_S = 1200  # minute rows awake without a break this long end "Asleep" when no awake push came
-BED_ENTRY_SETTLE_S = 120  # an asleep push this soon after getting into bed is ignored
-# ... and so is one the mat itself does not believe: real ones came at 24 to 69 % still awake, the ones it
-# sends while its sleep detection restarts at 0 or 99 % and more.
+BED_ENTRY_SETTLE_S = 240  # asleep this soon after getting into bed counts only if it still stands afterwards
+# An asleep push the mat itself does not believe means awake: real ones came at 24 to 69 % still awake.
 STILL_AWAKE_MAX_PCT = 90
 # Bed state sensor (see docs/ARCHITECTURE.md, "Bed state").
 BED_ASLEEP_CONFIRM_S = 180  # push must say asleep this long before "asleep"
+# Out of bed in the middle of the night (a snack, the bathroom): awake, not gone.
+UP_MIN_IN_BED_S = 600  # someone who only sat down before belongs to nobody's night
+UP_MAX_S = 7200  # away this long is gone, even without a night's sleep
+UP_SLEPT_ENOUGH_S = 4 * 3600  # after that much sleep getting up may be for good: awake until the night closes
+ROW_OPENS_LOAD_SHARE = 0.5  # of the lying load: what a minute row must carry to overrule the mat's own "nobody"
 BED_ROWS = 5  # firmware without the push: this many newest minute rows in one state decide
 # An empty minute row this soon after an in-bed event does not end the stay: the
 # mat's own (Withings) presence agrees about 2 min after the fast in-bed event, and

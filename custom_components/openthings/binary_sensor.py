@@ -154,7 +154,7 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
         self._kind = kind
         self._attr_unique_id = f"bed_{bed_id}_{mode}_{kind}"
         if kind == "asleep":
-            self._attr_name = "Anyone asleep" if mode == "anyone" else "Both asleep"
+            self._attr_name = f"{mode.capitalize()} asleep"  # Anyone, Both, Everyone
             self._attr_icon = "mdi:sleep"
         else:
             self._attr_name = "Anyone in bed" if mode == "anyone" else "Both in bed"
@@ -195,6 +195,9 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
         macs = self._member_macs()
         if len(macs) < 2:
             return None
+        if self._mode == "everyone":
+            asleep, awake = self._night()
+            return bool(asleep) and not awake
         if self._kind == "asleep":
             states = [
                 bool(self.hub.get_sleep_snapshot(m).get("asleep", False))
@@ -204,6 +207,26 @@ class OpenThingsSharedBedBinarySensor(BinarySensorEntity):
         else:
             states = [self.hub.presence_occupied(m) for m in macs if m in self.hub.devices]
         return shared_bed_in_bed(self._mode, states)
+
+    def _night(self) -> tuple[list[str], list[str]]:
+        """Who of tonight's sleepers is asleep and who is not; someone up for the moment is awake."""
+        asleep: list[str] = []
+        awake: list[str] = []
+        for mac in self._member_macs():
+            dev = self.hub.devices.get(mac)
+            if dev is None:
+                continue
+            if self.hub.get_sleep_snapshot(mac).get("asleep", False):
+                asleep.append(dev.name)
+            elif self.hub.presence_occupied(mac) or dev.engine.up:
+                awake.append(dev.name)
+        return asleep, awake
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self._mode != "everyone":
+            return None
+        return {"awake": self._night()[1]}  # who keeps it off
 
     @callback
     def _subscribe_members(self) -> None:
@@ -255,6 +278,7 @@ def build_shared_bed_entities(
                 entities.append(
                     OpenThingsSharedBedBinarySensor(hub, bed_id, bed["bed_name"], mode, kind)
                 )
+        entities.append(OpenThingsSharedBedBinarySensor(hub, bed_id, bed["bed_name"], "everyone", "asleep"))
     return entities
 
 
