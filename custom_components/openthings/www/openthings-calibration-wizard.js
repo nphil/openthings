@@ -480,10 +480,10 @@ export class OpenThingsCalibrationWizard extends HTMLElement {
     }
   }
 
-  start() {
+  start(chosen = null) {
     const mats = this._mats();
     if (this._problem(mats)) return Promise.resolve();
-    const part = this._chosenPart(this._parts(mats));
+    const part = chosen || this._chosenPart(this._parts(mats));
     if (!part) return Promise.resolve();
     writeStore(PLACEMENT_KEY, this._placement);
     return this._call(
@@ -537,6 +537,9 @@ export class OpenThingsCalibrationWizard extends HTMLElement {
         break;
       case "start":
         await this.start();
+        break;
+      case "nights":
+        await this.start({ part: "nights" });
         break;
       case "choose":
         // The two answers at the very end of the last check; "stay" is still allowed after "out".
@@ -601,6 +604,7 @@ export class OpenThingsCalibrationWizard extends HTMLElement {
     const parts = this._parts(mats);
     const chosen = this._chosenPart(parts);
     const two = mats.length > 1;
+    const taught = !!(s.nights?.ready || s.nights?.in_use);
     // The hub words why, per mat.
     const notes = Object.values(s.needs_recalibration || {});
     const calibrated = s.calibrated_at
@@ -609,9 +613,10 @@ export class OpenThingsCalibrationWizard extends HTMLElement {
       : "";
     return {
       body: `
-        <p class="cw-lead">Teaches the ${two ? "mats" : "mat"} where you lie, so ${two ? "they notice" : "it notices"} sooner when you get up. You just follow the instructions.</p>
-        <p class="cw-muted">${two ? "Three parts of about 7 minutes each. You can do them on different days." : "About 6 minutes."} Start with the bed empty.</p>
+        <p class="cw-lead">Teaches the ${two ? "mats" : "mat"} where you lie, so ${two ? "they notice" : "it notices"} sooner when you get up.${taught ? "" : " You just follow the instructions."}</p>
         ${notes.map((text) => `<p class="cw-note">${esc(text)}</p>`).join("")}
+        ${this._nights(s)}
+        <p class="cw-muted">${taught ? "Or by hand: three" : two ? "Three" : "About 6 minutes."}${two ? " parts of about 7 minutes each. You can do them on different days." : ""} Start with the bed empty.</p>
         <fieldset><legend>Where is the mat?</legend>
           <div class="cw-choices">${PLACEMENTS.map(
             ([key, label]) => `<button type="button" class="cw-choice" data-act="placement" data-value="${key}" aria-pressed="${this._placement === key}">${label}</button>`
@@ -629,8 +634,49 @@ export class OpenThingsCalibrationWizard extends HTMLElement {
         }
         ${calibrated}
         ${this._error ? `<p class="cw-note cw-bad" role="alert">${esc(this._error.message)}</p>` : ""}`,
-      foot: btn("start", "Start", "primary", this._sent.has("start") ? "disabled" : ""),
+      foot: btn("start", taught ? "Start by hand" : "Start", taught ? "soft" : "primary", this._sent.has("start") ? "disabled" : ""),
     };
+  }
+
+  /** Minutes someone was shown in bed by mistake: with the settings now, and with new ones. */
+  _mistakes(before, after) {
+    return `<div class="cw-compare num">
+        <div><small>Current settings</small><strong>${Number(before) || 0} min</strong></div>
+        <div><small>New settings</small><strong class="cw-good">${Number(after) || 0} min</strong></div>
+      </div>`;
+  }
+
+  /** What the stored nights taught this bed. The guided parts below stay for everyone it does not suit. */
+  _nights(s) {
+    const n = s.nights;
+    if (!n) return "";
+    if (n.in_use && !n.ready) return `<p class="cw-note">Learned from your nights, and checked again after every night.</p>`;
+    if (!n.ready) {
+      return `<p class="cw-note num">${
+        n.nights < n.nights_needed
+          ? `Your nights can do this for you: ${Number(n.nights)} of ${Number(n.nights_needed)} nights so far.`
+          : "Your nights have not shown better settings yet."
+      }</p>`;
+    }
+    return `<section class="cw-card"><h3>Your nights already did the work</h3>
+        <p class="num">Learned from ${Number(n.nights)} nights. Nobody has to lie down for it.</p>
+        ${this._mistakes(n.wrong_before, n.wrong_after)}
+        <p class="cw-muted">Shown in bed by mistake, counted on nights it had not learned from.</p>
+        ${btn("nights", "Use what they taught", "primary", this._sent.has("start") ? "disabled" : "")}
+      </section>`;
+  }
+
+  _nightsRows(mats) {
+    return (mats || [])
+      .map((m) => {
+        const better = Number(m.wrong_after) < Number(m.wrong_before);
+        return `<section class="cw-card"><h3>${esc(m.name)}</h3>${
+          better
+            ? `${this._mistakes(m.wrong_before, m.wrong_after)}<p class="cw-muted num">Clearly better on ${Number(m.better_nights)} of ${Number(m.nights)} nights, worse on none.</p>`
+            : `<p class="cw-muted">Stays as it is.</p>`
+        }</section>`;
+      })
+      .join("");
   }
 
   _dots(s) {
@@ -927,6 +973,13 @@ export class OpenThingsCalibrationWizard extends HTMLElement {
       case "result": {
         if (s.apply) return this._applyScreen(s);
         const r = s.result || {};
+        if (s.part === "nights") {
+          return {
+            body: `<h2>Better settings from your nights</h2>${this._nightsRows(r.mats)}
+              <p class="cw-muted">Minutes shown in bed by mistake, counted on nights they were not learned from.</p>`,
+            foot: this._actionButton("apply", "Use these settings", "primary") + this._actionButton("discard", "Keep the old ones", "quiet"),
+          };
+        }
         return r.accepted
           ? {
               body: `<h2>Better settings found</h2><p>${esc(r.reason)}</p>${this._resultRows(r.mats)}`,
@@ -940,12 +993,13 @@ export class OpenThingsCalibrationWizard extends HTMLElement {
       case "checking":
         return this._checkScreen(s);
       case "done": {
-        const left = this._parts(this._mats()).filter((p) => !p.done);
+        const nights = s.part === "nights";
+        const left = nights ? [] : this._parts(this._mats()).filter((p) => !p.done);
         return {
           body: `<div class="cw-center">
               <div class="cw-badge cw-good-badge">${icon("check", 34)}</div>
               <h2>${left.length && two ? "This part is saved" : "All done"}</h2>
-              <p>${left.length && two ? `Still to do: ${esc(list(left.map((p) => p.label)))}.` : "You can close this."}</p>
+              <p>${left.length && two ? `Still to do: ${esc(list(left.map((p) => p.label)))}.` : nights ? "From now on the mats are checked again after every night, and improve by themselves." : "You can close this."}</p>
             </div>
             ${s.check?.length ? this._checkRows(s.check) : ""}`,
           foot:
@@ -980,6 +1034,7 @@ export class OpenThingsCalibrationWizard extends HTMLElement {
   _partTitle(s) {
     if (!s || !RUNNING.has(s.phase)) return "Calibrate this bed";
     if (s.part === "together") return "Both together";
+    if (s.part === "nights") return "From your nights";
     const who = s.step?.who?.[0] || s.people?.[0]?.mac;
     return this._mats().length > 1 && who ? `${this._name(who)} alone` : "Calibrate this bed";
   }

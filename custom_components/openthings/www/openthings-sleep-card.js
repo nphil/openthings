@@ -697,6 +697,25 @@ export class OpenThingsSleepCard extends HTMLElement {
     return `<div class="ot-alert-mini">This mat is very firm: ${mmhg} mmHg with the bed empty, usually 30 to 50. To let the extra air out, unplug it for 10 seconds with nobody in the bed, plug it back in and stay off the bed for 10 minutes. <strong>Reboot Mat</strong> does not do this and can pump in more air.</div>`;
   }
 
+  // The sleeper's own watch or sensors, chosen in Home Assistant's settings of the integration.
+  _watchField(dev) {
+    if (dev.model !== 63) return "";
+    const linked = dev.watch_entities || [];
+    const w = this._data?.device?.mac === dev.mac ? this._data?.night_detail?.watch : null;
+    const said = [];
+    if (w?.compared) said.push(`${w.compared} min compared, ${Math.round((100 * w.agreed) / w.compared)} % agreed, ${w.corrected} corrected`);
+    if (w?.awake_min) said.push(`${w.awake_min} min proven awake`);
+    return `
+      <div class="ot-field">
+        <label>Watch & Other Sensors</label>
+        <div class="ot-watch-row">
+          <span class="ot-muted-text num">${linked.length ? `Linked: ${esc(linked.join(", "))}.` : "Optional: checks and corrects this sleeper's nights."}
+            ${linked.length ? (said.length ? `This night: ${said.join(", ")}.` : "Nothing for this night yet.") : ""}</span>
+          <a class="ot-btn ot-btn-soft" href="/config/integrations/integration/${OT_BRAND.domain}">${linked.length ? "Change" : "Link a watch"}</a>
+        </div>
+      </div>`;
+  }
+
   _renderWifiPanel(dev) {
     const w = this._wifi;
     if (!w.open) return "";
@@ -3409,7 +3428,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         { key: "sensitive_presence", title: "Sensitive Bed Presence", desc: "Improve light-sleeper occupancy and partner edge rejection" },
         { key: "apnea_detection", title: "Sleep Apnea Detection", desc: "Compute nocturnal breathing disturbance & AHI scores" },
         { key: "high_frequency_sync", title: "High-Frequency Telemetry", desc: "Capture richer minute-by-minute HRV & cardiac data" },
-        { key: "debug_streams", title: "Detailed night data", desc: "Uploads the mat's own confidence, heart-rhythm and snoring detail a few times a day. Off by default." },
+        { key: "debug_streams", title: "Detailed night data", desc: "Uploads the mat's own confidence, heart-rhythm and snoring detail a few times a day. On for both mats of a bed, it also lets them learn from your nights. Off by default." },
       ];
       if (curFull.supports_snore_clips) {
         hwDefs.push({
@@ -3499,6 +3518,7 @@ export class OpenThingsSleepCard extends HTMLElement {
               </div>
             `;
           })()}
+          ${this._watchField(curFull)}
           <div class="ot-field">
             <label>Mat Name</label>
             <input id="ot-bed-dev-name" class="ot-input" value="${esc(curFull.name || "")}" />
@@ -3592,6 +3612,7 @@ export class OpenThingsSleepCard extends HTMLElement {
           : "--";
 
       const prof = curFull.calibration_profile || {};
+      const learned = curFull.learned_nights;
       const calibratedOn = prof.calibrated_at
         ? new Date(Number(prof.calibrated_at) * 1000).toLocaleDateString([], { day: "numeric", month: "short" })
         : "";
@@ -3651,7 +3672,15 @@ export class OpenThingsSleepCard extends HTMLElement {
             <div class="ot-calib-card ot-calib-wide">
               <small>Calibration</small>
               <strong>${prof.cal_enabled ? "Calibrated for this bed" : "Factory settings"}</strong>
-              <span>${calibratedOn ? `Done ${esc(calibratedOn)}` : "Calibrating helps the mat notice sooner when you get up."}</span>
+              <span>${
+                learned?.ready
+                  ? `Better settings are ready, learned from ${Number(learned.nights)} nights.`
+                  : learned?.in_use
+                  ? "Learned from your nights, and checked again after every night."
+                  : calibratedOn
+                  ? `Done ${esc(calibratedOn)}`
+                  : "Calibrating helps the mat notice sooner when you get up."
+              }</span>
             </div>
           </div>
           <div class="ot-foot">
@@ -4998,6 +5027,8 @@ export class OpenThingsSleepCard extends HTMLElement {
         .ot-field label { font-size: 12px; font-weight: 600; color: var(--ot-muted); }
         .ot-field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
         .ot-person-row { display: flex; align-items: center; gap: 9px; }
+        .ot-watch-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+        .ot-watch-row a { flex-shrink: 0; min-height: 44px; display: inline-flex; align-items: center; text-decoration: none; }
         .ot-avatar-mini {
           width: 28px; height: 28px; border-radius: 999px; overflow: hidden; flex-shrink: 0;
           display: inline-flex; align-items: center; justify-content: center;

@@ -53,6 +53,7 @@
           "discover_ble": "Discover nearby Sleep Mat over Bluetooth",
           "add_device": "Add device manually (WSM02 / WBS05 / SCT01)",
           "manage_devices": "Edit or remove configured device",
+          "watch": "Link a watch or other sensors",
           "network_settings": "Edit hub host & ports"
         }
       },
@@ -86,6 +87,24 @@
         "title": "Select Device to Edit",
         "data": {
           "mac": "Configured device"
+        }
+      },
+      "watch": {
+        "title": "Whose watch?",
+        "data": {
+          "mac": "Sleep mat"
+        }
+      },
+      "watch_sensors": {
+        "title": "Watch and other sensors",
+        "description": "Optional, for {mat}. After each night the report is checked against these sensors and corrected. Leave a field empty to go without it.",
+        "data": {
+          "heart_entity_id": "Heart rate of this sleeper's watch",
+          "awake_entity_id": "Awake for sure"
+        },
+        "data_description": {
+          "heart_entity_id": "With LibreWatch, pick its heart rate sensor: the readings of every minute, and the times the phone was in use, come along by themselves. A sensor of another watch must update every few minutes during the night.",
+          "awake_entity_id": "On only while this sleeper is certainly awake, for example their phone being in use. Not needed with LibreWatch."
         }
       },
       "edit_device": {

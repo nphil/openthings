@@ -42,6 +42,8 @@ URL parameters, all optional and combinable:
     scenario=calib_<phase>
                           open "Calibrate this bed" on one screen with made-up session state:
                           calib_intro, calib_intro_solo_done, calib_intro_calibrated, calib_firmware,
+                          calib_nights_few, calib_nights, calib_nights_result, calib_nights_done,
+                          calib_nights_used (settings learned from the nights),
                           calib_offline, calib_occupied (the last three: not possible yet),
                           calib_connecting, calib_ready, calib_move, calib_hold, calib_poor, calib_lost,
                           calib_failed, calib_analysing, calib_result, calib_rejected,
@@ -779,6 +781,7 @@ def _calibration_state(hub: OpenThingsHub, scenario: str, step_id: str, single: 
         "calib_poor": "hold", "calib_lost": "hold", "calib_failed": "failed_step", "calib_analysing": "analysing",
         "calib_result": "result", "calib_rejected": "result", "calib_apply_failed": "result",
         "calib_light": "result", "calib_same": "result", "calib_partial": "result",
+        "calib_nights_result": "result", "calib_nights_done": "done",
         "calib_check_end": "checking", "calib_checking": "checking", "calib_done": "done", "calib_cancelled": "cancelled", "calib_error": "error",
     }.get(scenario, "idle")
     together = step_id in _TOGETHER_STEPS or (phase in ("checking", "result") and not single)
@@ -877,12 +880,26 @@ def _calibration_state(hub: OpenThingsHub, scenario: str, step_id: str, single: 
         )
     elif phase == "error":
         error = {"code": "timeout", "message": "The calibration took too long and ended. Nothing was changed."}
+    nights = None
+    if scenario.startswith("calib_nights"):
+        few = scenario == "calib_nights_few"
+        nights = {"nights": 4 if few else 14, "nights_needed": 7, "wrong_before": 182, "wrong_after": 66,
+                  "ready": scenario in ("calib_nights", "calib_nights_result"),
+                  "in_use": scenario in ("calib_nights_used", "calib_nights_done")}
+        check = []
+        if result:
+            result = {"accepted": True, "reason": "", "mats": [
+                {"mac": d.mac, "name": names[n], "nights": 14, "better_nights": (3, 4)[n],
+                 "wrong_before": (69, 113)[n], "wrong_after": (25, 41)[n]}
+                for n, d in enumerate(devs)
+            ]}
     solo_done = scenario == "calib_intro_solo_done"
     calibrated = scenario == "calib_intro_calibrated"
     everyone = [d.mac for d in devs]
     return {
         "phase": phase,
-        "part": "together" if together else "solo",
+        "part": "nights" if nights and phase != "idle" else "together" if together else "solo",
+        "nights": nights,
         "session_id": "" if phase == "idle" else "demo",
         "rev": 0 if phase == "idle" else 1,
         "apply": apply,

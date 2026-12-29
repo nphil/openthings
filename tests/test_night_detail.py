@@ -67,6 +67,11 @@ def _ts(n: int) -> list[int]:
     return [T0 + 60 * i for i in range(n)]
 
 
+def _moving(n: int, **at: int) -> dict[int, int]:
+    """A sleeper who lies still (movement score 4) but for ``m<minute>=score``."""
+    return {T0 + 60 * i: at.get(f"m{i}", 4) for i in range(n)}
+
+
 # ---------------------------------------------------------------- pure derivation
 
 
@@ -75,7 +80,7 @@ def test_series_alignment_and_missing_minutes() -> None:
     for name in rows:
         del rows[name][T0 + 120]  # minute 2 has no debug row at all
     minute_ts = _ts(5) + [T0 + 60 * 99]  # last minute is outside the stored rows
-    out = derive_night_detail(rows, minute_ts, None, None)
+    out = derive_night_detail(rows, minute_ts, None, None, {})
     for key, values in out["series"].items():
         assert len(values) == len(minute_ts), key
         assert values[2] is None and values[5] is None, key
@@ -95,7 +100,7 @@ def test_confidence_and_probability_math() -> None:
         "presence": 1,
     }
     rows["SNORING"][T0] = {"snor_forest_output": 512, "snor_intensity": 77}
-    s = derive_night_detail(rows, [T0], None, None)["series"]
+    s = derive_night_detail(rows, [T0], None, None, {})["series"]
     assert s["confidence"] == [round(150 / 255 * 100, 1)]
     assert s["p_awake"] == [round(25 / 255 * 100, 1)]
     assert s["p_light"] == [round(150 / 255 * 100, 1)]
@@ -120,7 +125,7 @@ def test_empty_bed_minutes_do_not_count_as_in_bed() -> None:
         rows = _rows(n)
         for ts in _ts(n)[:10]:
             rows["ASLEEP"][ts] = empty
-        return derive_night_detail(rows, _ts(n), T0, T0 + 60 * n)
+        return derive_night_detail(rows, _ts(n), T0, T0 + 60 * n, {})
 
     just_enough = build(MIN_DETAIL_MINUTES + 10)  # exactly 30 in-bed minutes
     assert just_enough["detail"]["available"] is True
@@ -143,7 +148,8 @@ def test_asleep_window_filtering_and_counts() -> None:
     # Limb movements: 1+3+2 inside, 3 outside.
     for i, c in ((50, 1), (60, 3), (70, 2), (10, 3)):
         rows["LM"][T0 + 60 * i] = {"count_1min": c}
-    d = derive_night_detail(rows, _ts(n), window_start, window_end)["detail"]
+    moved = _moving(n, m50=20, m60=30, m70=9, m10=40)
+    d = derive_night_detail(rows, _ts(n), window_start, window_end, moved)["detail"]
     assert d["available"] is True
     assert d["low_confidence_minutes"] == 5
     assert d["snore_intensity_max"] == 120
@@ -156,6 +162,32 @@ def test_asleep_window_filtering_and_counts() -> None:
     assert abs(d["confidence_avg"] - expected) <= 0.1
 
 
+def test_a_limb_count_needs_a_movement_over_lying_still() -> None:
+    """The mat counts breathing and heartbeats too; those minutes look like lying still."""
+    n = 60
+    rows = _rows(n, LM={T0 + 60 * i: {"count_1min": 2} for i in (10, 20, 30, 40)})
+    moved = _moving(n, m20=8, m30=9)
+    del moved[T0 + 60 * 40]  # no score for this minute: unknown, not zero
+    out = derive_night_detail(rows, _ts(n), T0, T0 + 60 * n, moved)
+    counts = out["series"]["limb_movements"]
+    assert [counts[i] for i in (10, 20, 30, 40)] == [0, 0, 2, None]
+    assert out["detail"]["limb_movements"] == 2
+    assert out["detail"]["limb_movements_per_hour"] == round(2 / (59 / 60), 1)
+
+
+def test_the_partners_movement_is_not_the_sleepers() -> None:
+    """The mattress carries a movement over: it belongs to the side that moved more."""
+    n = 60
+    rows = _rows(n, LM={T0 + 60 * i: {"count_1min": 1} for i in (10, 20, 30, 40)})
+    #          partner alone  both     sleeper alone  just over half of the partner's
+    mine = _moving(n, m10=14, m20=44, m30=44, m40=25)
+    beside = _moving(n, m10=64, m20=54, m30=9, m40=45)
+    counts = derive_night_detail(rows, _ts(n), T0, T0 + 60 * n, mine, beside)["series"]["limb_movements"]
+    assert [counts[i] for i in (10, 20, 30, 40)] == [0, 1, 1, 1]
+    alone = derive_night_detail(rows, _ts(n), T0, T0 + 60 * n, mine)["series"]["limb_movements"]
+    assert [alone[i] for i in (10, 20, 30, 40)] == [1, 1, 1, 1]
+
+
 def test_loud_minutes_without_a_snore_verdict_are_not_snoring() -> None:
     """Sound level alone is not snoring: only minutes the mat scores as probable snoring count."""
     n = 60
@@ -166,7 +198,7 @@ def test_loud_minutes_without_a_snore_verdict_are_not_snoring() -> None:
     # Real snoring: 50 % exactly, and 90 %.
     rows["SNORING"][T0 + 60 * 20] = {"snor_forest_output": 512, "snor_intensity": 12}
     rows["SNORING"][T0 + 60 * 21] = {"snor_forest_output": 922, "snor_intensity": 40}
-    out = derive_night_detail(rows, _ts(n), T0, T0 + 60 * (n - 1))
+    out = derive_night_detail(rows, _ts(n), T0, T0 + 60 * (n - 1), {})
     d = out["detail"]
     assert d["snore_minutes"] == 2
     assert d["snore_intensity_max"] == 40
@@ -175,7 +207,7 @@ def test_loud_minutes_without_a_snore_verdict_are_not_snoring() -> None:
 
     # A night with sound but no probable snoring: zero snoring minutes, no loudness peak.
     quiet = _rows(n, SNORING={T0 + 60 * 5: {"snor_forest_output": 100, "snor_intensity": 200}})
-    d = derive_night_detail(quiet, _ts(n), T0, T0 + 60 * (n - 1))["detail"]
+    d = derive_night_detail(quiet, _ts(n), T0, T0 + 60 * (n - 1), {})["detail"]
     assert d["snore_minutes"] == 0 and d["snore_intensity_max"] is None
 
 
@@ -186,31 +218,31 @@ def test_hrv_uses_only_clean_minutes_and_medians() -> None:
     rows["HRV"][T0 + 60 * 10] = _hrv_row(quality=49, base=500)
     rows["HRV"][T0 + 60 * 11] = _hrv_row(censored=1, base=900)
     rows["HRV"][T0 + 60 * 12] = _hrv_row(quality=50, base=60)  # exactly the threshold counts
-    d = derive_night_detail(rows, _ts(n), T0, T0 + 60 * (n - 1))["detail"]
+    d = derive_night_detail(rows, _ts(n), T0, T0 + 60 * (n - 1), {})["detail"]
     assert d["hrv"] == {"sdnn": 42.0, "sdann": 44.0, "rmssd": 40.0, "pnn50": 10.0, "quality": 80.0}
     # No qualifying minute at all: every value is None.
     bad = {"HRV": {T0 + 60 * i: _hrv_row(quality=10) for i in range(n)}}
-    d = derive_night_detail(_rows(n, **bad), _ts(n), T0, T0 + 60 * (n - 1))["detail"]
+    d = derive_night_detail(_rows(n, **bad), _ts(n), T0, T0 + 60 * (n - 1), {})["detail"]
     assert d["available"] is True
     assert d["hrv"] == {"sdnn": None, "sdann": None, "rmssd": None, "pnn50": None, "quality": None}
 
 
 def test_unavailable_below_thirty_in_bed_minutes() -> None:
     n = MIN_DETAIL_MINUTES - 1
-    out = derive_night_detail(_rows(n), _ts(n), T0, T0 + 60 * n)
+    out = derive_night_detail(_rows(n), _ts(n), T0, T0 + 60 * n, {})
     d = out["detail"]
     assert d["available"] is False
     assert d["confidence_avg"] is None and d["limb_movements"] is None
     assert d["hrv"]["rmssd"] is None
     assert d["matched_minutes"] == n
     assert out["series"]["confidence"][0] is not None  # the series is still given
-    ok = derive_night_detail(_rows(MIN_DETAIL_MINUTES), _ts(MIN_DETAIL_MINUTES), T0, T0 + 60 * 40)
+    ok = derive_night_detail(_rows(MIN_DETAIL_MINUTES), _ts(MIN_DETAIL_MINUTES), T0, T0 + 60 * 40, {})
     assert ok["detail"]["available"] is True
 
 
 def test_missing_sleep_window_gives_series_but_no_window_stats() -> None:
     n = 40
-    d = derive_night_detail(_rows(n), _ts(n), None, None)["detail"]
+    d = derive_night_detail(_rows(n), _ts(n), None, None, {})["detail"]
     assert d["available"] is True
     assert d["confidence_avg"] is None
     assert d["limb_movements"] is None and d["snore_intensity_max"] is None
@@ -232,7 +264,8 @@ def test_payload_view_keeps_only_night_detail_columns() -> None:
 # ---------------------------------------------------------------------- hub level
 
 
-def _csv(minutes: int, t0: int = T0) -> str:
+def _csv(minutes: int, t0: int = T0, moved: int = 30) -> str:
+    """Two hours in bed; minute 60 moves with a score of ``moved``, the others with 4."""
     lines = [
         "userid,ts,stage,stage_raw,still_awake,hr,rr,snoring,hrrr_gain,press_mean,mcu_temp,"
         "mic_rms,breathing_prob,ahi,hrv_sdnn,hrv_rmssd,afib_proba,mvt_score,hrv_quality"
@@ -240,7 +273,8 @@ def _csv(minutes: int, t0: int = T0) -> str:
     for i in range(minutes):
         stage = 0 if i < 6 else (1, 2, 3, 1)[(i // 15) % 4]
         lines.append(
-            f"1,{t0 + 60 * i},{stage},{stage},0,{58 + i % 4},14,0,120,7500,29.0,400,5,0,55,42,0,4,80"
+            f"1,{t0 + 60 * i},{stage},{stage},0,{58 + i % 4},14,0,120,7500,29.0,400,5,0,55,42,0,"
+            f"{moved if i == 60 else 4},80"
         )
     return "\n".join(lines)
 
@@ -350,6 +384,16 @@ def test_shared_bed_only_the_mat_with_rows_gets_detail() -> None:
     for m in (LEFT, RIGHT):
         after = (hub.get_night_detail(m), hub.get_sleep_overview(m), dict(hub.get_sleep_snapshot(m)))
         assert _strip(after) == _strip(before[m])
+
+
+def test_a_partners_later_upload_takes_their_movement_out_everywhere() -> None:
+    hub = _hub(shared=True)
+    _give_rows(hub, LEFT)
+    _assert_detail_exposed(hub, LEFT)  # both moved alike: it counts
+    hub.devices[RIGHT].engine.ingest_maint_csv(_csv(120, moved=200))  # the partner did, much more
+    assert hub.get_night_detail(LEFT)["detail"]["limb_movements"] == 0
+    assert hub.get_sleep_overview(LEFT)["nights"][0]["limb_movements"] == 0
+    assert hub.get_sleep_snapshot(LEFT)["limb_movements"] == 0
 
 
 def test_new_rows_refresh_the_cached_snapshot() -> None:

@@ -29,9 +29,12 @@ from .sleep_engine import (
     _valid_rr,
     compute_recovery_score,
     compute_withings_score,
+    correct_by_watch,
+    filter_vitals,
     history_page,
     regularity_peers,
     vitals_coverage,
+    with_watch,
 )
 
 # Timestamp alignment window between partner mats (seconds).
@@ -224,28 +227,6 @@ def _is_ghost_bleed_candidate(self_s: MinuteSample, partner_s: MinuteSample) -> 
         if own is None or partner is None or abs(own - partner) > limit:
             return False
     return True
-
-
-def _recompute_filtered_vitals(samples: dict[int, MinuteSample]) -> None:
-    """Recompute 3-point median hr_filtered and rr_filtered on an ephemeral sample map."""
-    ordered_ts = sorted(samples)
-    valid_hr_pts: list[tuple[int, float]] = []
-    valid_rr_pts: list[tuple[int, float]] = []
-    for t in ordered_ts:
-        s = samples[t]
-        s.hr_filtered = None
-        s.rr_filtered = None
-        if _valid_hr(s.hr, s.stage) and s.hr is not None:
-            valid_hr_pts.append((t, s.hr))
-        if _valid_rr(s.rr, s.stage) and s.rr is not None:
-            valid_rr_pts.append((t, s.rr))
-
-    for series, attr in ((valid_hr_pts, "hr_filtered"), (valid_rr_pts, "rr_filtered")):
-        vals = [v for _, v in series]
-        for idx, (t, _) in enumerate(series):
-            lo = max(0, idx - 1)
-            hi = min(len(vals), idx + 2)
-            setattr(samples[t], attr, round(statistics.median(vals[lo:hi]), 1))
 
 
 def _percentile(vals: list[float], p: float) -> float:
@@ -1066,7 +1047,7 @@ def fuse_night_session(
             "live_snore_reassigned": False,
         }
         return FusedNightView(
-            night=night,
+            night=with_watch(night),
             withings_score=raw_ws,
             recovery_score=raw_rs,
             crosstalk=crosstalk,
@@ -1108,9 +1089,6 @@ def fuse_night_session(
             cs.hr = cs.hr_filtered = cs.rr = cs.rr_filtered = None
             cs.hrv_rmssd = cs.hrv_sdnn = None
         cloned_samples[s.t] = cs
-
-    if vital_suppressed_ts or motion_stage_smoothed_ts:
-        _recompute_filtered_vitals(cloned_samples)
 
     cloned_summary = dict(night.activity_summary)
     cloned_events = dict(night.night_events)
@@ -1180,6 +1158,13 @@ def fuse_night_session(
             cloned_events.pop(k, None)
             cloned_summary.pop(k, None)
 
+    # Last of all, so that the rules above judge what the mats themselves felt.
+    watch = dict(night.watch)
+    if watch:
+        watch["stats"] = correct_by_watch(cloned_samples, cloned_summary, cloned_events, watch)
+    elif vital_suppressed_ts or motion_stage_smoothed_ts:
+        filter_vitals(cloned_samples)
+
     start_ts, end_ts = night.start_ts, night.end_ts
     if left_ts and (in_bed_ts := [t for t, s in cloned_samples.items() if s.stage != 15]):
         if min(left_ts) < min(in_bed_ts):
@@ -1200,6 +1185,7 @@ def fuse_night_session(
         samples=cloned_samples,
         activity_summary=cloned_summary,
         night_events=cloned_events,
+        watch=watch,
     )
 
     fused_ws = compute_withings_score(fused_night, peer_nights=peer_nights)
@@ -1519,6 +1505,7 @@ def fused_night_detail(view: FusedNightView) -> dict[str, Any]:
         "crosstalk": view.crosstalk,
         "estimated_sleep_s": sum(estimated) * 60,
         "vitals_coverage": vitals_coverage(ordered),
+        "watch": fn.watch.get("stats"),
         "series": {
             "t": [s.t for s in ordered],
             "pending": [1 if (s.live_only and s.stage != 15) else 0 for s in ordered],
@@ -1646,7 +1633,7 @@ class FusionCache:
 _OVERLAP_MARGIN_S = 3600
 
 
-def _overlapping_partner_nights(
+def overlapping_partner_nights(
     night: NightSession, partner_engine: Any
 ) -> list[NightSession]:
     lo = night.start_ts - _OVERLAP_MARGIN_S
@@ -1663,7 +1650,7 @@ def fusion_key(night: NightSession, partner_engine: Any, peers: list[NightSessio
         night.in_progress,
         night.completed,
         len(night.samples),
-        tuple(sorted((p.night_id, p.rev, len(p.samples)) for p in _overlapping_partner_nights(night, partner_engine))),
+        tuple(sorted((p.night_id, p.rev, len(p.samples)) for p in overlapping_partner_nights(night, partner_engine))),
         tuple((p.night_id, p.start_ts, p.end_ts) for p in regularity_peers(night, peers)),
     )
 
@@ -1704,6 +1691,7 @@ def _copy_night(night: NightSession, *, samples: bool = True, window: tuple[int,
         night_events=dict(night.night_events),
         withings_score=night.withings_score,
         recovery_score=night.recovery_score,
+        watch=night.watch,
         rev=night.rev,
     )
 
@@ -1715,7 +1703,7 @@ def freeze_fusion_input(
     window = (night.start_ts - _OVERLAP_MARGIN_S, night.end_ts + _OVERLAP_MARGIN_S)
     partner_nights = {
         p.night_id: _copy_night(p, window=window)
-        for p in _overlapping_partner_nights(night, partner_engine)
+        for p in overlapping_partner_nights(night, partner_engine)
     }
     return FrozenFusionInput(
         night=_copy_night(night),

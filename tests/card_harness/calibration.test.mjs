@@ -281,6 +281,65 @@ test("a one-mat bed has no partner parts and draws one person", () => {
   two.wiz.close();
 });
 
+test("what the nights taught is offered first, and nobody has to lie down for it", async () => {
+  const nights = { nights: 14, nights_needed: 7, wrong_before: 182, wrong_after: 66, ready: true, in_use: false };
+  const { wiz, push, html, calls, tap } = setup({ mats: TWO });
+  push(state("idle", { mats: BOTH, nights }));
+  assert.match(html(), /Learned from 14 nights/);
+  assert.match(html(), /182 min[^]*66 min/);
+  assert.match(html(), /Which part now/, "the guided parts stay");
+  await tap("nights");
+  assert.deepEqual([calls[0].type, calls[0].part, calls[0].mac], ["openthings/calibration_session_start", "nights", MAC_A]);
+
+  push(state("result", { part: "nights", mats: BOTH, nights, result: { accepted: true, reason: "", mats: [
+    { mac: MAC_A, name: "Alex", nights: 14, better_nights: 3, wrong_before: 113, wrong_after: 41 },
+    { mac: MAC_B, name: "Sam", nights: 14, better_nights: 0, wrong_before: 3, wrong_after: 3 },
+  ] } }));
+  assert.match(html(), /113 min[^]*41 min[^]*better on 3 of 14 nights, worse on none[^]*Sam[^]*Stays as it is/);
+  await tap("apply");
+  assert.equal(calls[1].action, "apply");
+  push(state("done", { rev: 3, part: "nights", mats: BOTH, nights: { ...nights, ready: false, in_use: true } }));
+  assert.match(html(), /All done/);
+  assert.doesNotMatch(html(), /Still to do|This part is saved/);
+  // One mat uses it; later the other has something to gain as well.
+  push(state("idle", { rev: 4, mats: BOTH, nights: { ...nights, in_use: true } }));
+  assert.match(html(), /data-act="nights"/);
+  wiz.close();
+});
+
+test("nights that prove nothing yet offer nothing", () => {
+  const nights = { nights: 4, nights_needed: 7, wrong_before: 9, wrong_after: 9, ready: false, in_use: false };
+  for (const [extra, text] of [
+    [{}, /4 of 7 nights so far/],
+    [{ nights: 9 }, /not shown better settings yet/],
+    [{ in_use: true }, /checked again after every night[^]*Start by hand/],
+  ]) {
+    const { wiz, push, html } = setup({ mats: TWO });
+    push(state("idle", { mats: BOTH, nights: { ...nights, ...extra } }));
+    assert.match(html(), text);
+    assert.doesNotMatch(html(), /data-act="nights"/);
+    wiz.close();
+  }
+});
+
+test("the settings say what the watch did for the night, and how to link one", () => {
+  for (const [linked, watch, text] of [
+    [[], null, /Optional: checks and corrects[^]*Link a watch/],
+    [["sensor.watch"], null, /Linked: sensor\.watch\.[^]*Nothing for this night yet/],
+    [["sensor.watch"], { compared: 581, agreed: 568, corrected: 13, awake_min: 5 }, /581 min compared, 98 % agreed, 13 corrected, 5 min proven awake/],
+  ]) {
+    const { card, html } = makeCard({}, { mac: MAC_A });
+    const dev = { ...device(MAC_A), model: 63, watch_entities: linked };
+    card._data = sleepData(MAC_A, { device: dev });
+    card._data.night_detail = { ...(card._data.night_detail || {}), watch };
+    card._selectedMac = MAC_A;
+    card._drawerOpen = true;
+    card._drawerTab = "bed";
+    card._render();
+    assert.match(html().replace(/\s+/g, " "), text);
+  }
+});
+
 test("when it cannot start it says the one thing to do and offers no start", () => {
   for (const [extra, title] of [
     [{ firmware: 124 }, /Update the mat first/],

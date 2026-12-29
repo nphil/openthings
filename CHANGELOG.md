@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **The mats learn from your nights.** On a bed with two mats, one mat can feel the partner through the mattress and keep someone "in bed" who has got up. Once a night is over, its report knows who was really there, so it now teaches the mats: after every finished night the stored nights are played through the mat's own rule with many settings, and each night is judged only by settings learned from the other nights. When that is clearly better on some night and worse on none, Settings > Placement > Calibrate this bed offers it. One tap sends it to the mats, nobody has to lie down. From then on it is checked again after every night: better settings follow by themselves, and settings that could miss someone in bed are switched off. On our own test bed the time wrongly shown "in bed" fell from 148 to 38 minutes over two weeks, and nobody in bed was missed. It needs firmware 125 or newer and the switch "Detailed night data" on both mats; the guided calibration stays for everyone else.
+- **Link a watch or other sensors to a mat** (Settings > Devices & services > OpenThings > Configure > Link a watch or other sensors). Optional, for each mat. After a night, minutes in which the mat's heart rate is far from the watch's are corrected (a mat can miss heartbeats and read half the rate), and minutes in which the sleeper was certainly awake, such as a phone in use, no longer count as sleep. With LibreWatch, picking its heart rate sensor is enough. The mat's own data stays untouched: without the watch the night is what it was. Sleep stages of a watch are not used.
+
+### Changed
+- **Limb movements are counted for the person who moved.** The mat's own counter also reacts to breathing and heartbeats, and a movement carries over to the partner's mat: with one sleeper in bed, the empty side counted just as many. Now a movement counts only when it stands out from how that sleeper lies still, and not when the partner's side moved more than twice as much, because then it was the partner. Expect far lower numbers, for example 9 to 17 an hour instead of 50. Stored nights are counted again.
+
 ## 0.13.5
 
 ### Added

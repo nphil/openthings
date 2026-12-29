@@ -15,11 +15,12 @@ import secrets
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import median
 from typing import Any
 
+from . import night_learning
 from .calibration import OP_RESET_CALIB, OP_SET_CALIB
 from .const import (
     DP_ENTER_MAX,
@@ -29,6 +30,21 @@ from .const import (
     PARTNER_RULE_MIN_FIRMWARE,
     firmware_at_least,
     normalize_mac,
+)
+from .dual_mat_fusion import FrozenFusionInput, freeze_fusion_input, fuse_frozen
+from .presence_model import (
+    AIR_IS_NOBODY_MIN_FIRMWARE,
+    ASLEEP_STAGES,
+    HOUR_ENDS_STAY_MIN_FIRMWARE,
+    MAT_TICK_S,
+    STAGE_EMPTY,
+    V127_CLEAR,
+    WEIGHT_UNIT,
+    Minute,
+    PresenceModel,
+    PresenceSettings,
+    night_weights,
+    replay_night,
 )
 from .storage import _atomic_write_bytes, decode_envelope_gz, encode_envelope_gz
 
@@ -87,7 +103,7 @@ MIN_GAP = 300  # the sleeper's lightest lying weight must beat the partner-only 
 RATE_HZ = 10
 
 PLACEMENTS = ("mattress", "topper", "other")
-PARTS = ("solo", "together")
+PARTS = ("solo", "together", "nights")  # "nights": what the stored nights taught, nobody lies down for it
 LYING_STEPS = ("normal", "middle", "sitting")
 IN_BED_STEPS = ("normal", "edge", "middle", "sitting")
 
@@ -96,7 +112,8 @@ IN_BED_STEPS = ("normal", "edge", "middle", "sitting")
 WEIGHT_FRACTIONS = (0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.75, 0.9)
 RATIOS = (4, 8, 12, 16, 20, 24, 32, 48)
 PREFERRED_FRACTION, PREFERRED_RATIO = 0.35, 16
-WEIGHT_UNIT = 25  # 0.01 mmHg per unit of `weight`
+
+NOT_LEARNED = "The nights have not taught this bed anything new yet."
 
 RUNNING_PHASES = ("connecting", "ready", "move", "hold", "failed_step", "analysing", "result", "checking")
 TERMINAL_PHASES = ("done", "cancelled", "error")
@@ -107,433 +124,19 @@ _RECORDING_PHASES = ("connecting", "ready", "move", "hold", "failed_step")
 NIGHT_WEIGHT_TOLERANCE = 0.30
 NIGHT_LIMIT = 40
 NIGHT_MIN_MINUTES = 30
-MAT_TICK_S = 1  # the mat decides once a second (measured; taken for 2 s before 0.13.3)
 MAT_TICK_JITTER_S = 0.35
-NIGHT_TICKS_PER_MINUTE = 60 // MAT_TICK_S
-STAGE_EMPTY = 15
-ASLEEP_STAGES = (1, 2, 3)
 
 # Recalibration: the mat moved when the last nights weigh this much more or less than calibrated.
 RECALIBRATION_NIGHTS = 3
 RECALIBRATION_SHIFT = 0.35
 NIGHT_DONE_AFTER_S = 4 * 3600
+DETAIL_SLACK_S = 600  # a night's last minutes may lack a detail row
 
 # Live guard: minutes, within the window, with a heart rate that is not the partner's while the mat says out.
 GUARD_WINDOW_S = 45 * 60
 GUARD_MINUTES = 20
 GUARD_HR_MARGIN = 3  # bpm from the partner's that still counts as the partner felt through the mattress
 GUARD_HR_RANGE = (30, 150)
-
-# The firmware presence hook's constants (firmware/wsm02_v107, presence_v111.h and v101_features.c).
-V111_FLOOR = 400
-V111_STEP = 400
-V111_ADOPT_TICKS = 30
-V124_PARTIAL_MAX = 1792  # 29.9 minutes
-V124_NOBODY = 50
-V127_CLEAR = 240
-HOUR_ENDS_STAY_MIN_FIRMWARE = 127
-V128_AIR = 1600
-V128_HOUR = 3584  # 59.7 minutes
-V128_SILENT = 14  # steps of the silence count at which such weight stops holding (about 3 minutes)
-AIR_IS_NOBODY_MIN_FIRMWARE = 128
-REF_SEEN = 255
-SAMPLES_PER_TICK = 250
-
-
-@dataclass(frozen=True, slots=True)
-class PresenceSettings:
-    """What a mat decides presence with: its option switch and the calibration it holds."""
-
-    sensitive: bool = False
-    dp_enter_min: int = 0  # 0.01 mmHg
-    p_forest_enter: int = 0
-    exit_empty_ticks: int = 0
-    cal_enabled: bool = False
-    ratio: int = 0
-    weight: int = 0  # units of 0.25 mmHg
-    cal_anchor: int = 0  # captured empty level while the anchor is active
-    hour_ends: bool = False  # firmware 127: half an hour without a clear heartbeat ends a stay
-    air_is_nobody: bool = False  # firmware 128: that is an hour, and a little silent weight holds for 3 minutes only
-
-    @property
-    def thresholds(self) -> tuple[int, int, int]:
-        """(entry weight, entry score, empty ticks that end a stay), as the hook picks them."""
-        dp_min = 300 if self.sensitive else 400
-        p_enter = 580 if self.sensitive else 650
-        req_empty = 12 if self.sensitive else 18
-        if self.cal_enabled:
-            if DP_ENTER_MIN <= self.dp_enter_min <= DP_ENTER_MAX:
-                dp_min = self.dp_enter_min
-            if 450 <= self.p_forest_enter <= 800:
-                p_enter = self.p_forest_enter
-            if 8 <= self.exit_empty_ticks <= 30:
-                req_empty = self.exit_empty_ticks
-        return dp_min, p_enter, req_empty
-
-
-class PresenceModel:
-    """Port of `yow_presence_hook` (builds 125 to 128, `presence_v111.h`) stepping one tick (1 s) at a time.
-
-    The pump rule of build 126 is left out: no calibration and no night runs during a refill.
-
-    One :meth:`step` is 250 samples of the hook with constant inputs: 249 quiet samples and the
-    one that runs the tick. Weights are in 0.01 mmHg. The boot warm-up is taken as over.
-
-    ``loaded`` is the firmware's ``nv_loaded`` counter: from 1 after a start it counts the ticks in
-    a row on which the mat was empty, and the partner rule waits for ``REF_SEEN`` (8.5 minutes).
-    A replay of recorded data starts there (``ref_seen``).
-    """
-
-    __slots__ = (
-        "anchor",
-        "dead",
-        "empty",
-        "enter_drop",
-        "enter_high",
-        "exit_ema",
-        "forest_in",
-        "hour",
-        "idle_hold",
-        "idle_ref",
-        "in_bed",
-        "partial",
-        "loaded",
-        "prev_bcg",
-        "quiet",
-        "settings",
-        "stay_lie",
-        "stay_ref",
-        "stock_prev",
-        "stock_seen",
-    )
-
-    def __init__(self, settings: PresenceSettings, *, ref_seen: bool = False) -> None:
-        self.settings = settings
-        self.loaded = REF_SEEN if ref_seen else 1
-        self.in_bed = False
-        self.stock_seen = False
-        self.stock_prev = False
-        self.empty = 0
-        self.dead = 0
-        self.exit_ema = 0
-        self.stay_ref = 0
-        self.stay_lie = 0
-        self.partial = 0
-        self.quiet = 0
-        self.hour = 0
-        self.idle_ref = 0
-        self.idle_hold = 0
-        self.enter_high = 0
-        self.enter_drop = 0
-        self.forest_in = 0
-        self.prev_bcg = 0
-        self.anchor = settings.cal_anchor
-
-    def state_key(self) -> tuple[int, ...]:
-        """Everything a tick reads and writes: equal before and after means a fixed point."""
-        return (
-            self.in_bed,
-            self.stock_seen,
-            self.stock_prev,
-            self.empty,
-            self.dead,
-            self.exit_ema,
-            self.stay_ref,
-            self.stay_lie,
-            self.partial,
-            self.quiet,
-            self.hour,
-            self.idle_ref,
-            self.idle_hold,
-            self.enter_high,
-            self.enter_drop,
-            self.forest_in,
-            self.prev_bcg,
-            self.anchor,
-            self.loaded,
-        )
-
-    def step(
-        self,
-        p_dc: int,
-        p_forest: int,
-        stock: bool = False,
-        *,
-        dc_min: int = 0,
-        dc_max: int = 0,
-        hr_peak: int = 0,
-        movement: int = 0,
-        dp_norm: int = 0,
-        hr2: int = 0,
-        bcg_amp: int = 0,
-        ready: bool = True,
-        samples: int = SAMPLES_PER_TICK,
-    ) -> bool:
-        """Run one tick; returns the mat's own in-bed decision."""
-        base_p = self.anchor or dc_min
-        dc_span = dc_max - dc_min if dc_min > 0 and dc_max >= dc_min else 0
-        if samples > 1:
-            self._quiet(samples - 1, p_dc, base_p, stock, hr_peak, movement, dp_norm, ready)
-        self._tick(p_dc, p_forest, stock, base_p, dc_min, dc_span, hr_peak, movement, dp_norm, hr2, bcg_amp, ready)
-        return self.in_bed
-
-    def _ready(self) -> bool:
-        """`v125_ready`: the rule is set up and the empty level it measures from is proven."""
-        return self.settings.cal_enabled and self.settings.ratio != 0 and self.loaded == REF_SEEN
-
-    def _partner(self, p_dc: int, hr_peak: int, movement: int) -> bool:
-        """`yow_v125_partner`: is what the mat feels only the partner?"""
-        if not self._ready():
-            return False
-        s = self.settings
-        if not self.in_bed:
-            entry = s.dp_enter_min
-            return entry > DP_ENTER_MAX and self.idle_ref != 0 and p_dc - self.idle_ref < entry
-        if self.stay_ref == 0 or p_dc - self.stay_ref >= s.weight * WEIGHT_UNIT:
-            return False
-        if not hr_peak:
-            return False
-        return ((hr_peak * 16) & 0xFFFFFFFF) >= (((movement & 0xFFFFFFFF) * s.ratio) & 0xFFFFFFFF)
-
-    def _count_weight(self, samples: int, delta: int, base_p: int, ready: bool) -> None:
-        """The per-sample weight counters while out of bed."""
-        if not (ready or self.anchor) or base_p <= 0:
-            return
-        dp_min = self.settings.thresholds[0]
-        if delta >= dp_min:
-            self.enter_drop = 0
-            self.enter_high = min(1000, self.enter_high + samples)
-        elif delta < dp_min - 80:
-            if self.enter_high:
-                if samples >= 6 - self.enter_drop:
-                    self.enter_high = self.enter_drop = self.forest_in = 0
-                else:
-                    self.enter_drop += samples
-            else:
-                self.enter_drop = 0
-
-    def _quiet(
-        self,
-        samples: int,
-        p_dc: int,
-        base_p: int,
-        stock: bool,
-        hr_peak: int,
-        movement: int,
-        dp_norm: int,
-        ready: bool,
-    ) -> None:
-        """The samples between two ticks: weight counting and the stock detector's entry edge."""
-        rising = stock and not self.stock_prev
-        if not self.in_bed:
-            partner = self._partner(p_dc, hr_peak, movement)
-            delta = p_dc - base_p if base_p > 0 else 0
-            self._count_weight(1, delta, base_p, ready)
-            if not partner and rising and (base_p <= 0 or delta >= 120 or dp_norm >= 300):
-                self._enter(rising, base_p, p_dc)
-            elif samples > 1:
-                self._count_weight(samples - 1, delta, base_p, ready)
-        elif rising:
-            self.stock_seen = True
-        self.stock_prev = stock
-
-    def _tick(
-        self,
-        p_dc: int,
-        p_forest: int,
-        stock: bool,
-        base_p: int,
-        dc_min: int,
-        dc_span: int,
-        hr_peak: int,
-        movement: int,
-        dp_norm: int,
-        hr2: int,
-        bcg_amp: int,
-        ready: bool,
-    ) -> None:
-        rising = stock and not self.stock_prev
-        falling = self.stock_prev and not stock
-        self.stock_prev = stock
-        if self.anchor and ready and dc_min > 0 and not self.in_bed and not stock and abs(dc_min - self.anchor) <= 80:
-            self.anchor = 0
-        partner = self._partner(p_dc, hr_peak, movement)
-        pf = 0 if partner else p_forest
-        if partner:
-            falling = False  # the stay ends by the count of quiet ticks, never at once
-            if self.settings.air_is_nobody and self.in_bed and p_forest >= V124_NOBODY:
-                self.quiet = min(self.quiet, 8)  # it may still be the sleeper: the silence is broken
-        nobody = False
-        if self.settings.hour_ends and self.in_bed:
-            if pf > V127_CLEAR:
-                self.hour = 0
-            elif self.hour < (V128_HOUR if self.settings.air_is_nobody else V124_PARTIAL_MAX):
-                self.hour += 1
-            else:
-                nobody, pf = True, 0
-        delta = p_dc - base_p if base_p > 0 else 0
-        _, p_enter, req_empty = self.settings.thresholds
-
-        if not self.in_bed:
-            self._count_weight(1, delta, base_p, ready)
-            free_decay = (
-                hr2 > 3971
-                and 148 < self.prev_bcg < 20_000_000
-                and 0 < bcg_amp < 20_000_000
-                and bcg_amp * 100 <= self.prev_bcg * 89
-            )
-            if pf >= p_enter:
-                if not free_decay and self.forest_in < 255:
-                    self.forest_in += 1
-            else:
-                self.forest_in = 0
-            self.prev_bcg = bcg_amp
-            weighed = (ready or bool(self.anchor)) and base_p > 0
-            enter = weighed and (
-                (self.enter_high >= 375 and self.forest_in >= 2) or (delta >= 150 and self.forest_in >= 3 and pf >= 680)
-            )
-            if not partner and rising and (base_p <= 0 or delta >= 120 or dp_norm >= 300):
-                enter = True
-            if enter:
-                self._enter(rising, base_p, p_dc)
-            else:
-                self._idle_track(p_dc, p_forest)
-            return
-
-        if rising:
-            self.stock_seen = True
-        quiet_bcg = bcg_amp <= 148
-        decaying = 0 < self.prev_bcg < 20_000_000 and 0 <= bcg_amp < 20_000_000 and bcg_amp * 100 <= self.prev_bcg * 93
-        self.prev_bcg = bcg_amp
-        if (
-            (delta >= 180 and pf > 200)
-            or (delta >= 120 and pf >= 500)
-            or (dp_norm > 250 and pf >= 500)
-            or (dc_span < 300 and pf >= 500)
-        ):
-            self.empty = self.dead = 0
-            self.exit_ema = ((self.exit_ema + max(pf, 768)) >> 1) & 0xFFFF
-            self._alive(p_dc)
-        elif not partner and self._stay_tick(p_dc, p_forest) and not nobody:
-            self.empty = self.dead = 0
-            falling = False
-        elif dc_min > 0 and dc_span >= 300 and delta < 100 and dp_norm <= 120 and pf < 780:
-            score = (pf if pf > 0 else 0) if pf <= 220 else 60
-            self._ema_fast(score)
-            self.empty = min(255, self.empty + 1)
-        elif delta < 200 and (pf <= 220 or (dp_norm <= 250 and pf < 500 and (quiet_bcg or decaying))):
-            score = (pf if pf > 0 else 0) if pf <= 220 else 80
-            self._ema_fast(score)
-            self.empty = min(255, self.empty + 1)
-        elif delta >= 200 and pf <= 150:
-            self._ema_fast(max(pf, 0))
-            self.dead = min(255, self.dead + 1)
-        else:
-            self.exit_ema = ((self.exit_ema * 940 + max(pf, 0) * 84) >> 10) & 0xFFFF
-
-        req_dead = req_empty + 4 if self.stock_seen else 12
-        quiet = self.empty + self.dead
-        low = self.exit_ema <= 180
-        if (
-            (self.empty >= req_empty and low)
-            or (self.dead >= req_dead and low)
-            or (delta < 200 and quiet >= req_empty and low)
-            or (delta >= 200 and quiet >= req_dead and low)
-            or (self.stock_seen and falling and pf <= 220 and delta < 220)
-        ):
-            self.in_bed = self.stock_seen = False
-            self.empty = self.dead = self.idle_hold = 0
-            self.idle_ref = self.stay_ref
-            self.stay_ref = self.stay_lie = self.partial = self.quiet = self.hour = 0
-            self.enter_high = self.enter_drop = self.forest_in = 0
-
-    def _ema_fast(self, score: int) -> None:
-        self.exit_ema = ((self.exit_ema * 820 + score * 204) >> 10) & 0xFFFF
-
-    def _enter(self, rising: bool, base_p: int, p_dc: int) -> None:
-        """Getting into bed: reset the counters and start the stay (`yow_v111_stay_begin`)."""
-        self.in_bed = True
-        self.stock_seen = rising
-        self.empty = self.dead = 0
-        ref = self.idle_ref
-        if ref == 0 and 0 < base_p <= 65535:
-            ref = base_p
-        if self.loaded != REF_SEEN:
-            self.loaded = 1  # getting in starts an unfinished count over
-        self.exit_ema = 1024
-        self.stay_ref = ref & 0xFFFF
-        load = p_dc - ref if ref else 0
-        self.stay_lie = max(0, min(65535, load))
-        self.partial = self.quiet = self.hour = 0
-
-    def _idle_track(self, p_dc: int, p_forest: int) -> None:
-        """`yow_v111_idle_track`: follow the empty level while the score shows nobody."""
-        if p_dc <= 0 or p_dc > 65535:
-            if self.loaded != REF_SEEN:
-                self.loaded = 1
-            return
-        if self.loaded != REF_SEEN:
-            nobody = p_forest < V124_NOBODY and p_dc - self.idle_ref <= V111_STEP
-            self.loaded = self.loaded + 1 if nobody else 1
-        if p_forest > 150:
-            self.idle_hold = 0
-            return
-        ref = self.idle_ref
-        if ref == 0:
-            self.idle_ref, self.idle_hold = p_dc, 0
-            return
-        diff = p_dc - ref
-        if diff < 0:
-            ref += (diff - 3) >> 2
-            self.idle_hold = 0
-        elif diff <= V111_STEP:
-            ref += diff // 16
-            self.idle_hold = 0
-        else:
-            self.idle_hold = min(255, self.idle_hold + 1)
-            entry = self.settings.dp_enter_min
-            wait = 255 if self._ready() and entry > DP_ENTER_MAX and diff >= entry else V111_ADOPT_TICKS
-            if self.idle_hold >= wait:
-                ref += diff // 8
-        self.idle_ref = ref & 0xFFFF
-
-    def _alive(self, p_dc: int) -> None:
-        """`yow_v111_alive`: the score shows someone: follow the weight they lie with."""
-        self.partial = self.quiet = 0
-        load = p_dc - self.stay_ref
-        if self.stay_ref == 0 or load <= 0:
-            return
-        lie = self.stay_lie
-        if load < lie:
-            lie += (load - lie - 3) >> 2
-        else:
-            lie += (load - lie) >> 4
-        self.stay_lie = max(0, min(65535, lie))
-
-    def _stay_tick(self, p_dc: int, p_forest: int) -> bool:
-        """`yow_v124_stay_tick`: the weight hold for someone lying still or on the edge."""
-        if p_forest > 200:
-            self._alive(p_dc)
-        if self.stay_ref == 0:
-            return False
-        load = p_dc - self.stay_ref
-        threshold = max(self.stay_lie >> 2, V111_FLOOR)
-        ticks = self.partial
-        if ticks >= V124_PARTIAL_MAX and not self.settings.hour_ends:
-            return False
-        silent = self.settings.air_is_nobody and p_forest < V124_NOBODY and load < V128_AIR
-        if not silent:
-            self.quiet = min(self.quiet, 8)
-        if load >= threshold:
-            if p_forest > 150:
-                return True
-            if self.quiet < V128_SILENT:
-                p_forest = V124_NOBODY
-        self.partial = ticks + 1
-        if self.quiet < 8 or (silent and self.quiet < V128_SILENT and self.hour % 32 == 0):
-            self.quiet += 1
-        return p_forest >= V124_NOBODY
-
 
 # ---------------------------------------------------------------------------
 # Recordings. A part's recording is plain JSON:
@@ -850,10 +453,8 @@ def fit_limits(recordings: Mapping[str, Any], mac: str, mats: Sequence[str], cur
 
 
 # ---------------------------------------------------------------------------
-# Stored nights: minutes are (t, stage, press_mean), rows {minute: (score, movement, hr_peak)}.
+# Stored nights (see presence_model.py)
 # ---------------------------------------------------------------------------
-
-Minute = tuple[int, int, int | None]
 
 _POSITIONS = {
     "empty": "the empty bed",
@@ -877,59 +478,6 @@ def _stuck_text(fit: MatFit, name: str, others: str) -> str:
     kind, step = fit.stuck
     where = f"{_POSITIONS[step]}, with only {others} on the bed" if kind == "away" else _POSITIONS[step]
     return f" The position {name}'s mat could not read right: {where}."
-
-
-def night_weights(minutes: Iterable[Minute]) -> tuple[float, float] | None:
-    """(empty level, lying weight while asleep) of one night, 0.01 mmHg; None without both."""
-    minutes = list(minutes)
-    empty = [p for _, stage, p in minutes if stage == STAGE_EMPTY and p is not None]
-    if not empty:
-        return None
-    level = median(empty)
-    lying = [p - level for _, stage, p in minutes if stage in ASLEEP_STAGES and p is not None]
-    return (level, median(lying)) if lying else None
-
-
-def _replay_night(
-    minutes: Sequence[Minute],
-    rows: Mapping[int, tuple[int, int, int]],
-    empty: float,
-    lying: float,
-    settings: PresenceSettings,
-) -> dict[int, tuple[bool, bool]]:
-    """Per minute with a detail row: (in bed on at least one tick, got up during it).
-
-    After the start or a gap in the rows the replay begins in bed when the first row says asleep
-    with more than half the lying weight on the mat: the mat's own entry is not in the rows.
-    """
-    base = int(empty)
-    model: PresenceModel | None = None
-    previous = 0
-    out: dict[int, tuple[bool, bool]] = {}
-    for t, stage, press in minutes:
-        row = rows.get(t - t % 60)
-        if row is None or press is None:
-            model = None
-            continue
-        if model is None or t - previous > 90:
-            model = PresenceModel(settings, ref_seen=True)
-            model.idle_ref = base & 0xFFFF
-            if stage in ASLEEP_STAGES and press - empty > lying / 2:
-                model._enter(False, base, press)
-        previous = t
-        score, movement, hr_peak = row
-        was = any_in = model.in_bed
-        left = False
-        for _ in range(NIGHT_TICKS_PER_MINUTE):
-            key = model.state_key()
-            in_bed = model.step(press, score, dc_min=base, dc_max=base + 1000, hr_peak=hr_peak, movement=movement)
-            left |= was and not in_bed
-            was = in_bed
-            any_in |= in_bed
-            if model.state_key() == key:
-                break  # the same input again changes nothing
-        out[t] = (any_in, left)
-    return out
 
 
 def check_nights(
@@ -956,13 +504,13 @@ def check_nights(
             continue
         empty = weights[0]
         minutes = sorted(minutes)
-        without = _replay_night(minutes, rows, empty, lying, off)
+        without = replay_night(minutes, rows, empty, lying, off)
         asleep = [(t, press) for t, stage, press in minutes if stage in ASLEEP_STAGES and t in without]
         if sum(without[t][0] for t, _ in asleep) < NIGHT_MIN_ASLEEP:
             unusable += 1
             continue
         checked += 1
-        with_limits = _replay_night(minutes, rows, empty, lying, on)
+        with_limits = replay_night(minutes, rows, empty, lying, on)
         for t, press in asleep:
             (in_new, left_new), (in_old, left_old) = with_limits[t], without[t]
             if press - empty > lying / 2 and ((left_new and not left_old) or (not in_new and in_old)):
@@ -1231,11 +779,17 @@ class _Session:
     plan_index: int = 0
     plan_since: float = 0.0
     left_at: float | None = None
+    auto: bool = False  # started by the hub itself, to renew what the nights taught
     in_weight: dict[str, float] = field(default_factory=dict)
     check: list[dict[str, Any]] = field(default_factory=list)
     wait_empty: bool = False  # the check waits for the bed to have been empty (a mat restarted)
     empty_since: float | None = None
     task: asyncio.Task[None] | None = None
+
+    @property
+    def staged(self) -> bool:
+        """People take positions in this session, so its minutes are not a night and presence is held."""
+        return self.part != "nights"
 
     def mat(self, mac: str) -> _Mat:
         return next(m for m in self.mats if m.mac == mac)
@@ -1295,13 +849,17 @@ class CalibrationManager:
         self._files = asyncio.Lock()  # one file operation at a time, in the order asked
         self._tasks: set[asyncio.Task[Any]] = set()
         self._checked: dict[str, float] = {}  # mac -> when its guards were last looked at
+        self._lessons: dict[str, dict[str, Any]] = {}  # bed key -> what its nights taught (`_learn`)
+        self._learning: asyncio.Task[None] | None = None
+        self._learned_through: dict[str, int] = {}  # bed key -> end of the newest night looked at
 
     # -- lifecycle ---------------------------------------------------------
 
     async def async_load(self) -> None:
         if self.data_dir is None:
             return
-        self._beds = await self.hub._run_blocking(self._load_parts)
+        self._beds = await self.hub._run_blocking(self._load_files, "parts")
+        self._lessons = await self.hub._run_blocking(self._load_files, "learned")
         active = await self.hub._run_blocking(self._take_active)
         if active:
             # A restart cut a session short: its window ends where the hub was last known to run.
@@ -1316,6 +874,8 @@ class CalibrationManager:
     async def async_stop(self) -> None:
         """Hub unload: end the session, release the hold and stop every background task."""
         self._stopping = True
+        if self._learning is not None:
+            self._learning.cancel()  # its thread notices `_stopping` and ends too
         session = self._session
         if session is not None and session.phase in RUNNING_PHASES:
             if self._loop_task is not None:
@@ -1378,8 +938,11 @@ class CalibrationManager:
 
     # -- commands ----------------------------------------------------------
 
-    def start(self, part: str, mac: str, placement: str) -> dict[str, Any]:
-        """Begin a session: check the bed, subscribe to its mats and hold its presence."""
+    def start(self, part: str, mac: str, placement: str, *, auto: bool = False) -> dict[str, Any]:
+        """Begin a session: check the bed, subscribe to its mats and hold its presence.
+
+        ``auto`` is a "nights" session the hub starts itself, to renew what the nights taught.
+        """
         if part not in PARTS or placement not in PLACEMENTS:
             raise CalibrationError("not_found", "Unknown part or placement.")
         if self._lock.locked() or (self._session is not None and self._session.phase in RUNNING_PHASES):
@@ -1418,7 +981,13 @@ class CalibrationManager:
                 raise CalibrationError("needs_solo_first", "Each person does their own part first.")
         now, wall = self.clock(), self.wall()
         mats = [_Mat(d.mac, _person(d), side) for d, (_, side) in zip(devs, sides, strict=True)]
-        if part == "together":
+        if part == "nights":
+            if self._learning is not None:  # a newer night may speak against what is on offer
+                raise CalibrationError("learning", "Your nights are being looked at right now. Try again in a minute.")
+            if not self._on_offer(key, devs, auto):
+                raise CalibrationError("not_learned", NOT_LEARNED)
+            steps = []
+        elif part == "together":
             steps = together_steps((mats[0].mac, mats[0].name), (mats[1].mac, mats[1].name))
         else:
             steps = solo_steps(starter, [m.mac for m in mats])
@@ -1434,16 +1003,19 @@ class CalibrationManager:
             started_wall=wall,
             renewed=now,
             last_tick=now,
+            auto=auto,
         )
         self._cancel_offs([m.mac for m in mats])
         self._session = session
         try:
-            self.hub.hold_presence([m.mac for m in mats], SESSION_MAX_S + 60)
+            if session.staged:
+                self.hub.hold_presence([m.mac for m in mats], SESSION_MAX_S + 60)
             for mat in mats:
-                engine = self.hub.devices[mat.mac].engine
-                engine.ignore_between(int(wall), int(wall) + SESSION_MAX_S + 60)
-                # Data from before the session may still arrive; it must not put anyone in the empty bed.
-                engine.live_cutoff = max(engine.live_cutoff, int(wall))
+                if session.staged:
+                    engine = self.hub.devices[mat.mac].engine
+                    engine.ignore_between(int(wall), int(wall) + SESSION_MAX_S + 60)
+                    # Data from before the session may still arrive; it must not put anyone in the empty bed.
+                    engine.live_cutoff = max(engine.live_cutoff, int(wall))
                 mat.sub_id = self.hub.subscribe_calibration(
                     mat.mac, self._frame_callback(session, mat), rate_hz=RATE_HZ
                 )
@@ -1518,11 +1090,29 @@ class CalibrationManager:
         elif action == "apply" and self._can_apply(session):
             if self.clock() - session.started > SESSION_MAX_S - APPLY_LEAD_S:
                 raise CalibrationError("too_late", "Too little time is left to send the settings. Calibrate again.")
+            if not session.staged:
+                self._check_empty(session)
             self._apply(session)
         else:
             raise CalibrationError("not_found", "That is not possible right now.")
         self._changed()
         return self.state(session.starter)
+
+    def _check_empty(self, s: _Session) -> None:
+        """Nobody may be on the bed when its mats change how they notice people. Refuses otherwise.
+
+        A guided calibration has just had everyone get out; what the nights taught can wait for a tap
+        for a long time. Looked at once: the seconds until both mats have confirmed are not cut short,
+        because putting the old settings back would take just as many packets.
+        """
+        now = self.clock()
+        for mat in s.mats:
+            weight = mat.weight(now)
+            if weight is None:
+                raise CalibrationError("mat_offline", f"Could not reach {mat.name}'s mat. Try again.")
+            seen = bool(mat.frame and mat.frame.get("in_bed")) or self.hub.devices[mat.mac].engine.in_bed
+            if seen or weight >= PRESENT:
+                raise CalibrationError("bed_occupied", f"Someone is on {mat.name}'s mat. Get out of bed first.")
 
     def _can_apply(self, s: _Session) -> bool:
         applying = s.apply is not None and s.apply["state"] != "failed"
@@ -1682,6 +1272,8 @@ class CalibrationManager:
             busy = [m.name for m in s.mats if m.frame and m.frame.get("in_bed")]
             if busy:
                 self._finish(s, "error", ("bed_occupied", f"Someone is on {busy[0]}'s mat. Get out of bed first."))
+            elif s.part == "nights":
+                self._offer_lesson(s)
             else:
                 s.phase = "ready"
         elif now - s.started >= CONNECT_TIMEOUT_S:
@@ -1915,8 +1507,10 @@ class CalibrationManager:
                 "ratio": ratio,
                 "weight": weight,
                 "dp": entry,
-                "pf": int(frame.get("p_forest_enter") or 0),
-                "exit": int(frame.get("exit_empty_ticks") or 0),
+                # What the nights proved goes out with the other thresholds it was proven with, not with
+                # ones the mat may keep from a calibration that was switched off.
+                "pf": fit.get("pf", int(frame.get("p_forest_enter") or 0)),
+                "exit": fit.get("exit", int(frame.get("exit_empty_ticks") or 0)),
                 "cal": True,
             }
             targets[mac] = {"new": new, "want": new, "first": None, "sent": 0.0, "done": False}
@@ -2023,8 +1617,8 @@ class CalibrationManager:
         s.error = {"code": error[0], "message": error[1]}
         if then == "cancel":
             self._finish(s, "cancelled", None if error[0] == "apply_failed" else error)
-        elif then:
-            self._finish(s, "error", then if error[0] == "apply_failed" else error)
+        elif then or s.auto:  # nobody is there to try again
+            self._finish(s, "error", then if then and error[0] == "apply_failed" else error)
         else:
             self._mark_alive(s, now)
 
@@ -2038,6 +1632,7 @@ class CalibrationManager:
         profile.update(
             calibrated_lying_mmhg=None if lying is None else round(lying / 100, 2),
             calibrated_at=self.wall(),
+            calibrated_by="nights" if s.part == "nights" else "positions",
             placement=s.placement,
         )
         dev.calibration_profile = profile
@@ -2045,6 +1640,9 @@ class CalibrationManager:
         self.hub._notify_update(mac)
 
     def _start_check(self, s: _Session) -> None:
+        if s.part == "nights":
+            self._finish(s, "done")  # nobody is there to get in and out; the coming nights are the check
+            return
         macs = [m.mac for m in s.mats]
         if len(macs) == 1:
             s.plan = [("in", macs), ("out", macs)]
@@ -2151,10 +1749,12 @@ class CalibrationManager:
         """End the session: stop the streams, release the bed and keep the raw ticks.
 
         A mat not confirmed to hold either the new or its old settings gets the old ones back at a
-        check-in with the bed empty.
+        check-in with the bed empty. One the hub started itself leaves no screen behind.
         """
         if s.phase in TERMINAL_PHASES:
             return
+        if s.auto and error is not None:
+            _LOGGER.info("What the nights taught was not sent (%s); the next night may try again", error[0])
         s.phase = phase
         s.error = None if error is None else {"code": error[0], "message": error[1]}
         s.ended = self.clock()
@@ -2172,15 +1772,16 @@ class CalibrationManager:
                     _LOGGER.exception("Could not stop the live stream")
                 mat.sub_id = None
         wall = int(self.wall())
-        for mac in macs:
+        if s.staged:
+            for mac in macs:
+                try:
+                    self.hub.devices[mac].engine.ignore_between(int(s.started_wall), wall)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Could not close the calibration window")
             try:
-                self.hub.devices[mac].engine.ignore_between(int(s.started_wall), wall)
+                self.hub.end_presence_hold(macs, int(s.started_wall), wall + 1)
             except Exception:  # noqa: BLE001
-                _LOGGER.exception("Could not close the calibration window")
-        try:
-            self.hub.end_presence_hold(macs, int(s.started_wall), wall + 1)
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("Could not update presence after the calibration")
+                _LOGGER.exception("Could not update presence after the calibration")
         self._background(self._close_note(self._note(s, wall, restore)))
         if not self._stopping:
             for mac in restore:
@@ -2189,12 +1790,15 @@ class CalibrationManager:
             if not s.raw_saved and s.windows:
                 s.raw_saved = True
                 self._background(self._file_job(self._save_raw, self._recording(s)))
+        if s.auto and self._session is s:
+            self._session = None
         self._changed()
 
-    def _background(self, coro: Any) -> None:
+    def _background(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.get_running_loop().create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._task_done)
+        return task
 
     def _task_done(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)
@@ -2220,7 +1824,7 @@ class CalibrationManager:
     def _note(self, s: _Session, alive: int, restore: Mapping[str, Any]) -> dict[str, Any]:
         """What a restart needs: the window to close and settings not yet known to be right."""
         return {
-            "macs": [m.mac for m in s.mats],
+            "macs": [m.mac for m in s.mats] if s.staged else [],
             "started": int(s.started_wall),
             "alive": alive,
             "restore": dict(restore),
@@ -2287,23 +1891,24 @@ class CalibrationManager:
         blob, _ = encode_envelope_gz(dict(record))
         _atomic_write_bytes(self.data_dir / f"{record['session_id']}.json.gz", blob)
         raw = sorted(
-            (p for p in self.data_dir.glob("*.json.gz") if not p.name.startswith("parts_")),
+            (p for p in self.data_dir.glob("*.json.gz") if not p.name.startswith(("parts_", "learned_"))),
             key=lambda p: (p.stat().st_mtime, p.name),
             reverse=True,
         )
         for path in raw[RAW_SESSIONS_KEEP:]:
             path.unlink(missing_ok=True)
 
-    def _load_parts(self) -> dict[str, dict[str, Any]]:
+    def _load_files(self, kind: str) -> dict[str, dict[str, Any]]:
+        """Every bed's file of one kind: "parts" of the guided calibration, or what the nights "learned"."""
         beds: dict[str, dict[str, Any]] = {}
-        for path in self.data_dir.glob("parts_*.json.gz") if self.data_dir else ():
+        for path in self.data_dir.glob(f"{kind}_*.json.gz") if self.data_dir else ():
             try:
                 payload, _ = decode_envelope_gz(path.read_bytes())
             except (OSError, ValueError, EOFError):
                 # Neither the name nor the error: both can carry a mat's address into a report.
-                _LOGGER.warning("Ignoring an unreadable calibration part")
+                _LOGGER.warning("Ignoring an unreadable calibration file")
                 continue
-            beds[path.name.removeprefix("parts_").removesuffix(".json.gz")] = payload
+            beds[path.name.removeprefix(f"{kind}_").removesuffix(".json.gz")] = payload
         return beds
 
     async def _store_part(self, s: _Session, key: str, record: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -2335,19 +1940,19 @@ class CalibrationManager:
             else:
                 bed["together"] = record
             if self.data_dir is not None:
-                await self.hub._run_blocking(self._write_parts, key, bed)
+                await self.hub._run_blocking(self._write_file, "parts", key, bed)
                 if not owned():
-                    await self.hub._run_blocking(self._write_parts, key, previous)
+                    await self.hub._run_blocking(self._write_file, "parts", key, previous)
                     return None
             self._beds[key] = bed
             return bed
 
-    def _write_parts(self, key: str, bed: Mapping[str, Any] | None) -> None:
-        path = self.data_dir / f"parts_{key}.json.gz"
-        if bed is None:
+    def _write_file(self, kind: str, key: str, payload: Mapping[str, Any] | None) -> None:
+        path = self.data_dir / f"{kind}_{key}.json.gz"
+        if payload is None:
             path.unlink(missing_ok=True)
             return
-        blob, _ = encode_envelope_gz(dict(bed))
+        blob, _ = encode_envelope_gz(dict(payload))
         _atomic_write_bytes(path, blob)
 
     def parts_done(self, key: str, macs: Sequence[str], placement: str | None = None) -> dict[str, Any]:
@@ -2364,6 +1969,184 @@ class CalibrationManager:
             "together": fresh(bed["together"]),
         }
 
+    # -- learning from the nights ------------------------------------------
+
+    def _pair(self, mac: str) -> tuple[str, list[Any]] | None:
+        """(bed key, its two mats) of a bed whose mats can take what the nights teach."""
+        found = self._bed(mac)
+        if found is None or len(found[1]) != 2:
+            return None
+        devs = [self.hub.devices[m] for m, _ in found[1]]
+        if any(not firmware_at_least(d.firmware_version, PARTNER_RULE_MIN_FIRMWARE) for d in devs):
+            return None
+        return _bed_key(found[0]), devs
+
+    def _learn_if_due(self, mac: str) -> None:
+        """Once a finished night has all its detail rows on both mats, learn from the bed's nights again."""
+        pair = self._pair(mac)
+        if pair is None or self._learning is not None or self._stopping or self.running():
+            return
+        key, devs = pair
+        if any(d.engine.in_bed for d in devs):
+            return
+        done = self.wall() - NIGHT_DONE_AFTER_S
+        through = max((n.end_ts for d in devs for n in d.engine.nights.values() if n.end_ts < done), default=0)
+        if through <= max(self._learned_through.get(key, 0), self._lessons.get(key, {}).get("through", 0)):
+            return
+        if any(through - self.hub.detail_through(d.mac) > DETAIL_SLACK_S for d in devs):
+            return  # a 6-hourly detail upload is still to come, or switched off
+        self._learned_through[key] = through  # one try per night, whatever comes of it
+        self._learning = self._background(self._learn(key, devs, through))
+
+    async def _learn(self, key: str, devs: list[Any], through: int) -> None:
+        """Let the finished nights up to ``through`` teach both mats, and act on it where it is in use."""
+        try:
+            jobs = []
+            for dev, partner in (devs, reversed(devs)):
+                engine = dev.engine
+                peers = [engine.nights[nid] for nid in engine.history_ids()]
+                nights = [n for n in peers if n.samples and n.end_ts <= through][-night_learning.MAX_NIGHTS :]
+                frozen = []
+                for night in nights:
+                    frozen.append(freeze_fusion_input(night, partner.engine, peers))
+                    await asyncio.sleep(0)
+                rows = await self.hub.async_query_debug_streams(dev.mac, None, None, "PRESENCE")
+                jobs.append((dev.mac, frozen, rows, self._own_rule(dev), _partner_limits(dev)))
+            mats = await self.hub._run_blocking(_lessons, jobs, lambda: self._stopping)
+        except Exception:  # noqa: BLE001 - the mats go on as they are
+            _LOGGER.warning("Could not learn from the nights of this bed", exc_info=True)
+            return
+        finally:
+            self._learning = None
+        if self._stopping:
+            return
+        self._lessons[key] = record = {"learned_at": self.wall(), "through": through, "mats": mats}
+        for dev in devs:
+            self.on_checkin(dev.mac)  # first of all, limits a newer night speaks against
+        if self._on_offer(key, devs, auto=True):
+            starter = next(d for d in devs if _taught_by_nights(d))
+            try:
+                self.start("nights", starter.mac, starter.calibration_profile["placement"], auto=True)
+            except CalibrationError as err:
+                _LOGGER.info("What the nights taught waits for the next night: %s", err.code)
+        self._changed()
+        if self.data_dir is not None:
+            await self._file_job(self._write_file, "learned", key, record)
+
+    def _lesson(self, key: str, devs: Sequence[Any], dev: Any) -> dict[str, Any] | None:
+        """What the nights say about the limits this mat holds now, None when nothing.
+
+        A lesson belongs to the two mats that recorded those nights and speaks about the limits the mat
+        held when it was learned. Any calibration, reset or change by hand after it uses it up.
+        """
+        record = self._lessons.get(key)
+        if record is None or set(record["mats"]) != {d.mac for d in devs}:
+            return None
+        lesson, profile = record["mats"][dev.mac], dev.calibration_profile
+        changed = max(profile.get(when) or 0 for when in ("calibrated_at", "reset_at", "saved_at"))
+        if lesson is None or changed >= record["learned_at"]:
+            return None
+        return lesson if tuple(lesson["used"] or ()) == (_partner_limits(dev) or ()) else None
+
+    def _past_miss_reason(self, dev: Any) -> str | None:
+        """The nights' own guard: a newer one shows that limits they taught would have missed the sleeper."""
+        pair = self._pair(dev.mac)
+        lesson = self._lesson(*pair, dev) if pair is not None and _taught_by_nights(dev) else None
+        if lesson is None or not lesson["misses"]:
+            return None
+        return (
+            f"A past night shows that {_person(dev)}'s mat could miss them in bed with its settings. "
+            "They are switched off. Calibrate this bed again."
+        )
+
+    def _own_rule(self, dev: Any) -> PresenceSettings:
+        """What this mat decides presence with, its partner limits left out."""
+        profile = dev.calibration_profile if dev.calibration_profile.get("cal_enabled") else {}
+        return PresenceSettings(
+            sensitive=bool(dev.hardware_settings.get("sensitive_presence")),
+            cal_enabled=bool(profile),
+            p_forest_enter=profile.get("p_forest_enter") or 0,
+            exit_empty_ticks=profile.get("exit_empty_ticks") or 0,
+            hour_ends=firmware_at_least(dev.firmware_version, HOUR_ENDS_STAY_MIN_FIRMWARE),
+            air_is_nobody=firmware_at_least(dev.firmware_version, AIR_IS_NOBODY_MIN_FIRMWARE),
+        )
+
+    def _on_offer(self, key: str, devs: Sequence[Any], auto: bool = False) -> dict[str, dict[str, Any]]:
+        """mac -> what its nights taught, for every mat of the bed that would do better with it.
+
+        The hub itself (``auto``) only renews limits the nights taught before, on more proof, and never on
+        a bed that asks for a new calibration.
+        """
+        if auto and any(_attention(d) for d in devs):
+            return {}
+        offer = {}
+        for dev in devs:
+            lesson = self._lesson(key, devs, dev)
+            if lesson is None or not lesson["ready"]:
+                continue
+            if not auto or (_taught_by_nights(dev) and lesson["better_nights"] >= night_learning.STEADY_NIGHTS):
+                offer[dev.mac] = lesson
+        return offer
+
+    def nights_state(self, mac: str) -> dict[str, Any] | None:
+        """What the nights taught the bed of this mat, for the card; None before the first lesson."""
+        pair = self._pair(mac)
+        record = self._lessons.get(pair[0]) if pair else None
+        if record is None or set(record["mats"]) != {d.mac for d in pair[1]} or not any(record["mats"].values()):
+            return None
+        offer = self._on_offer(*pair)
+        judged = {d.mac: lesson for d in pair[1] if (lesson := self._lesson(*pair, d)) is not None}
+        return {
+            "nights": max(m["nights"] for m in record["mats"].values() if m),
+            "nights_needed": night_learning.MIN_NIGHTS,
+            "wrong_before": sum(m["now"][1] for m in judged.values()),
+            "wrong_after": sum(m["after" if mac in offer else "now"][1] for mac, m in judged.items()),
+            "ready": bool(offer),
+            "in_use": any(_taught_by_nights(d) for d in pair[1]),
+            "learned_at": record["learned_at"],
+        }
+
+    def _offer_lesson(self, s: _Session) -> None:
+        """The result screen of a "nights" session; one the hub started itself applies it at once."""
+        key, devs = _bed_key(s.bed_id), [self.hub.devices[m.mac] for m in s.mats]
+        offer = self._on_offer(key, devs, s.auto)
+        if not offer:
+            self._finish(s, "error", ("not_learned", NOT_LEARNED))
+            return
+        entries = []
+        for mat in s.mats:
+            use = offer.get(mat.mac)
+            s.limits[mat.mac] = (
+                {"limits": tuple(use["limits"])} | {key: use[key] for key in ("lying", "pf", "exit")}
+                if use
+                else {"limits": None, "lying": None}
+            )
+            entries.append(
+                {
+                    "mac": mat.mac,
+                    "name": mat.name,
+                    "nights": use["nights"] if use else 0,
+                    "better_nights": use["better_nights"] if use else 0,
+                    "wrong_before": use["now"][1] if use else 0,
+                    "wrong_after": use["after"][1] if use else 0,
+                }
+            )
+        s.result = {"accepted": True, "reason": "", "mats": entries}
+        s.phase = "result"
+        if s.auto:
+            self._background(self._apply_lesson(s))
+
+    async def _apply_lesson(self, s: _Session) -> None:
+        self._sync_rev(s)
+        error = ("internal", "The calibration stopped. Nothing was changed.")
+        try:
+            await self.action("apply", session_id=s.session_id, rev=s.rev)
+        except CalibrationError as err:
+            error = (err.code, str(err))
+        finally:
+            if s.phase == "result" and s.apply is None:
+                self._finish(s, "error", error)
+
     # -- limits to switch off ----------------------------------------------
 
     def after_upload(self, mac: str) -> None:
@@ -2372,6 +2155,7 @@ class CalibrationManager:
         if now - self._checked.get(mac, float("-inf")) >= CHECKIN_EVERY_S:
             self._checked[mac] = now
             self.on_checkin(mac)
+            self._learn_if_due(mac)
 
     def on_checkin(self, mac: str) -> None:
         """Notice limits that no longer fit and deliver ones still to switch off."""
@@ -2401,18 +2185,23 @@ class CalibrationManager:
                     reason = recalibration_reason(
                         _night_minutes(dev), lying * 100, since, self.wall(), _person(dev)
                     )
+                reason = reason or self._past_miss_reason(dev)
             if reason:
-                dev.calibration_profile = {
-                    **profile,
-                    "needs_recalibration": reason,
-                    "pending_off": "limits",
-                    "resets_left": HEAL_CHECKINS,
-                    "urgent": urgent,
-                }
-                self.hub._schedule_save()
-                self.hub._notify_update(mac)
-                self._changed()
+                self._doubt(dev, reason, urgent)
         self._deliver_pending(dev)
+
+    def _doubt(self, dev: Any, reason: str, urgent: bool = False) -> None:
+        """This mat's limits no longer fit: say so and have them switched off."""
+        dev.calibration_profile = {
+            **dev.calibration_profile,
+            "needs_recalibration": reason,
+            "pending_off": "limits",
+            "resets_left": HEAL_CHECKINS,
+            "urgent": urgent,
+        }
+        self.hub._schedule_save()
+        self.hub._notify_update(dev.mac)
+        self._changed()
 
     def _deliver_pending(self, dev: Any) -> None:
         """Start sending a switch-off or reset the mat has not confirmed yet.
@@ -2624,7 +2413,7 @@ class CalibrationManager:
         async with self._files:
             self._beds.pop(key, None)
             if self.data_dir is not None:
-                await self.hub._run_blocking(self._write_parts, key, None)
+                await self.hub._run_blocking(self._write_file, "parts", key, None)
         self._session = None
         for bed_mac, _ in sides:
             dev = self.hub.devices[bed_mac]
@@ -2753,6 +2542,7 @@ class CalibrationManager:
             "result": s.result if s else None,
             "check": [dict(c) for c in s.check] if s else [],
             "parts_done": self.parts_done(_bed_key(bed_id), macs),
+            "nights": self.nights_state(macs[0]) if macs else None,
             "calibrated_at": max((c for c in calibrated if c), default=None),
             "needs_recalibration": {
                 d.mac: text for d in devs if (text := _attention(d)) is not None
@@ -2886,6 +2676,54 @@ def _complete(bed: Mapping[str, Any], macs: Sequence[str]) -> bool:
         return False
     together = bed["together"]
     return len(macs) == 1 or (together is not None and all(mac in together["mats"] for mac in macs))
+
+
+def _taught_by_nights(dev: Any) -> bool:
+    """The mat holds limits its nights taught, because its owner chose them."""
+    return dev.calibration_profile.get("calibrated_by") == "nights" and _partner_limits(dev) is not None
+
+
+def _partner_limits(dev: Any) -> night_learning.Limits | None:
+    """The partner limits this mat decides with, None without any."""
+    profile = dev.calibration_profile
+    if not profile.get("cal_enabled") or not profile.get("partner_ratio"):
+        return None
+    weight = round(profile["partner_weight_mmhg"] * 100 / WEIGHT_UNIT)
+    return profile["partner_ratio"], weight, profile["dp_enter_min"]
+
+
+def _lessons(
+    jobs: Sequence[
+        tuple[str, Sequence[FrozenFusionInput], Mapping[str, Any], PresenceSettings, night_learning.Limits | None]
+    ],
+    stopped: Callable[[], bool],
+) -> dict[str, dict[str, Any] | None]:
+    """What the nights of a bed's two mats teach each of them, as plain data. Pure: runs in an executor thread.
+
+    The report can judge a minute only when the partner's mat has a minute row there too, or a detail row
+    (it writes those around the clock) without a clear heartbeat: nobody lay there. Otherwise that mat was
+    off, or its night has not arrived, and the report takes the partner for the sleeper.
+    """
+    rows = {mac: _presence_rows(stored) for mac, _, stored, _, _ in jobs}
+    out: dict[str, dict[str, Any] | None] = {}
+    for mac, frozen, _, plain, used in jobs:
+        partner = next(other for other in rows if other != mac)
+        nobody = {t for t, (score, _, _) in rows[partner].items() if score <= V127_CLEAR}
+        nights = []
+        for one in frozen:
+            minutes = [(s.t, s.stage, s.press_mean) for s in one.night.samples.values()]
+            if sum(t - t % 60 in rows[mac] for t, _, _ in minutes) < night_learning.MIN_ASLEEP:
+                continue  # its detail rows are gone, or it never had any
+            told = nobody.union(t - t % 60 for night in one.partner_engine.nights.values() for t in night.samples)
+            report = fuse_frozen(one, partner).night.samples
+            own = {t: s.stage != STAGE_EMPTY if t - t % 60 in told else None for t, s in report.items()}
+            night = night_learning.build_night(one.night.night_id, minutes, rows[mac], own)
+            if night is not None:
+                nights.append(night)
+        lesson = night_learning.learn(nights, plain, used, stopped)
+        kept = {"pf": plain.p_forest_enter, "exit": plain.exit_empty_ticks}
+        out[mac] = None if lesson is None else asdict(lesson) | kept
+    return out
 
 
 def _limit_fields(sent: Mapping[str, Any]) -> dict[str, Any]:

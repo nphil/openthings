@@ -45,6 +45,8 @@ from .const import (
     CONF_BED_ID,
     CONF_BED_NAME,
     CONF_BED_SIDE,
+    CONF_AWAKE_ENTITY_ID,
+    CONF_HEART_ENTITY_ID,
     CONF_PERSON_ENTITY_ID,
     CUSTOM_FIRMWARE_LIMIT,
     DEBUG_STREAMS_STP,
@@ -98,8 +100,9 @@ from .dual_mat_fusion import (
     fusion_key,
     live_left_since,
     live_partner_signal,
+    overlapping_partner_nights,
 )
-from .debug_streams import derive_night_detail, index_rows
+from .debug_streams import derive_night_detail, index_rows, movement_minutes
 from .live_vitals import LiveVitalsEstimator
 from .presence import mat_freshness, mat_is_stale, newer_presence
 from .sleep_engine import (
@@ -112,6 +115,7 @@ from .sleep_engine import (
     history_page,
     overview_row,
 )
+from .watch import WatchLinks
 from .rekey import REPORT_MAGIC as REKEY_REPORT_MAGIC, RekeyManager
 from .wifi_remote import REPORT_MAGIC as WIFI_REPORT_MAGIC, WifiRemoteManager
 from .storage import DebugStreamStore, MatReportStore, RedundantSleepStore
@@ -272,6 +276,9 @@ class OpenThingsDevice:
     user_id: int = 1
     user_name: str = "User"
     person_entity_id: str = ""
+    # Optional witnesses of this sleeper's nights, from the options (watch.py).
+    heart_entity_id: str = ""
+    awake_entity_id: str = ""
     bed_id: str = ""
     bed_name: str = ""
     bed_side: str = BED_SIDE_SINGLE
@@ -469,7 +476,7 @@ class _OverviewEntry:
     nid: str
     row: dict[str, Any] | None
     stats: dict[str, Any] | None
-    night_sig: tuple[int, int, int, int]  # (rev, samples, start, end) as frozen when planned
+    night_sig: tuple[Any, ...]  # `sig_of` as frozen when planned
     rev: int
     fusion_key: tuple[Any, ...] | None
     scope: str
@@ -486,6 +493,7 @@ class _OverviewJob:
     frozen: FrozenFusionInput | None
     minute_ts: list[int] | None
     partner_mac: str | None
+    movement: tuple[dict[int, int], dict[int, int]] | None  # own and partner's; None: from the frozen copy
 
 
 @dataclass
@@ -498,9 +506,10 @@ class _OverviewPlan:
     debug_rows: dict[str, dict[int, dict[str, int]]]
 
 
-def sig_of(n: Any) -> tuple[int, int, int, int]:
-    """What a night's cached detail depends on: revision, sample count and span."""
-    return (n.rev, len(n.samples), n.start_ts, n.end_ts)
+def sig_of(n: Any, partner: OpenThingsDevice | None) -> tuple[Any, ...]:
+    """What a night's cached detail depends on: revision, sample count and span, and the partner's movements."""
+    beside = [] if partner is None else overlapping_partner_nights(n, partner.engine)
+    return (n.rev, len(n.samples), n.start_ts, n.end_ts, tuple(sorted((p.night_id, p.rev) for p in beside)))
 
 
 def _compute_overview_jobs(
@@ -516,13 +525,18 @@ def _compute_overview_jobs(
         detail = None
         if debug_rows and known is not None:
             minute_ts = job.minute_ts
+            own, partner = job.movement or ({}, {})
             if job.frozen is not None:
                 minute_ts = sorted(job.frozen.night.samples)
+                own = movement_minutes([job.frozen.night])
+                partner = movement_minutes(job.frozen.partner_engine.nights.values())
             detail = derive_night_detail(
                 debug_rows,
                 minute_ts or [],
                 known.get("sleep_start_ts"),
                 known.get("sleep_end_ts"),
+                own,
+                partner,
                 indexed=True,
             )["detail"]
         out[job.entry.nid] = (row, detail)
@@ -585,6 +599,7 @@ class OpenThingsHub:
         self._live_key_withheld: set[str] = set()
         self.rekey = RekeyManager(self)
         self.wifi_remote = WifiRemoteManager(self)
+        self.watch_links = WatchLinks(self)
         self.bed_calibration = CalibrationManager(
             self, None if hass is None else Path(hass.config.path("openthings_data")) / "calibration"
         )
@@ -739,6 +754,8 @@ class OpenThingsHub:
                 existing.person_entity_id = normalize_person_entity_id(
                     cfg.get(CONF_PERSON_ENTITY_ID)
                 )
+            existing.heart_entity_id = str(cfg.get(CONF_HEART_ENTITY_ID, existing.heart_entity_id))
+            existing.awake_entity_id = str(cfg.get(CONF_AWAKE_ENTITY_ID, existing.awake_entity_id))
             if CONF_BED_ID in cfg or CONF_BED_NAME in cfg:
                 existing.bed_id = bed_id
                 existing.bed_name = bed_name
@@ -756,6 +773,8 @@ class OpenThingsHub:
             user_id=int(cfg.get("user_id") or 1),
             user_name=str(cfg.get("user_name") or "User").strip(),
             person_entity_id=normalize_person_entity_id(cfg.get(CONF_PERSON_ENTITY_ID)),
+            heart_entity_id=str(cfg.get(CONF_HEART_ENTITY_ID) or ""),
+            awake_entity_id=str(cfg.get(CONF_AWAKE_ENTITY_ID) or ""),
             bed_id=bed_id,
             bed_name=bed_name,
             bed_side=bed_side or BED_SIDE_SINGLE,
@@ -977,6 +996,7 @@ class OpenThingsHub:
             result["series"]["t"],
             result.get("sleep_start_ts"),
             result.get("sleep_end_ts"),
+            *self._movement(dev.engine.nights[result["night_id"]], partner),
             indexed=True,
         )
         if not derived["detail"]["matched_minutes"]:
@@ -986,6 +1006,12 @@ class OpenThingsHub:
             "series": {**result["series"], **derived["series"]},
             "detail": derived["detail"],
         }
+
+    @staticmethod
+    def _movement(night: Any, partner: OpenThingsDevice | None) -> tuple[dict[int, int], dict[int, int]]:
+        """Movement score per minute of this night's sleeper and of the partner beside them."""
+        beside = [] if partner is None else overlapping_partner_nights(night, partner.engine)
+        return movement_minutes([night]), movement_minutes(beside)
 
     async def async_night_details(self, mac: str, since: int, limit: int) -> list[dict[str, Any]]:
         """Detail of the newest ``limit`` nights that end at or after ``since``, newest first.
@@ -1199,21 +1225,22 @@ class OpenThingsHub:
             stats_key = None
             stats = None
             minute_ts = None
+            movement = None
+            sig = sig_of(n, partner)
             if debug_rows:
                 if row is not None:
-                    stats_key = (rev, *sig_of(n),
-                                 row.get("sleep_start_ts"), row.get("sleep_end_ts"))
+                    stats_key = (rev, *sig, row.get("sleep_start_ts"), row.get("sleep_end_ts"))
                     stats = self._detail_cache_get((norm, nid), stats_key)
                     if stats is None:
                         minute_ts = sorted(n.samples)
+                        movement = self._movement(n, partner)
                 else:
                     minute_ts = []  # filled from the frozen copy inside the job
-            sig = sig_of(n)
             entry = _OverviewEntry(nid, row, stats, sig, rev, fkey, scope, stats_key)
             entries.append(entry)
             if frozen is not None or (debug_rows and stats is None and row is not None):
                 jobs.append(
-                    _OverviewJob(entry, frozen, minute_ts, partner.mac if partner is not None else None)
+                    _OverviewJob(entry, frozen, minute_ts, partner.mac if partner is not None else None, movement)
                 )
         snapshot = (
             engine.current_snapshot()
@@ -1325,6 +1352,10 @@ class OpenThingsHub:
                 self._debug_rows[mac] = index_rows(rows)
                 self._debug_rev[mac] = self._debug_rev.get(mac, 0) + 1
 
+    def detail_through(self, mac: str) -> int:
+        """The newest minute this mat has delivered detail rows for, 0 without any."""
+        return max((max(rows) for rows in self._debug_rows.get(mac, {}).values() if rows), default=0)
+
     def _detail_cache_get(self, ident: tuple[str, str], key: tuple[Any, ...]) -> dict[str, Any] | None:
         hit = self._detail_cache.get(ident)
         if hit is None or hit[0] != key:
@@ -1345,20 +1376,18 @@ class OpenThingsHub:
         rows = self._debug_rows.get(mac)
         if not rows:
             return None
-        key = (
-            self._debug_rev.get(mac, 0),
-            night.rev,
-            len(night.samples),
-            night.start_ts,
-            night.end_ts,
-            sleep_start_ts,
-            sleep_end_ts,
-        )
+        partner = self.get_partner_device(mac)
+        key = (self._debug_rev.get(mac, 0), *sig_of(night, partner), sleep_start_ts, sleep_end_ts)
         cached = self._detail_cache_get((mac, night.night_id), key)
         if cached is not None:
             return cached
         detail = derive_night_detail(
-            rows, sorted(night.samples), sleep_start_ts, sleep_end_ts, indexed=True
+            rows,
+            sorted(night.samples),
+            sleep_start_ts,
+            sleep_end_ts,
+            *self._movement(night, partner),
+            indexed=True,
         )["detail"]
         self._detail_cache_put((mac, night.night_id), key, detail)
         return detail
@@ -1458,7 +1487,13 @@ class OpenThingsHub:
                     self._notify_device_and_partner(mac)
             elif latch_changed:
                 self._notify_device_and_partner(mac)
+        self.watch_links.tick()
         await self._purge_snore_clips_if_due()
+
+    def night_corrected(self, mac: str) -> None:
+        """A linked watch changed a stored night."""
+        self._schedule_save()
+        self._notify_device_and_partner(mac)
 
     def _notify_new(self, mac: str) -> None:
         if self.hass is not None and async_dispatcher_send is not None:
@@ -2021,6 +2056,7 @@ class OpenThingsHub:
             profile.pop("limits_cleared", None)
             profile.pop("limits_lost", None)
             profile.pop("resets_left", None)
+            profile.pop("calibrated_by", None)  # by hand now: the nights renew nothing here
             dev.calibration_profile = profile
             self._schedule_save()
         elif action == "reset_defaults":
@@ -3026,6 +3062,7 @@ class OpenThingsHub:
 
     async def async_stop(self) -> None:
         # First: a running calibration releases the bed and stops its streams.
+        await self.watch_links.async_stop()
         await self.bed_calibration.async_stop()
         self._stopping = True
         if self._stale_unsub is not None:

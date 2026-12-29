@@ -10,7 +10,7 @@ import json
 import math
 import statistics
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .const import (
@@ -33,6 +33,7 @@ from .const import (
     ROW_EXIT_STILL_ROWS,
     SLEEP_STAGE_MAP,
 )
+from .watch import apply_watch
 
 AFIB_HIGH_PROBA = 50  # afib_proba (0-100) counted as "high" in asleep minutes
 NEW_NIGHT_GAP_S = 45 * 60
@@ -362,6 +363,8 @@ class NightSession:
     night_events: dict[str, Any] = field(default_factory=dict)
     withings_score: dict[str, Any] = field(default_factory=dict)
     recovery_score: dict[str, Any] = field(default_factory=dict)
+    # What a linked watch or sensor said about this night (watch.py). The rows above stay the mat's own.
+    watch: dict[str, Any] = field(default_factory=dict)
     rev: int = field(default=0, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -379,6 +382,7 @@ class NightSession:
             "night_events": copy.deepcopy(self.night_events),
             "withings_score": copy.deepcopy(self.withings_score),
             "recovery_score": copy.deepcopy(self.recovery_score),
+            **({"watch": copy.deepcopy(self.watch)} if self.watch else {}),
         }
 
     @classmethod
@@ -405,7 +409,76 @@ class NightSession:
             night_events=dict(raw.get("night_events") or {}),
             withings_score=dict(raw.get("withings_score") or {}),
             recovery_score=dict(raw.get("recovery_score") or {}),
+            watch=dict(raw.get("watch") or {}),
         )
+
+
+def filter_vitals(samples: dict[int, MinuteSample]) -> None:
+    """Fill `hr_filtered` and `rr_filtered` with the median of each valid rate and its neighbours."""
+    ordered = [samples[t] for t in sorted(samples)]
+    for attr, valid in (("hr", _valid_hr), ("rr", _valid_rr)):
+        points = []
+        for s in ordered:
+            setattr(s, f"{attr}_filtered", None)
+            if valid(getattr(s, attr), s.stage):
+                points.append(s)
+        rates = [getattr(s, attr) for s in points]
+        for i, s in enumerate(points):
+            setattr(s, f"{attr}_filtered", round(statistics.median(rates[max(0, i - 1) : i + 2]), 1))
+
+
+def correct_by_watch(
+    samples: dict[int, MinuteSample], summary: dict[str, Any], events: dict[str, Any], record: dict[str, Any]
+) -> dict[str, int]:
+    """Apply a watch to this copy of a night, and correct the heart totals the mat worked out itself.
+
+    The mat smooths in its own way, so its totals are not replaced by ones taken from the minutes. The
+    average moves by what the corrections change; the lowest and highest only change when the minutes'
+    own lowest or highest did.
+    """
+
+    def rates() -> list[float]:
+        filter_vitals(samples)
+        return [s.hr_filtered for s in samples.values() if s.hr_filtered is not None]
+
+    def moved(total: float, was: float, now: float) -> float:
+        return total if now == was else max(total, now) if now > was else min(total, now)
+
+    before = rates()
+    stats = apply_watch(samples, summary, events, record)
+    after = rates()
+    if stats["corrected"] and before and after:
+        for totals in (summary, events):
+            hr = {key: _opt_float(totals.get(key)) or 0.0 for key in ("hr_average", "hr_min", "hr_max")}
+            hr = {key: total for key, total in hr.items() if total >= 35.0}
+            if "hr_min" in hr:
+                hr["hr_min"] = moved(hr["hr_min"], min(before), min(after))
+            if "hr_max" in hr:
+                hr["hr_max"] = moved(hr["hr_max"], max(before), max(after))
+            if "hr_average" in hr:
+                hr["hr_average"] += statistics.fmean(after) - statistics.fmean(before)
+                if "hr_min" not in hr or "hr_max" not in hr:  # those then come from the minutes
+                    hr["hr_average"] = min(max(hr["hr_average"], min(after)), max(after))
+            # The mat's totals and its minutes are smoothed differently, so keep the three in order.
+            low, high = min(hr.values(), default=0.0), max(hr.values(), default=0.0)
+            hr |= {key: total for key, total in (("hr_min", low), ("hr_max", high)) if key in hr}
+            totals.update({key: round(total, 1) for key, total in hr.items()})
+    return stats
+
+
+def with_watch(night: NightSession) -> NightSession:
+    """The night as its watch corrects it: the night itself without one, else a corrected copy."""
+    if not night.watch:
+        return night
+    view = replace(
+        night,
+        samples={t: replace(s) for t, s in night.samples.items()},
+        activity_summary=dict(night.activity_summary),
+        night_events=dict(night.night_events),
+    )
+    stats = correct_by_watch(view.samples, view.activity_summary, view.night_events, night.watch)
+    view.watch = {**night.watch, "stats": stats}
+    return view
 
 
 PERSISTENT_SLEEP_MIN_EPOCHS = 15  # First sustained sleep block (>= 15 asleep min)
@@ -1413,31 +1486,24 @@ class SleepEngine:
         return night
 
     def _recompute_night(self, night: NightSession) -> None:
-        ordered_ts = sorted(night.samples)
-        valid_hr_pts: list[tuple[int, float]] = []
-        valid_rr_pts: list[tuple[int, float]] = []
-
-        for t in ordered_ts:
-            s = night.samples[t]
-            s.hr_filtered = None
-            s.rr_filtered = None
-            if _valid_hr(s.hr, s.stage) and s.hr is not None:
-                valid_hr_pts.append((t, s.hr))
-            if _valid_rr(s.rr, s.stage) and s.rr is not None:
-                valid_rr_pts.append((t, s.rr))
-
-        for series, attr in ((valid_hr_pts, "hr_filtered"), (valid_rr_pts, "rr_filtered")):
-            vals = [v for _, v in series]
-            for idx, (t, _) in enumerate(series):
-                lo = max(0, idx - 1)
-                hi = min(len(vals), idx + 2)
-                med = round(statistics.median(vals[lo:hi]), 1)
-                setattr(night.samples[t], attr, med)
-
+        filter_vitals(night.samples)
+        view = with_watch(night)
         peers = [self.nights[nid] for nid in self._ordered_night_ids()]
-        night.withings_score = compute_withings_score(night, peer_nights=peers)
-        night.recovery_score = compute_recovery_score(night)
+        night.withings_score = compute_withings_score(view, peer_nights=peers)
+        night.recovery_score = compute_recovery_score(view)
         night.rev = next(_NIGHT_REVS)
+
+    def set_watch(self, night_id: str, record: dict[str, Any]) -> bool:
+        """Keep what a watch said about a night (empty: nothing); True when that changes the night."""
+        night = self.nights.get(night_id)
+        if night is None:
+            return False
+        old, night.watch = night.watch, record
+        if {**old, "as_of": 0} == {**record, "as_of": 0}:
+            return False
+        self._recompute_night(night)
+        self._bump_rev()
+        return True
 
     def repair_future_presence(self, now: float | None = None) -> bool:
         """Pull a stored `last_presence_ts` that lies in the future back to now (see `clamp_event_epoch`)."""
@@ -2432,6 +2498,7 @@ class SleepEngine:
                 night_events=dict(src.night_events),
                 withings_score=dict(src.withings_score),
                 recovery_score=dict(src.recovery_score),
+                watch=dict(src.watch),
             )
             self.nights[nid] = clone
             done.append(clone)
@@ -2673,6 +2740,7 @@ class SleepEngine:
         night = self.nights.get(night_id) if night_id else self._latest_night()
         if night is None:
             return None
+        night = with_watch(night)
         ordered = [night.samples[t] for t in sorted(night.samples)]
         ws = night.withings_score or compute_withings_score(night)
         rs = night.recovery_score or compute_recovery_score(night)
@@ -2691,6 +2759,7 @@ class SleepEngine:
             "withings_score": ws,
             "recovery_score": rs,
             "vitals_coverage": vitals_coverage(ordered),
+            "watch": night.watch.get("stats"),
             "series": {
                 "t": [s.t for s in ordered],
                 "pending": [1 if (s.live_only and s.stage != 15) else 0 for s in ordered],
@@ -2875,6 +2944,7 @@ class SleepEngine:
             samples=late,
         )
         night.samples = early
+        night.watch = {}  # its watch is asked again for the new span
         night.end_ts = before_last
         night.in_progress = False
         night.completed = True
@@ -2930,6 +3000,7 @@ class SleepEngine:
                 for ts, sample in nxt.samples.items():
                     if ts not in prev.samples or prev.samples[ts].stage == 15:
                         prev.samples[ts] = sample
+                prev.watch = {}  # its watch is asked again for the longer span
                 prev.start_ts = combined_start
                 prev.end_ts = combined_end
                 prev.in_progress = nxt.in_progress

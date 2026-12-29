@@ -36,6 +36,8 @@ from .const import (
     CONF_MAC,
     CONF_MODEL,
     CONF_NAME,
+    CONF_AWAKE_ENTITY_ID,
+    CONF_HEART_ENTITY_ID,
     CONF_PERSON_ENTITY_ID,
     CONF_SECRET,
     CONF_TLS_PORT,
@@ -226,7 +228,7 @@ class OpenThingsOptionsFlow(OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self.async_show_menu(
             step_id="init",
-            menu_options=["discover_ble", "add_device", "manage_devices", "network_settings"],
+            menu_options=["discover_ble", "add_device", "manage_devices", "watch", "network_settings"],
         )
 
     async def async_step_network_settings(
@@ -356,6 +358,43 @@ class OpenThingsOptionsFlow(OptionsFlow):
         return self.async_show_form(
             step_id="manage_devices",
             data_schema=vol.Schema({vol.Required(CONF_MAC): vol.In(choices)}),
+        )
+
+    async def async_step_watch(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Which mat gets its sleeper's watch or other sensors; asked only when there are several."""
+        mats = [d for d in self.config_entry.options.get(CONF_DEVICES, []) if int(d.get(CONF_MODEL, 0)) == MODEL_WSM02]
+        if not mats:
+            return self.async_abort(reason="no_devices")
+        if user_input is not None or len(mats) == 1:
+            self._selected_mac = normalize_mac((user_input or mats[0])[CONF_MAC])
+            return await self.async_step_watch_sensors()
+        choices = {normalize_mac(d[CONF_MAC]): d.get(CONF_NAME, d[CONF_MAC]) for d in mats}
+        return self.async_show_form(step_id="watch", data_schema=vol.Schema({vol.Required(CONF_MAC): vol.In(choices)}))
+
+    async def async_step_watch_sensors(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        devices = [dict(d) for d in self.config_entry.options.get(CONF_DEVICES, [])]
+        current = next(d for d in devices if normalize_mac(d.get(CONF_MAC, "")) == self._selected_mac)
+        if user_input is not None:
+            for key in (CONF_HEART_ENTITY_ID, CONF_AWAKE_ENTITY_ID):
+                current[key] = user_input.get(key, "")
+            return self.async_create_entry(
+                title="", data={**self.config_entry.options, CONF_DEVICES: _clean_devices_list(devices)}
+            )
+        schema = vol.Schema(
+            {
+                vol.Optional(key, description={"suggested_value": current.get(key) or None}): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain=domains)
+                )
+                for key, domains in (
+                    (CONF_HEART_ENTITY_ID, ["sensor"]),
+                    (CONF_AWAKE_ENTITY_ID, ["binary_sensor", "input_boolean"]),
+                )
+            }
+        )
+        return self.async_show_form(
+            step_id="watch_sensors",
+            data_schema=schema,
+            description_placeholders={"mat": str(current.get(CONF_NAME, ""))},
         )
 
     async def async_step_edit_device(

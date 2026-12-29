@@ -17,6 +17,7 @@ section it sits in.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import re
 from statistics import median
@@ -296,6 +297,14 @@ LOW_CONFIDENCE_BELOW = 45.0
 # noise, at or above it they matched the normal report's snoring minutes).
 SNORE_PROBABLE_PCT = 50.0
 HRV_MIN_QUALITY = 50
+# `LM.count_1min` reacts to far less than a limb: checked against the pulse on a watch (5 nights), 457 of 669
+# counted minutes were like minutes without a count, and with one sleeper in a two-mat bed the empty mat
+# counted as many as the other. A count stands only where the sleeper's own movement score is this far over
+# the level they lie still with (median of the minutes around it), and is the sleeper's own when the partner's
+# mat does not show at least twice that at the same time.
+LIMB_MIN_EXTRA = 5
+LIMB_OWN_SHARE = 0.5
+STILL_WINDOW_S = 900  # on either side
 _FOREST_MAX = 1024.0
 _SERIES_KEYS = (
     "confidence",
@@ -373,11 +382,46 @@ def _empty_detail(matched: int) -> dict[str, Any]:
     }
 
 
+def movement_minutes(nights: Iterable[Any]) -> dict[int, int]:
+    """Minute -> movement score of someone in bed, over these stored nights."""
+    return {
+        _minute(t): s.mvt_score
+        for night in nights
+        for t, s in night.samples.items()
+        if s.stage != 15 and s.mvt_score is not None
+    }
+
+
+def _extra_movement(movement: Mapping[int, int], minute: int) -> float | None:
+    """How much more a minute moved than the sleeper does lying still; None without a score."""
+    score = movement.get(minute)
+    if score is None:
+        return None
+    around = range(minute - STILL_WINDOW_S, minute + STILL_WINDOW_S + 1, 60)
+    return score - median(v for t in around if (v := movement.get(t)) is not None)
+
+
+def _own_limb_count(
+    count: int | None, minute: int, movement: Mapping[int, int], partner: Mapping[int, int]
+) -> int | None:
+    """The limb movements of a minute that were real and this sleeper's own; None when unknown."""
+    if not count:
+        return count
+    extra = _extra_movement(movement, minute)
+    if extra is None:
+        return None
+    if extra < LIMB_MIN_EXTRA or extra < LIMB_OWN_SHARE * (_extra_movement(partner, minute) or 0):
+        return 0
+    return count
+
+
 def derive_night_detail(
     rows_by_section: Rows,
     minute_ts: list[int],
     sleep_start_ts: int | None,
     sleep_end_ts: int | None,
+    movement: Mapping[int, int],
+    partner_movement: Mapping[int, int] | None = None,
     indexed: bool = False,
 ) -> dict[str, Any]:
     """Per-minute series (aligned 1:1 with ``minute_ts``) and night statistics.
@@ -385,8 +429,9 @@ def derive_night_detail(
     ``rows_by_section`` is ``{NAME: {start_time: {column: int}}}``. A minute without a debug
     row gets ``None`` in the series of that section. Statistics only look at in-bed minutes
     inside ``[sleep_start_ts, sleep_end_ts]``; ``detail["available"]`` needs at least
-    ``MIN_DETAIL_MINUTES`` in-bed minutes that have an ASLEEP row. ``indexed=True`` says the
-    rows already went through `index_rows`.
+    ``MIN_DETAIL_MINUTES`` in-bed minutes that have an ASLEEP row. ``movement`` and
+    ``partner_movement`` come from `movement_minutes`. ``indexed=True`` says the rows already
+    went through `index_rows`.
     """
     if not indexed:
         rows_by_section = index_rows(rows_by_section)
@@ -439,7 +484,7 @@ def derive_night_detail(
             intensity = 0  # sound, but not snoring
         series["snore_intensity"].append(intensity)
         series["snore_probability"].append(prob_pct)
-        count = lm.get("count_1min") if lm else None
+        count = _own_limb_count(lm.get("count_1min") if lm else None, m, movement, partner_movement or {})
         series["limb_movements"].append(count)
 
         if a is not None or sn is not None or lm is not None or m in hrv:

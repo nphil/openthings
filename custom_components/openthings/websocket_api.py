@@ -254,6 +254,8 @@ def _serialize_device_summary(
         and firmware_at_least(dev.firmware_version, SLEEP_PUSH_MIN_FIRMWARE),
         "sleep_push_evidence": [dict(e) for e in dev.sleep_push_evidence],
         "calibration_profile": dict(getattr(dev, "calibration_profile", {}) or {}),
+        "learned_nights": hub.bed_calibration.nights_state(dev.mac) if hub is not None else None,
+        "watch_entities": [e for e in (dev.heart_entity_id, dev.awake_entity_id) if e],
         "last_seen": dev.last_seen,
         # True: the mat's last check-in used TLS; False: plain HTTP (no live view); None: not yet seen.
         "last_secure": dev.last_secure,
