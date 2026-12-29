@@ -279,7 +279,7 @@ def _packet(seq: int, uptime_ms: int, press: int, in_bed: bool) -> bytes:
     )
 
     body = struct.pack(
-        TELEM_FMT[:-1], TELEM_MAGIC, 1, 0x01 if in_bed else 0, 1, 15, seq, uptime_ms,
+        TELEM_FMT[:-1], TELEM_MAGIC, 1, 0x01 if in_bed else 0, 1, 15, seq, (uptime_ms - 300_000) % 2**32,
         press, press, 3400, 400, 200, 120, 200, 890, 300, 250, 580, 0,
     )
     return body + struct.pack("<Q", siphash24(derive_live_key(TEST_MAC, TEST_SECRET), body))

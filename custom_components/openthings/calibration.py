@@ -17,6 +17,7 @@ from .const import (
 )
 
 CTRL_MAGIC = b"OTL1"
+MAT_CLOCK_START_MS = 300_000  # the scheduler sets its tick count to -300000 at every start (stock 0x36E5A)
 TELEM_MAGIC = b"OTT1"
 CTRL_FMT = "<4sBBBBIHHBBH8s"
 TELEM_FMT = "<4sBBBBIIiiiiiiihHHHIQ"
@@ -241,7 +242,8 @@ def decode_telemetry_packet(payload: bytes, key: bytes) -> dict[str, Any] | None
         "calib_rev": int(calib_rev),
         "exit_empty_ticks": int(exit_empty_ticks),
         "tx_seq": int(tx_seq),
-        "uptime_ms": int(uptime_ms),
+        # The mat's clock starts 5 minutes before zero, so its first minutes come as numbers near 2**32.
+        "uptime_ms": (int(uptime_ms) + MAT_CLOCK_START_MS) & 0xFFFFFFFF,
         "press_mmhg100": int(press_mmhg100),
         "press_mmhg": round(press_mmhg100 / 100.0, 2),
         "p_dc": int(p_dc),

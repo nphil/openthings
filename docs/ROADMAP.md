@@ -8,12 +8,12 @@ Observations from real nights are not part of this project (see `AGENTS.md`, Pri
 
 - **Integration:** 0.14.0 is released: the mats learn their limits from the stored nights, a watch or other sensors can check a night, limb movements go to the person who moved, no score before there is sleep to judge, no "asleep" right after lying down again, the mat alone decides who is in bed, `Everyone asleep` for automations that wait for the last one, and the answer to the question of firmware `130`.
 - **Recommended firmware:** `119`, offered to every mat. New mats are set up with `105`: the Wi-Fi join over Bluetooth was changed in `116` (B30) and has not run on a real mat since.
-- **Trial firmware:** `128` on the two test mats. `129` (16 second snoring clips) and `130` (getting up beside a partner) are built and tested, on no mat yet. All builds: [Firmware Status](ONBOARDING.md#firmware-status).
+- **Trial firmware:** `130` on the two test mats, with limits learned from the nights. `129` (16 second snoring clips) is built, tested and reviewed, on no mat yet. All builds: [Firmware Status](ONBOARDING.md#firmware-status).
 
-Before `128` can be recommended, several nights on two mats have to show:
+Before `130` can be recommended (it holds everything of `128`), several nights on two mats have to show:
 
 1. Nobody in bed is reported away, also at the edge of the mat or propped up.
-2. Getting up is seen within about 5 minutes, also with air left in the mat.
+2. Getting up is seen within about 5 minutes, also with air left in the mat, and within about a minute beside a partner in bed.
 3. The mat's own refill at noon reports nobody.
 4. Heart rate, breathing and the minute rows are as complete as on `119`, with no restart.
 
@@ -33,7 +33,7 @@ Before `128` can be recommended, several nights on two mats have to show:
 | B30 | The Wi-Fi join test over Bluetooth used the factory address instead of the hub's | Firmware | Fixed in `116`, not yet proven on a real mat. The encrypted move over the check-in is the normal path |
 | B34 | Air left in the mat after a night kept a stay going after its sleeper had left | Firmware, hub | Fixed in `128`; the hub also reads such an exit from the rows |
 | B35 | The first Bluetooth connection between a proxy and a mat often fails, the next one works | Bluetooth | Open, low: the built-in retries get through |
-| B36 | Getting up is missed while the partner lies close: the mat still feels their heartbeat | Firmware | Open. The partner rule of `125` with limits (from the nights in 0.14.0, or the guided calibration) covers part of it. It does not cover a short trip while the partner's faint heartbeat comes and goes: since `124` such a heartbeat holds a stay at any weight, and the rule lets go only when it is strong compared with the movement. `130` answers it: the mat asks whether the other side is occupied. Not on a mat yet |
+| B36 | Getting up is missed while the partner lies close: the mat still feels their heartbeat | Firmware | Open. The partner rule of `125` with limits (from the nights in 0.14.0, or the guided calibration) covers part of it. It does not cover a short trip while the partner's faint heartbeat comes and goes: since `124` such a heartbeat holds a stay at any weight, and the rule lets go only when it is strong compared with the movement. `130` answers it: the mat asks whether the other side is occupied. On two mats, waits for its first nights |
 | B37 | The mat sometimes reports half the real heart rate for a few minutes | Firmware (vendor estimator) | A linked watch corrects it. Without one: open, low |
 | B38 | Lying on the outer edge was reported as out of bed | Firmware | Fixed in `124`; more nights to confirm |
 | B39 | The partner getting in first also set off the other mat | Firmware | Same answer as B36; the night report corrects it |
@@ -46,10 +46,10 @@ Fixed and closed: B4, B11, B13, B14, B20, B21, B24, B25, B28, B31, B32, B33, B43
 
 One firmware change on a mat at a time, never with someone in the bed.
 
-1. **Use the learned limits** on both test mats. Judged on nights they were not learned from, the wrong minutes fall by about three quarters and nobody in bed is missed.
+1. **Nights on `130`** with the learned limits on both mats: short trips out of bed beside a partner, and nobody on the edge called away. The known limit is described in FIRMWARE_RESEARCH, v130.
 2. **Link a watch** to one test mat and compare its nights with and without it.
-3. **`129` on one test mat**, after `128` has shown the four points above.
-4. **`130` on both mats of one bed** (the question needs both), after 0.14.0 and the learned limits: short trips out of bed beside a partner have to be seen within about a minute, and nobody on the edge may be called away. The known limit is described in FIRMWARE_RESEARCH, v130.
+3. **The 16 second clips of `129`**, joined with `130` under a new number, after `130` has shown the four points above.
+4. **Free more room in the firmware** when a change needs it: about 21 KB of vendor console code is known to be unreachable (FIRMWARE_RESEARCH, v130).
 5. **Raise the setup firmware** from `105`: reset a spare mat and complete the setup wizard with the recommended build.
 6. **Firmware, from the review of `119`:** when the mat cannot read its replay history it drops a Wi-Fi change without a report. Answer with a storage error instead.
 7. **Signing firmware offers and commands with the admin key** does not fit in the flash that is left (about 250 to 400 bytes needed); space has to be freed first. Reasoning in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).

@@ -642,7 +642,7 @@ State: `partial_hi` and `partial_cnt` hold both counts, the hour in the low 12 b
 
 ### v130: getting up beside a partner (B36)
 
-**Answer first.** `--variant 130` is 128 with one change: a mat that has little weight left asks whether the other side of the bed is occupied, and after a yes the partner's faint heartbeat no longer holds the stay. It is built on 128, not on 129, so that a night on it judges one thing. On no mat yet.
+**Answer first.** `--variant 130` is 128 with one change: a mat that has little weight left asks whether the other side of the bed is occupied, and after a yes the partner's faint heartbeat no longer holds the stay. It is built on 128, not on 129, so that a night on it judges one thing. On two mats of one bed (Firmware Status).
 
 **Why the mat cannot decide alone.** Since 124 a score of 50 or more holds a stay however little weight is left, for the sleeper on the edge. An empty mat next to a partner shows 100 to 300 again and again. The rule of 125 lets go only when the heartbeat peak is at least `cal_ratio` / 16 of the movement; for a faint heartbeat it seldom is. None of the 20 inputs and outputs of the vendor's presence classifier separates the two states: they overlap in every one, and the stored minutes on the edge are too few and too alike to fit a new classifier to. What does separate them on every stored night is little weight while the partner's own mat is firmly occupied.
 

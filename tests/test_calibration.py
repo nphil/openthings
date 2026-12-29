@@ -323,10 +323,13 @@ def test_udp_live_stream_acks_and_zero_recorder_pollution(tmp_path: Path, monkey
             assert len(frames) == count_before_dup
             assert hub._calib_rx_meta[TEST_MAC]["reordered_frames"] == 1
             assert hub._calib_rx_meta[TEST_MAC]["last_tx_seq"] == mat_proto.tx_seq - 1
-            # Reboot resets uptime_ms so lower tx_seq is accepted again
-            reboot_pkt = _build_telem_packet(key, tx_seq=1, uptime_ms=100)
-            hub._on_udp_datagram(reboot_pkt, ("127.0.0.1", int(sock[1])))
-            assert len(frames) == count_before_dup + 1
+            # Reboot resets uptime_ms so lower tx_seq is accepted again. The mat's clock starts 5 minutes before
+            # zero, so its first frames carry numbers near 2**32; the step to zero is no second restart.
+            for n, raw in enumerate((2**32 - 299_900, 2**32 - 200, 0, 300), start=1):
+                reboot_pkt = _build_telem_packet(key, tx_seq=n, uptime_ms=raw)
+                hub._on_udp_datagram(reboot_pkt, ("127.0.0.1", int(sock[1])))
+                assert len(frames) == count_before_dup + n
+            assert [f["uptime_ms"] for f in frames[-4:]] == [100, 299_800, 300_000, 300_300]
 
             # Zero HA entity/Recorder mutations during UDP telemetry streaming
             assert dev.engine._rev == rev_before

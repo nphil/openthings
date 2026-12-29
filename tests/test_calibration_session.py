@@ -147,7 +147,7 @@ class FakeMat:
         return telemetry(
             self.mac,
             tx_seq=self.seq,
-            uptime_ms=self.uptime,
+            uptime_ms=(self.uptime - 300_000) % 2**32,  # as the mat sends it: its clock starts 5 minutes before zero
             load=self.load,
             lying=self.lying,
             cal=self.cal,

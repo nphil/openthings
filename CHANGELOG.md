@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The live view works right after a mat has restarted. For its first 5 minutes every live reading was thrown away, because the mat's clock starts 5 minutes before zero.
+
 ## 0.14.0
 
 ### Added
