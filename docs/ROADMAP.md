@@ -6,7 +6,7 @@ Observations from real nights are not part of this project (see `AGENTS.md`, Pri
 
 ## State
 
-- **Integration:** 0.13.5 is released. 0.14.0 is prepared (`CHANGELOG.md`, Unreleased): the mats learn their limits from the stored nights, a watch or other sensors can check a night, limb movements go to the person who moved, no score before there is sleep to judge, no "asleep" right after lying down again, the mat alone decides who is in bed, and `Everyone asleep` for automations that wait for the last one.
+- **Integration:** 0.14.0 is released: the mats learn their limits from the stored nights, a watch or other sensors can check a night, limb movements go to the person who moved, no score before there is sleep to judge, no "asleep" right after lying down again, the mat alone decides who is in bed, `Everyone asleep` for automations that wait for the last one, and the answer to the question of firmware `130`.
 - **Recommended firmware:** `119`, offered to every mat. New mats are set up with `105`: the Wi-Fi join over Bluetooth was changed in `116` (B30) and has not run on a real mat since.
 - **Trial firmware:** `128` on the two test mats. `129` (16 second snoring clips) and `130` (getting up beside a partner) are built and tested, on no mat yet. All builds: [Firmware Status](ONBOARDING.md#firmware-status).
 
@@ -46,7 +46,7 @@ Fixed and closed: B4, B11, B13, B14, B20, B21, B24, B25, B28, B31, B32, B33, B43
 
 One firmware change on a mat at a time, never with someone in the bed.
 
-1. **Release 0.14.0** and use the learned limits on both test mats. Judged on nights they were not learned from, the wrong minutes fall by about three quarters and nobody in bed is missed.
+1. **Use the learned limits** on both test mats. Judged on nights they were not learned from, the wrong minutes fall by about three quarters and nobody in bed is missed.
 2. **Link a watch** to one test mat and compare its nights with and without it.
 3. **`129` on one test mat**, after `128` has shown the four points above.
 4. **`130` on both mats of one bed** (the question needs both), after 0.14.0 and the learned limits: short trips out of bed beside a partner have to be seen within about a minute, and nobody on the edge may be called away. The known limit is described in FIRMWARE_RESEARCH, v130.

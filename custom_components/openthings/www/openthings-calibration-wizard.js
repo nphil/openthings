@@ -1,7 +1,7 @@
 // Guided bed calibration: one instruction at a time, for someone lying in bed with a phone.
 // The hub runs the session; this element only draws the state it is sent and sends actions back,
 // so closing it (or opening it on a second phone) never stops or changes anything by itself.
-import { OT_BRAND } from "./openthings-brand.js?v=0.13.5";
+import { OT_BRAND } from "./openthings-brand.js?v=0.14.0";
 
 const TAG = OT_BRAND.calibrationTag;
 const MIN_FIRMWARE = 125;

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
 
 ### Added
 - **`Everyone asleep`, one sensor per shared bed**, for automations that wait for the last one to fall asleep (TV off, lights out). It is on when someone sleeps and nobody who was in bed tonight is awake, and it knows that **someone up for a snack or the bathroom is awake**: they count until they are back and asleep, for at most 2 hours, or 45 minutes once they have slept 4 hours. Its attribute `awake` names who keeps it off.
