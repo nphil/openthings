@@ -111,6 +111,11 @@ typedef int (*parse_fn_t)(const void *, int32_t *);
 #define CALL_FREE(p) (((free_fn_t)0x49d21u)((p)))
 #define CALL_TICK() (((u32_fn_t)0x36ea1u)())
 #define CALL_EPOCH() (((u32_fn_t)0x553e1u)())
+#ifdef YOW_V130
+#define CALL_USER_ID() (((u32_fn_t)0x28781u)())
+#define CALL_EVENT_POST(ev) (((void (*)(const void *))0x318d9u)((ev)))
+#define CALL_PRESENCE_GET(a) (((int (*)(void *))0x5965fu)((a)))
+#endif
 #define CALL_SYNC_TICK() (((u32_fn_t)0x374b1u)())
 #define CALL_SYNC_PUSH(a, t, c) (((sync_push_fn_t)0x9041u)((a), (t), (c)))
 #define CALL_MASK_GET(p) (((mask_get_fn_t)0x1f3a1u)((p)))
@@ -537,6 +542,10 @@ CLIP_FN static int clip_match(const uint8_t *s, uint32_t len, const char *lit) {
     return i == len;
 }
 
+#ifdef YOW_V130
+void yow_v130_answer(void); /* presence_v111.h */
+#endif
+
 /* X-Yow-Cmd value from the hub (a TLS response header). RAM effect is immediate. */
 CLIP_FN void yow_clip_cmd(const uint8_t *s, uint32_t len) {
     volatile yow_state_t *const st = YOW_STATE;
@@ -546,6 +555,10 @@ CLIP_FN void yow_clip_cmd(const uint8_t *s, uint32_t len) {
     } else if (clip_match(s, len, "clips_off")) {
         st->clip_optin = 0u;
         st->clip_cmd = 2u;
+#ifdef YOW_V130
+    } else if (clip_match(s, len, "beside")) {
+        yow_v130_answer();
+#endif
     }
 }
 

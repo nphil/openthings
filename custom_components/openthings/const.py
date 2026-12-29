@@ -89,6 +89,14 @@ EVENT_OUT_OF_BED = 75  # WSM02 firmware 0x4b ({"enddate": epoch})
 EVENT_ASLEEP = 76
 EVENT_AWAKE = 77
 SLEEP_PUSH_MIN_FIRMWARE = 105
+# Firmware >= 130, only a mat with partner limits: little weight is left on it for 10 s. A question: is the other side
+# of the bed occupied? (`hub._other_side_occupied`)
+EVENT_LIGHT = 78
+# An older question was kept back by a lost connection. Under the 61 s in which a mat can ask again (51 s with weight, 10 s
+# without), so that an answer never meets another question than its own.
+SIDE_QUESTION_S = 45
+SIDE_WITNESS_S = 2700  # a mat uploads every 30 minutes while its sleeper sleeps; one silent for longer is no witness
+ASKS_OTHER_SIDE_MIN_FIRMWARE = 130
 # Firmware >= 112: the mat starts its Bluetooth window on one signed UDP packet (OTL1 op 6).
 BLE_UDP_WAKE_MIN_FIRMWARE = 112
 REKEY_MIN_FIRMWARE = 113  # 112 only writes the Bluetooth discovery key, not the account key

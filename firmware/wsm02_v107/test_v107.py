@@ -51,6 +51,7 @@ PINNED_IMAGES = {
     "127": "220728abea936904c0b2a5e29fb7a308a80e9c5e1ba181a4241dcfd9d44a7a5d",
     "128": "31593224258c5cfe519dde706f4c2c02bb2d0fca1f6ce2463a76f7096f81583d",
     "129": "610f675c303960472bb55ebfb856723ba08389a0d88cc12446f74831c5a6a45a",
+    "130": "c88e7a723c3be6464f1413562218bf32696317e564cdfe0a3fc5324c1da673cf",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -2808,6 +2809,162 @@ class PresenceExit128(PresenceExit127):
         self.assertGreater(parted, 10)
 
 
+class PresenceExit130(PresenceExit128):
+    """130 is 128 that asks the hub whether the other side of the bed is occupied when little weight is left. Without limits
+    (a mat on its own) it never asks; without an answer it decides like 128 (every test above, and the comparison below)."""
+
+    LIGHT = 78
+    # an invented trip: the sleeper is up, the partner's faint heartbeat comes and goes (score, peak, movement), a second each
+    AWAY = ((160, 90, 3000), (20, 120, 900), (110, 150, 4000), (313, 500, 1100), (0, 60, 800))
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.plain128_dir, cls.plain128 = cls.new_dir, cls.new
+        cls.new_dir, cls.new = B.compile_host_sim(
+            ("-DYOW_PRESENCE_V111", "-DYOW_V124", "-DYOW_V125", "-DYOW_V126", "-DYOW_V127", "-DYOW_V128", "-DYOW_V130")
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        for p in Path(cls.plain128_dir).iterdir():
+            p.unlink(missing_ok=True)
+        Path(cls.plain128_dir).rmdir()
+
+    def lying(self, calibrated=True):
+        self.asleep_in_bed(calibrated)
+        self.new.sim_sleep_reset(1)  # clears the counters of events and syncs
+
+    def seconds(self, load, rows, n, answer_at=None):
+        """n seconds, one tick and five looks each; the hub answers in second answer_at. Second of the exit, else None."""
+        for i in range(n):
+            score, peak, movement = rows[i % len(rows)]
+            self.new.sim_set_signals(peak, movement)
+            if i == answer_at:
+                self.new.sim_answer()
+            report = self.new.sim_step(self.EMPTY + load, 1, score, 0)
+            for _ in range(4):
+                self.new.sim_side()
+            if report == 0:
+                return i + 1
+        return None
+
+    def told(self):
+        raw = (ctypes.c_uint8 * 24)()
+        out = []
+        for i in range(self.new.sim_ev_count()):
+            self.new.sim_get_ev(i, raw)
+            out.append(bytes(raw))
+        return out
+
+    def test_getting_up_beside_the_partner_is_seen_after_the_answer(self):
+        self.lying()
+        self.assertIsNone(self.seconds(240, self.AWAY, 1800), "control: without an answer the faint heartbeat holds the stay")
+        for answer in (11, 25, 90):
+            self.lying()
+            left = self.seconds(240, self.AWAY, 1800, answer)
+            self.assertIsNotNone(left, answer)
+            self.assertLessEqual(left, answer + 30)
+            self.assertEqual(self.seconds(240, self.AWAY, 600), 1, "and stays out")
+            self.new.sim_set_signals(420, 6200)
+            self.assertIn(1, [self.new.sim_step(self.EMPTY + self.LIE, 1, 900, 0) for _ in range(5)], "coming back is seen at once")
+
+    def test_the_question_is_asked_once(self):
+        self.lying()
+        now = EPOCH_NOW
+        self.new.sim_set_clock(now, 0)
+        self.assertIsNone(self.seconds(240, self.AWAY, 9))
+        self.assertEqual(self.told(), [], "turning over is no question")
+        self.assertIsNone(self.seconds(240, self.AWAY, 600))
+        self.assertEqual([e[:17] for e in self.told()], [struct.pack("<IIBII", now, 0xA1B2C3D4, self.LIGHT, 0, now + 0xB4)])
+        self.assertEqual(self.new.sim_sync_count(), 1)
+        self.assertIsNone(self.seconds(self.LIE, ((900, 420, 6200),), 60))
+        self.assertIsNone(self.seconds(240, self.AWAY, 60))
+        self.assertEqual(len(self.told()), 2, "a later trip is a new question")
+
+    def test_turning_over_again_and_again_is_one_question(self):
+        """Each question is an event and a sync: a hub that cannot be reached must not leave a queue full of them."""
+        self.lying()
+        for _ in range(100):
+            self.assertIsNone(self.seconds(480, ((684, 200, 7000),), 12))
+            self.assertIsNone(self.seconds(self.LIE, ((900, 420, 6200),), 45))
+        self.assertEqual(len(self.told()), 1)
+
+    def test_the_weight_coming_back_ends_an_answer_at_once(self):
+        self.lying()
+        self.assertIsNone(self.seconds(480, ((684, 200, 7000),), 14, 12))
+        self.assertIsNone(self.seconds(self.LIE, ((900, 420, 6200),), 1))
+        self.new.sim_answer()  # a late second copy
+        self.assertIsNone(self.seconds(240, self.AWAY, 1800))
+
+    def test_a_clear_heartbeat_of_its_own_beats_the_answer(self):
+        for score in (401, 469, 684, 1021):
+            self.lying()
+            self.assertIsNone(self.seconds(480, ((score, 200, 7000),), 900, 12), score)
+
+    def test_an_answer_is_forgotten(self):
+        """The partner may get up a minute later: then the faint heartbeat is the sleeper's own, on the edge of the mat."""
+        self.lying()
+        self.assertIsNone(self.seconds(480, ((684, 200, 7000),), 60, 12))
+        edge = tuple((s, p, m) for _, s, p, m in self.ON_THE_EDGE)
+        for late in (None, 0, 100, 900):  # nor does a reply that comes later start it again
+            self.assertIsNone(self.seconds(480, edge, 1000, late), late)
+        self.assertEqual(len(self.told()), 1, "and it does not ask again and again")
+
+    def test_the_known_limit_on_the_edge_beside_a_partner(self):
+        """Not wanted, but what this rule cannot tell apart (presence_v111.h): a sleeper on the edge under the weight limit
+        with a faint heartbeat, while the partner lies in bed, reads like nobody. Without an answer they stay."""
+        edge = tuple((s, p, m) for _, s, p, m in self.ON_THE_EDGE[:2])
+        self.lying()
+        self.assertIsNone(self.seconds(480, edge, 600))
+        self.lying()
+        self.assertIsNotNone(self.seconds(480, edge, 600, 12))
+
+    def test_an_answer_to_no_question_says_nothing(self):
+        self.lying()
+        self.new.sim_answer()
+        self.assertEqual(self.new.sim_get_side(), 0)
+        self.assertIsNone(self.seconds(240, self.AWAY, 9, 5), "not asked yet")
+        self.assertIsNone(self.seconds(self.LIE, ((900, 420, 6200),), 5))
+        self.assertIsNone(self.seconds(240, self.AWAY, 300))
+
+    def test_a_mat_on_its_own_never_asks_and_decides_like_128(self):
+        """Any weight, score, stock presence and signals; without limits an answer changes nothing, with limits its absence."""
+        rng = random.Random(1300)
+        for calibrated in (False, True):
+            for sim in (self.plain128, self.new):
+                self.start(sim)
+                sim.sim_set_signals(0, 0)
+                self.idle(self.EMPTY, 0, 300)
+                if calibrated:
+                    sim.sim_set_partner_rule(self.RATIO, self.WEIGHT, self.ENTRY)
+            self.new.sim_sleep_reset(0)
+            self.plain128.sim_sleep_reset(0)
+            changes = last = 0
+            for _ in range(4000):
+                press = self.EMPTY + rng.choice((-900, 0, 0, 60, 240, 390, 450, 700, 1300, 1600, 2000, 4000, 4000, 6000))
+                score = rng.choice((0, 0, 20, 49, 50, 102, 150, 151, 201, 240, 241, 313, 400, 401, 500, 684, 1021))
+                stock, peak, movement = rng.choice((0, 0, 0, 1)), rng.randrange(2500), rng.randrange(12000)
+                for _ in range(rng.choice((1, 3, 7, 12, 40, 250))):
+                    out = []
+                    for sim in (self.plain128, self.new):
+                        sim.sim_set_signals(peak, movement)
+                        report = sim.sim_step(press, 1, score, stock)
+                        out.append((report, sim.sim_get_idle_ref(), sim.sim_get_stay_ref(), sim.sim_get_stay_lie(),
+                                    sim.sim_get_empty_ticks(), sim.sim_get_dead_ticks(), sim.sim_get_partial()))
+                    for _ in range(4):
+                        self.new.sim_side()
+                    if not calibrated:
+                        self.new.sim_answer()
+                    self.assertEqual(out[0], out[1], (calibrated, press, score))
+                    changes += out[0][0] != last
+                    last = out[0][0]
+            self.assertGreater(changes, 100)
+            if not calibrated:
+                self.assertEqual((self.new.sim_ev_count(), self.new.sim_sync_count()), (0, 0))
+
+
 class PresenceImage111(unittest.TestCase):
     """The same exit rule through the real build 111 image: the hook in the extension calls the code linked into the holes."""
 
@@ -2990,6 +3147,58 @@ class PresenceImage129(PresenceImage128):
     VARIANT = "129"
 
 
+class PresenceImage130(PresenceImage128):
+    """The same rules through the real 130 image, and the question with its answer from the hub's response header."""
+
+    VARIANT = "130"
+
+    def machine(self):
+        step = super().machine()
+        self.events, self.syncs = events, syncs = [], []
+        self.am.stub_return(0x553E0, lambda uc: EPOCH_NOW)
+        self.am.stub_return(0x28780, lambda uc: 0xA1B2C3D4)
+        self.am.stub_return(0x374B0, lambda uc: 0x77)
+        self.am.stub_return(0x318D8, lambda uc: events.append(bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R0), 17))) or 0)
+        self.am.stub_return(0x9040, lambda uc: syncs.append(tuple(uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))) or 0)
+        return step
+
+    def test_the_question_and_its_answer(self):
+        E = PresenceExit125
+        for calibrated, answer in ((True, b"beside"), (True, b"besides"), (True, None), (False, b"beside")):
+            step = self.machine()
+            for _ in range(40):
+                self.assertEqual(step(4700, 0), 0)
+            if calibrated:
+                self.am.uc.mem_write(STATE + 118, struct.pack("<H", E.ENTRY))
+                self.am.uc.mem_write(STATE + 123, b"\x01")
+                self.am.uc.mem_write(STATE + 75, b"\xff")
+                self.am.uc.mem_write(STATE + 215, bytes([E.WEIGHT]))
+                self.am.uc.mem_write(STATE + 231, bytes([E.RATIO]))
+            for _ in range(45):
+                step(8700, 720, 420, 6200)
+            for _ in range(60):  # the image looks once a step here, so 50 steps are the mat's 10 s
+                self.assertEqual(step(4940, 110, 150, 4000), 1)
+            self.assertEqual(self.events, [struct.pack("<IIBII", EPOCH_NOW, 0xA1B2C3D4, 78, 0, EPOCH_NOW + 0xB4)] * calibrated)
+            self.assertEqual(self.syncs, [(5, 0x77, 0xFFFFFFFF)] * calibrated)
+            if answer is not None:
+                self.am.uc.mem_write(SAMPLES, answer)
+                self.am.uc.reg_write(UC_ARM_REG_SP, B.STACK)
+                self.am.uc.reg_write(UC_ARM_REG_R0, SAMPLES)
+                self.am.uc.reg_write(UC_ARM_REG_R1, len(answer))
+                self.am.uc.reg_write(UC_ARM_REG_LR, B.STOP | 1)
+                # The emulated core knows no PRIMASK: check that interrupts are off around the look and the store, then step over.
+                va = self.meta["clipSymbols"]["yow_v130_answer"]
+                code = bytes(self.am.uc.mem_read(va, 30))
+                off, on = code.index(bytes.fromhex("eff3108072b6")), code.index(bytes.fromhex("80f31088"))
+                self.assertIn(bytes.fromhex("0a78"), code[off + 6 : on])  # ldrb, and the store before "on"
+                self.am.uc.mem_write(va + off, bytes.fromhex("00bf") * 3)
+                self.am.uc.mem_write(va + on, bytes.fromhex("00bf") * 2)
+                self.am.uc.emu_start(self.meta["clipSymbols"]["yow_clip_cmd"] | 1, B.STOP, count=20000)
+            seen = [step(4940, 110, 150, 4000) for _ in range(60)]
+            self.assertEqual(0 in seen[:30], calibrated and answer == b"beside", (calibrated, answer))
+            self.assertEqual(seen[-1], 0 if calibrated and answer == b"beside" else 1)
+
+
 class Refill126(unittest.TestCase):
     """The daily refill as the mat runs it: stock's own pressure control (0x96F4) decides when to pump, and its state byte
     is what the presence hook of the real image reads. 125 next to 126."""
@@ -3001,7 +3210,7 @@ class Refill126(unittest.TestCase):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
         cls.stock = B.read_pinned(B.STOCK_PATH)
-        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126", "127", "128", "129")}
+        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126", "127", "128", "129", "130")}
 
     def test_the_acquisition_task_keeps_the_state_in_that_byte(self):
         # 0x7FAE ldr r5,=state; 0x7FB2 ldrb.w fp,[r5]; ... 0x7FCE bl 0x96F4; 0x7FD2 strb r0,[r5]
@@ -3056,7 +3265,7 @@ class Refill126(unittest.TestCase):
         return mat, clock, tick
 
     def test_noon_with_an_empty_bed(self):
-        for variant, expected in (("125", 1), ("126", 0), ("127", 0), ("128", 0), ("129", 0)):
+        for variant, expected in (("125", 1), ("126", 0), ("127", 0), ("128", 0), ("129", 0), ("130", 0)):
             mat, clock, tick = self.mat(variant, 28.6, hour=11)
             for _ in range(40):
                 self.assertEqual(tick(), (0, 0), "before noon nothing pumps")
@@ -4542,6 +4751,10 @@ class RecorderImage129(RecorderImage):
     VARIANT = "129"
 
 
+class RecorderImage130(RecorderImage):
+    VARIANT = "130"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -5884,6 +6097,10 @@ class Recorder128(Recorder124):
     VARIANT = "128"
 
 
+class Recorder130(Recorder124):
+    VARIANT = "130"
+
+
 class Recorder129(Recorder128):
     """129 averages eight microphone samples instead of two: every 128 test at that rate, and what the lower rate brings."""
 
@@ -6000,6 +6217,10 @@ class AdminV128Image(AdminV124Image):
 
 class AdminV129Image(AdminV124Image):
     VARIANT = "129"
+
+
+class AdminV130Image(AdminV124Image):
+    VARIANT = "130"
 
 
 class AdminV125Image(AdminV124Image):
@@ -6455,6 +6676,16 @@ class BootSelftest129(BootSelftest128):
     """The same boot path on 129."""
 
     VARIANT, PRIOR = "129", "128"
+
+
+class BootSelftest130(BootSelftest128):
+    """The same boot path on 130, next to 128: one more hole with its console command, and a state slot 4 bytes larger."""
+
+    VARIANT, PRIOR = "130", "128"
+    MOVED = (
+        *BootSelftest128.MOVED, *(va for _, va, _ in C.hole_commands_for("130")),
+        C.YOW_EBSS_PTR_VA, C.YOW_HEAP_DESC_VA, C.YOW_HEAP_DESC_VA + 4, C.YOW_DUMP_LOW1_VA, C.YOW_DUMP_LOW2_VA,
+    )
 
 
 if __name__ == "__main__":

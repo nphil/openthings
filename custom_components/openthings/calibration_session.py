@@ -2178,6 +2178,8 @@ class CalibrationManager:
             reason = self._unseen_sleeper_reason(dev) if profile.get("partner_ratio") else None
             if reason:
                 urgent = True
+            elif profile.get("partner_ratio") and self.hub.get_partner_device(mac) is None:
+                reason = "This mat no longer shares its bed with another one, so its partner limits are switched off."
             else:
                 lying = profile.get("calibrated_lying_mmhg")
                 since = profile.get("calibrated_at")

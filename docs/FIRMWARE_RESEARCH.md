@@ -640,6 +640,26 @@ State: `partial_hi` and `partial_cnt` hold both counts, the hour in the low 12 b
 
 `wsm02_yow_129.bin` SHA-256 `610f675c303960472bb55ebfb856723ba08389a0d88cc12446f74831c5a6a45a`; shipped compact recipe `wsm02_yow_129.recipe.json` SHA-256 `4c7893531fb756cb3b366f0a75f7e0729e669ca28851b207e661b360aa06bb99`. 128 and older stay byte-identical.
 
+### v130: getting up beside a partner (B36)
+
+**Answer first.** `--variant 130` is 128 with one change: a mat that has little weight left asks whether the other side of the bed is occupied, and after a yes the partner's faint heartbeat no longer holds the stay. It is built on 128, not on 129, so that a night on it judges one thing. On no mat yet.
+
+**Why the mat cannot decide alone.** Since 124 a score of 50 or more holds a stay however little weight is left, for the sleeper on the edge. An empty mat next to a partner shows 100 to 300 again and again. The rule of 125 lets go only when the heartbeat peak is at least `cal_ratio` / 16 of the movement; for a faint heartbeat it seldom is. None of the 20 inputs and outputs of the vendor's presence classifier separates the two states: they overlap in every one, and the stored minutes on the edge are too few and too alike to fit a new classifier to. What does separate them on every stored night is little weight while the partner's own mat is firmly occupied.
+
+**Why the mat asks and is not told.** Wi-Fi is down while someone is in bed (it would cost the microphone), so nothing can be pushed to the mat.
+
+**The question** (`yow_v130_presence`, `v130_side`, `presence_v111.h`). In bed, limits set and proven (`v125_ready`), less than `cal_weight` on the mat for 10 s: event type 78 through the stock event path and a sync, from the task and the place where stock posts its own in-bed and out-of-bed events. One question per light episode; the next needs 51 s of weight first, so a sleeper who turns over again and again with no hub in reach does not fill the queue of events.
+
+**The answer** (`X-Yow-Cmd: beside`, `yow_v130_answer`; hub: `_other_side_occupied`). Only in the reply to that very event, only over TLS, only for a question up to 45 s old: the mat needs at least 61 s until the next one, so an answer never meets another question than its own. The other mat must run 130, have limits in force, have been heard within 45 minutes, and have said "in bed" since the hub started without asking the same itself in this stay: two sleepers at their edges never call each other away. In every doubt there is no answer, and the mat decides like 128. For 41 s a score up to 400 is then the partner's, and the usual 12 to 22 quiet ticks end the stay. The weight coming back ends the answer at once.
+
+**Known limits.** A sync that takes longer than 45 s leaves the question unanswered, and that trip is seen as late as on 128. Someone on the edge under `cal_weight` with a score up to 400 while the partner lies in bed reads like nobody and is reported out. In 6,094 stored minutes beside a firmly occupied mat this appeared once, in the minute of a real exit.
+
+**Space.** New hole `console_g` (`0x23E4C..0x2403C`, the console's `push_button` test, 496 B, only the table entry `0x430C` leads into it), 266 B of it free; extension 50 B free, because the body of `yow_presence_get` moved out. The state slot is 0x160 bytes. A search over the whole image found about 21 KB of vendor code and text nothing can reach without a console cable, in pieces of up to 1,358 B; the largest clean ones are `0x29C98..0x2A1E6` (`vasistas`), `0x0FBB8..0x0FE30` (`iflash`), `0x21F18..0x220F8` (`wlog`) and `0x1A0D0..0x1A29C` (`boot_trace`, `calibration`). Each needs its own closure check and pinned stock bytes before use.
+
+`wsm02_yow_130.bin` SHA-256 `c88e7a723c3be6464f1413562218bf32696317e564cdfe0a3fc5324c1da673cf`; shipped compact recipe `wsm02_yow_130.recipe.json` SHA-256 `8ada553ad07938f79fb5a8929cc9d107c655f387e652b5a407a666f3b6c78874`. 129 and older stay byte-identical.
+
+**Evidence.** 2,363 tests. `PresenceExit130` runs every 128 test on the new code, compares 128 and 130 tick by tick over random input (without limits and with answers forced on it, and with limits but no answer: always equal), and plays trips, answers that come late, twice or never, and the known limit. `PresenceImage130` does the question and its answer on the real image. Replayed on stored nights the wrong "in bed" minutes after getting up fall from 10 to 0 with learned limits, and nobody in bed is called away who was not before. The replay has one value a minute; a real mat has to confirm it.
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column only; not in the live `storewamhf` row): collected and stored since the start; shown from integration `0.5.0`. In every CSV minute of 15 stored nights (two mats, all stages) it is `0`. The 75-99 values seen before `0.9.1` were HRV quality from the live row under the wrong type table. Only asleep minutes are counted.
@@ -719,6 +739,8 @@ python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 127 
 # (127 is 126 whose hour without a clear heartbeat really ends a stay, see "v127" above)
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 128 --output wsm02_yow_128.bin
 # (128 is 127 that does not take leftover air for a sleeper, with a real hour, see "v128" above)
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 130 --output wsm02_yow_130.bin
+# (130 is 128 that asks whether the other side of the bed is occupied, see "v130" above)
 # (--variant v106 rebuilds the exact v106 image)
 python3 firmware/wsm02_v107/test_v107.py
 

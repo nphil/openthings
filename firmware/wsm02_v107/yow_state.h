@@ -5,6 +5,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Interrupts off around a look and a store that another task may not come between. */
+#ifdef HOST_TEST
+#define NV_IRQ_OFF(was) ((was) = 0u)
+#define NV_IRQ_BACK(was) ((void)(was))
+#else
+#define NV_IRQ_OFF(was) __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(was)::"memory")
+#define NV_IRQ_BACK(was) __asm__ volatile("msr primask, %0" ::"r"(was) : "memory")
+#endif
+
 #ifdef YOW_V119
 /* 119 carries a split response header line to the next TLS read (8 more bytes), so it has its own magic. 121 has
  * the same layout and keeps it, so that its connect path is the same code as 119's; the reset handler zeroes the
@@ -37,6 +46,18 @@ enum { V127_CLEAR = 240, V127_NO_PULSE = 0x10 };
 /* 128 counts on in those top 4 bits: past V128_SILENCE (the 8 ticks above) one step per 32 ticks without a score of
  * V128_BEAT, the lowest that is a heartbeat (V124_NOBODY in presence_v111.h). */
 enum { V128_SILENCE = 0x80, V128_BEAT = 50 };
+#endif
+
+#ifdef YOW_V130
+/* 130: side_light, moved on 5 times a second by v130_side (presence_v111.h). */
+enum {
+    V130_ASK = 50,    /* 10 s with little weight: the hub is asked, once */
+    V130_YES = 51,    /* the answer came (yow_clip_cmd); from here it counts to V130_DONE (41 s) */
+    V130_DONE = 255,  /* no answer counts any more until the weight has been back for a while */
+    V130_BACK = 255,  /* side_back: that while, 51 s; turning over again and again is no string of questions */
+    V130_SCORE = 400, /* a clearer heartbeat is the sleeper's own, whatever the answer */
+    V130_EVENT_LIGHT = 78
+};
 #endif
 
 typedef struct {
@@ -192,6 +213,12 @@ typedef struct {
     uint8_t radio_naps; /* 121: 1 = the chip accepted power save on this association; unused in 119 */
     uint32_t hc_stamp;
 #endif
+#ifdef YOW_V130
+    /* 130: the question whether the other side of the bed is occupied (v130_side, presence_v111.h). */
+    uint8_t side_light;
+    uint8_t side_back;
+    uint8_t side_pad[2];
+#endif
 #if defined(HOST_TEST) && defined(YOW_V125) && !defined(YOW_V115)
     uint8_t cal_weight, cal_ratio; /* the host simulation of 125 leaves out the admin code whose spare bytes hold them */
 #endif
@@ -209,7 +236,10 @@ typedef struct {
     uint32_t checksum;
 } yow_calib_nv_t;
 
-#ifdef YOW_V119
+#if defined(YOW_V130) && defined(YOW_V119)
+_Static_assert(sizeof(yow_state_t) == 0x160, "v130 uses the whole 352-byte slot");
+_Static_assert(offsetof(yow_state_t, side_light) == 0x15C, "v130 fields follow the v119 slot");
+#elif defined(YOW_V119)
 _Static_assert(sizeof(yow_state_t) == 0x15C, "v119 uses the whole 348-byte slot");
 _Static_assert(offsetof(yow_state_t, rk_key) == 192, "v112 fields follow the v111 slot");
 #elif defined(YOW_V115)

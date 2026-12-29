@@ -446,6 +446,11 @@ uint16_t sim_get_stay_lie(void) { return host_yow_state.stay_lie; }
 uint16_t sim_get_idle_ref(void) { return host_yow_state.idle_ref; }
 uint16_t sim_get_partial(void) { return (uint16_t)((host_yow_state.partial_hi << 8) | host_yow_state.partial_cnt); }
 #endif
+#ifdef YOW_V130
+void sim_side(void) { (void)yow_presence_get(0); } /* the mat asks 5 times a second, sim_step once a tick */
+void sim_answer(void) { yow_v130_answer(); } /* what yow_clip_cmd does with "beside" */
+uint8_t sim_get_side(void) { return host_yow_state.side_light; }
+#endif
 uint32_t sim_get_saved_sync_flags(void) { return yow_get_saved_sync_flags(); }
 void sim_reset_keep_nv(void) {
     v101_init_state_if_needed();
@@ -603,6 +608,8 @@ def compile_host_sim(defines=()):
     if "-DYOW_PRESENCE_V111" in defines:
         for name in ("stay_ref", "stay_lie", "idle_ref", "partial"):
             getattr(lib, f"sim_get_{name}").restype = ctypes.c_uint16
+    if "-DYOW_V130" in defines:
+        lib.sim_get_side.restype = ctypes.c_uint8
     lib.sim_get_saved_sync_flags.restype = ctypes.c_uint32
     lib.sim_siphash24.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32]
     lib.sim_siphash24.restype = ctypes.c_uint64
@@ -715,7 +722,7 @@ class TestWsm02V101(unittest.TestCase):
         dump2 = struct.unpack_from("<I", self.image, C.app_offset(C.YOW_DUMP_LOW2_VA))[0]
         reserve = C.YOW_STATE_RESERVE
         if self.VARIANT in C.V112:
-            reserve = C.STATE_RESERVE_V119 if self.VARIANT in C.V119 else C.STATE_RESERVE_V115 if self.VARIANT in C.V115 else C.STATE_RESERVE_V112
+            reserve = C.STATE_RESERVE_V130 if self.VARIANT in C.V130 else C.STATE_RESERVE_V119 if self.VARIANT in C.V119 else C.STATE_RESERVE_V115 if self.VARIANT in C.V115 else C.STATE_RESERVE_V112
         slot_end = C.YOW_STATE_ADDR + reserve
         self.assertEqual(ebss, slot_end - 4)
         self.assertEqual(heap_start, slot_end)

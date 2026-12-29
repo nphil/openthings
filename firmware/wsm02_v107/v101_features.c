@@ -199,6 +199,9 @@ extern uint8_t yow_v111_stay_tick(int32_t p_dc, int16_t p_forest);
 #ifdef YOW_V125
 extern uint8_t yow_v125_partner(const uint8_t *cb, int32_t p_dc);
 #endif
+#ifdef YOW_V130
+extern int yow_v130_presence(void *aura_ctx);
+#endif
 #if defined(YOW_V124) && !defined(YOW_V125)
 #define V124_HOOK_FILE
 #include "presence_v111.h"
@@ -593,10 +596,14 @@ V101_FN int yow_presence_hook(
 }
 
 V101_FN int yow_presence_get(void *aura_ctx) {
+#ifdef YOW_V130
+    return yow_v130_presence(aura_ctx); /* presence_v111.h, in a hole: there is no room here */
+#else
     if (YOW_STATE->magic != Y101_MAGIC) {
         return CALL_PRESENCE_GET(aura_ctx);
     }
     return (int)YOW_STATE->fast_in_bed;
+#endif
 }
 
 V101_FN int yow_wifim_request(uint32_t sync_flags) {

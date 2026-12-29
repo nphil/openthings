@@ -5,9 +5,10 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122, "123": 123, "124": 124, "125": 125, "126": 126, "127": 127, "128": 128, "129": 129}
+VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122, "123": 123, "124": 124, "125": 125, "126": 126, "127": 127, "128": 128, "129": 129, "130": 130}
 V129 = ("129",)  # 128 with snoring clips four times as long, at an eighth of the microphone rate (clip.c, YOW_V129)
-V128 = ("128", *V129)  # 127 that does not take the air left in an empty mat for a sleeper (presence_v111.h, YOW_V128)
+V130 = ("130",)  # 128 (without 129's clips) that asks whether the other side is occupied (presence_v111.h, YOW_V130)
+V128 = ("128", *V129, *V130)  # 127 that does not take the air left in an empty mat for a sleeper (presence_v111.h, YOW_V128)
 V127 = ("127", *V128)  # 126 whose hour without a clear heartbeat really ends a stay (presence_v111.h, YOW_V127)
 V126 = ("126", *V127)  # 125 whose own pump never counts as a person (pump_v126.h, YOW_V126)
 V125 = ("125", *V126)  # 124 plus the two presence signals a calibration needs in the live frame (YOW_V125)
@@ -175,13 +176,21 @@ HOLE_COMMANDS_V125 = HOLE_COMMANDS_V119 + (
     ("console_f", 0x4324, 0x25805),
 )
 
+# 130 needs about 200 B more: the console's `push_button` test (shell_closure.py --check 23e4c:2403c lists only the entry).
+HOLES_V130 = HOLES_V125 + (
+    ("console_g", 0x23E4C, 0x2403C, "423a20980e08f8ed2d9e1f7c17a1b3aeb08e52903c3fa8534f1e052e8d8f0694"),
+)
+HOLE_COMMANDS_V130 = HOLE_COMMANDS_V125 + (
+    ("console_g", 0x430C, 0x23EB9),
+)
+
 
 def holes_for(variant):
-    return HOLES_V125 if variant in V125 else HOLES_V119 if variant in V119 else HOLES_V115 if variant in V115 else HOLES
+    return HOLES_V130 if variant in V130 else HOLES_V125 if variant in V125 else HOLES_V119 if variant in V119 else HOLES_V115 if variant in V115 else HOLES
 
 
 def hole_commands_for(variant):
-    return HOLE_COMMANDS_V125 if variant in V125 else HOLE_COMMANDS_V119 if variant in V119 else HOLE_COMMANDS_V115 if variant in V115 else HOLE_COMMANDS
+    return HOLE_COMMANDS_V130 if variant in V130 else HOLE_COMMANDS_V125 if variant in V125 else HOLE_COMMANDS_V119 if variant in V119 else HOLE_COMMANDS_V115 if variant in V115 else HOLE_COMMANDS
 
 
 STUB_BYTES = bytes.fromhex("00207047")  # movs r0,#0 ; bx lr  (handler stub: does nothing, returns 0)
@@ -194,6 +203,7 @@ PRESENCE_V111 = ("111", "112", "113", "114", *V115)  # weight-based presence exi
 PRESENCE_V111_SYMBOLS = ("yow_v111_idle_track", "yow_v111_alive", "yow_v111_stay_begin", "yow_v111_stay_tick", "yow_v111_stay_end", "yow_v111_no_pulse")
 V124_HOOK_FILE = ("yow_v111_stay_end", "yow_v111_no_pulse")  # 124 compiles these with the presence hook, not into a hole; 125 has room there again
 # 125: the calibrated partner rule (presence_v111.h) and the calibration record (calib_nv.h), both linked into holes
+V130_SYMBOLS = ("yow_v130_presence",)  # 130: yow_presence_get with the question to the hub
 V125_SYMBOLS = ("yow_v125_partner", "v104_nv_load_if_needed", "v104_apply_pending_key", "v104_nv_flush_if_dirty")
 CLIP_SHIFTS = {"109": 8, "110": 5, **dict.fromkeys(PRESENCE_V111, 5)}  # right shift before ADPCM
 
@@ -204,6 +214,7 @@ STATE_RESERVE_V112 = 0xD8  # the 112 state slot holds the staged re-key (see yow
 V121_SYMBOLS = ("yow_radio_nap",)  # 121: radio power save (admin_v112.h), called from yow_wifim_cleanup
 V115_SYMBOLS = ("yow_v115_cleanup",)  # 115: the staged Wi-Fi change (admin_v112.h), called from yow_wifim_cleanup
 STATE_RESERVE_V115 = 0x14C  # the 115 slot also holds the staged Wi-Fi change
+STATE_RESERVE_V130 = 0x160  # 130 adds side_light (4 bytes)
 STATE_RESERVE_V119 = 0x15C  # 119 adds the carried-over header line, its connection and the pending trial outcome (16 bytes)
 
 PATCHES = {
@@ -236,7 +247,7 @@ def patches_for(variant):
     """PATCHES with the four state-slot words sized for this variant (112 has a larger slot)."""
     patches = dict(PATCHES)
     if variant in V112:
-        end = YOW_STATE_ADDR + (STATE_RESERVE_V119 if variant in V119 else STATE_RESERVE_V115 if variant in V115 else STATE_RESERVE_V112)
+        end = YOW_STATE_ADDR + (STATE_RESERVE_V130 if variant in V130 else STATE_RESERVE_V119 if variant in V119 else STATE_RESERVE_V115 if variant in V115 else STATE_RESERVE_V112)
         word = lambda value: value.to_bytes(4, "little").hex()
         patches[YOW_EBSS_PTR_VA] = (PATCHES[YOW_EBSS_PTR_VA][0], word(end - 4))
         patches[YOW_HEAP_DESC_VA] = (PATCHES[YOW_HEAP_DESC_VA][0], word(end) + word(0x20000000 - end))

@@ -8,14 +8,6 @@
 
 #include "yow_state.h"
 
-#ifdef HOST_TEST
-#define NV_IRQ_OFF(was) ((was) = 0u)
-#define NV_IRQ_BACK(was) ((void)(was))
-#else
-#define NV_IRQ_OFF(was) __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(was)::"memory")
-#define NV_IRQ_BACK(was) __asm__ volatile("msr primask, %0" ::"r"(was) : "memory")
-#endif
-
 #ifndef CALIB_NV_EXTERNAL
 NV_FN uint32_t v104_fnv32(const void *data, uint32_t len) {
     const uint8_t *p = (const uint8_t *)data;

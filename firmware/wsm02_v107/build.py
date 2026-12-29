@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 firmware variants 106 through 129 from stock v6201."""
+"""Build WSM02 firmware variants 106 through 130 from stock v6201."""
 
 import argparse
 import hashlib
@@ -214,7 +214,9 @@ def build(source, variant="109"):
     "128": 127 where a little weight without a heartbeat holds a stay for 3 minutes, not an hour (YOW_V128): after a
     night the empty mat can keep some mmHg of air;
     "129": 128 whose snoring clips are recorded at an eighth of the microphone rate instead of half (clip.c,
-    YOW_V129): the same memory holds about 16 s, several breaths, and the hiss above the snoring is averaged away.
+    YOW_V129): the same memory holds about 16 s, several breaths, and the hiss above the snoring is averaged away;
+    "130": 128 (its clips, not 129's) that asks the hub whether the other side of the bed is occupied when little weight
+    is left on the mat (presence_v111.h, YOW_V130), so that a partner's faint heartbeat no longer hides getting up.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -260,6 +262,8 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V128")
             if variant in C.V129:
                 v112.append("-DYOW_V129")
+            if variant in C.V130:
+                v112.append("-DYOW_V130")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [
@@ -273,6 +277,8 @@ def build(source, variant="109"):
             names += tuple(n for n in C.PRESENCE_V111_SYMBOLS if variant != "124" or n not in C.V124_HOOK_FILE)
             if variant in C.V125:
                 names += C.V125_SYMBOLS
+            if variant in C.V130:
+                names += C.V130_SYMBOLS
         if v112:
             names += C.V112_SYMBOLS
             if variant in C.V115:

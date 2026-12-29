@@ -37,6 +37,15 @@
  * over. More weight than that keeps 127's hour. The top 4 bits of partial_hi count the silence: 8 ticks to V111_ASLEEP_BLOCK
  * as before, then a step every 32 ticks of the hour's count. The hour is one now, not 30 minutes.
  *
+ * 130 (YOW_V130): someone who gets up beside a partner is seen (bug B36). The limits of 125 name the partner only when
+ * their heartbeat is strong for how little the mat moves; a faint one that comes and goes held the stay of an empty mat.
+ * In what a mat feels, someone on its edge and nobody next to a partner look the same, so the mat asks: with less than
+ * cal_weight on it for 10 s it sends event 78 and syncs. The hub answers "beside" at once or never, and only while the
+ * other mat has said in this stay that someone is in bed and has not asked itself. For 41 s after that answer a score up
+ * to V130_SCORE is the partner's and the usual count of quiet ticks ends the stay. A clearer heartbeat, the weight coming
+ * back, no answer or no limits (a mat on its own never has any) leave 128's rules alone. What this cannot tell apart:
+ * someone on the edge under cal_weight with a faint heartbeat while the partner is in bed is taken for gone.
+ *
  * State (see yow_state.h): in bed partial_cnt/partial_hi (tick count), stay_ref, stay_lie; out of bed
  * idle_ref and idle_hold (ticks the empty level has looked different). */
 #ifndef PRESENCE_V111_H
@@ -290,9 +299,83 @@ V111_FN uint8_t yow_v125_partner(const uint8_t *cb, int32_t p_dc) {
     if (st->stay_ref == 0u || p_dc - (int32_t)st->stay_ref >= (int32_t)st->cal_weight * V125_WEIGHT_UNIT) {
         return 0;
     }
+#ifdef YOW_V130
+    if ((uint8_t)(st->side_light - V130_YES) < V130_DONE - V130_YES && *(const int16_t *)(cb + 0x306) <= V130_SCORE) {
+        return 1;
+    }
+#endif
     uint32_t hr_peak = *(const uint32_t *)(cb + 0x2c0);
     uint32_t movement = *(const uint32_t *)(cb + 0x2e0);
     return (hr_peak != 0u && hr_peak * 16u >= movement * st->cal_ratio) ? 1u : 0u;
+}
+#endif
+#ifdef YOW_V130
+static inline void v130_ask(void) {
+    uint32_t ev[6] = {0};
+    uint8_t *b = (uint8_t *)ev;
+    uint32_t now = CALL_EPOCH();
+    ev[0] = now; /* the hub answers only a question that is new */
+    ev[1] = CALL_USER_ID();
+    b[8] = V130_EVENT_LIGHT;
+    now += 0xB4u;
+    b[13] = (uint8_t)now;
+    b[14] = (uint8_t)(now >> 8);
+    b[15] = (uint8_t)(now >> 16);
+    b[16] = (uint8_t)(now >> 24);
+    CALL_EVENT_POST(b);
+    CALL_SYNC_PUSH(5u, CALL_SYNC_TICK(), 0xFFFFFFFFu);
+}
+
+static inline void v130_side(volatile yow_state_t *st) {
+    uint8_t n = st->side_light;
+    if (st->fast_in_bed == 0u || v125_ready(st) == 0u || st->stay_ref == 0u) {
+        n = 0; /* out of bed, or a mat without limits: one on its own never asks */
+        st->side_back = 0;
+    } else if (st->snap_p_dc - (int32_t)st->stay_ref >= (int32_t)st->cal_weight * V125_WEIGHT_UNIT) {
+        if (n < V130_ASK) {
+            n = 0;
+        } else {
+            n = V130_DONE; /* the weight is back: an answer ends at once */
+            if (++st->side_back == V130_BACK) {
+                n = 0;
+                st->side_back = 0;
+            }
+        }
+    } else {
+        st->side_back = 0;
+        if (n == V130_ASK || n == V130_DONE) {
+            return; /* only an answer moves the first on (yow_clip_cmd), only the weight the second */
+        }
+        n++;
+        if (n == V130_ASK) {
+            st->side_light = n;
+            v130_ask();
+            return;
+        }
+    }
+    st->side_light = n;
+}
+
+/* X-Yow-Cmd "beside", in the sync task. An answer nobody waits for any more says nothing, and the processing task may not
+ * take the question back between the look and the store. */
+V111_FN void yow_v130_answer(void) {
+    uint32_t was;
+    NV_IRQ_OFF(was);
+    if (YOW_STATE->side_light == V130_ASK) {
+        YOW_STATE->side_light = V130_YES;
+    }
+    NV_IRQ_BACK(was);
+}
+
+/* The body of yow_presence_get: stock asks here who is in bed, right before it posts its own in-bed and out-of-bed events
+ * from the same task. */
+V111_FN int yow_v130_presence(void *aura_ctx) {
+    volatile yow_state_t *const st = YOW_STATE;
+    if (st->magic != Y101_MAGIC) {
+        return CALL_PRESENCE_GET(aura_ctx);
+    }
+    v130_side(st);
+    return (int)st->fast_in_bed;
 }
 #endif
 #endif /* V124_HOOK_FILE */

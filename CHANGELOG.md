@@ -14,7 +14,12 @@
 - **Limb movements are counted for the person who moved.** The mat's own counter also reacts to breathing and heartbeats, and a movement carries over to the partner's mat: with one sleeper in bed, the empty side counted just as many. Now a movement counts only when it stands out from how that sleeper lies still, and not when the partner's side moved more than twice as much, because then it was the partner. Expect far lower numbers, for example 9 to 17 an hour instead of 50. Stored nights are counted again.
 
 ### Fixed
+- A mat that no longer shares its bed with another one gets its partner limits switched off.
 - **No more "Falling asleep" right after lying down again.** The mat restarts its sleep detection whenever someone lies down and says "asleep" for the first minutes. That was ignored only after a bed entry the mat had reported; after a short trip it had missed, the message counted. Now "asleep" from the first 4 minutes shows only if it still stands afterwards, so a quick return to sleep is no longer lost either, and a message the mat itself is 90 % or more sure against counts as awake.
+
+### Firmware
+- **Test build `130`: getting up beside a partner is seen.** On a shared bed the mat could go on saying "in bed" after its sleeper got up, because the partner's faint heartbeat reached it through the mattress. Now a mat with little weight left asks the hub whether the other side is occupied, and only after a yes from the other mat does that heartbeat no longer count. It needs both mats on `130` and settings learned from the nights or a calibration. A mat on its own never asks and decides exactly as before. Known limit: someone on the very edge of the mat with a faint heartbeat, beside a partner in bed, can be taken for gone.
+- `130` takes 496 bytes from a vendor test command that only works with a developer cable. About 21 KB more of such code was found for later builds.
 
 ## 0.13.5
 

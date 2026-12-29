@@ -57,8 +57,10 @@ from .const import (
     DEFAULT_UI_SETTINGS,
     DOMAIN,
     EVENT_ASLEEP,
+    ASKS_OTHER_SIDE_MIN_FIRMWARE,
     EVENT_AWAKE,
     EVENT_IN_BED,
+    EVENT_LIGHT,
     EVENT_OUT_OF_BED,
     HA_STORAGE_MIRROR_NIGHTS,
     LEGACY_STORAGE_KEYS,
@@ -76,6 +78,8 @@ from .const import (
     SESSION_REVOKED_LIMIT,
     SESSIONS_PER_MAT,
     SIGNAL_DEVICE_NEW,
+    SIDE_QUESTION_S,
+    SIDE_WITNESS_S,
     SLEEP_PUSH_MIN_FIRMWARE,
     SIGNAL_DEVICE_UPDATE,
     EDGE_HOLD_MIN_FIRMWARE,
@@ -305,6 +309,10 @@ class OpenThingsDevice:
     # Mat's own numbers on recent asleep/awake pushes (firmware 106+), oldest first;
     # stored so a Home Assistant restart does not lose them.
     sleep_push_evidence: list[dict[str, Any]] = field(default_factory=list)
+    # Firmware 130+: may this mat vouch for a sleeper on its side? True from its own "in bed" on, False for the rest of
+    # the stay once it has asked about little weight itself, None for unknown. Not stored: after a restart of Home
+    # Assistant nobody vouches until the next time someone gets in. (word, time of the event it rests on)
+    side_word: tuple[bool | None, int] = (None, 0)
 
     def to_storage_dict(self, max_nights: int | None = None) -> dict[str, Any]:
         return {
@@ -649,6 +657,7 @@ class OpenThingsHub:
         self._archive_task: asyncio.Task[None] | None = None
         # Set when the hub shuts down: from then on nothing schedules a later save, the one
         # final save in async_stop covers everything that reached the hub before it.
+        self._created = time.time()
         self._stopping = False
         self._archive_status: dict[str, Any] = {}
         self._archive_store: RedundantSleepStore | None = (
@@ -866,6 +875,34 @@ class OpenThingsHub:
         if len(partners) != 1:
             return None
         return partners[0]
+
+    def _note_side(self, dev: OpenThingsDevice, ev_type: int, epoch: int) -> None:
+        """What this event says about vouching for a sleeper (`side_word`); an older event than the last says nothing."""
+        word, since = dev.side_word
+        if epoch < max(since, int(self._created)) or (epoch == since and word is False):
+            return  # nor does a copy from before this start: what the mat said after it may be forgotten
+        dev.side_word = ({EVENT_IN_BED: True, EVENT_LIGHT: False}.get(ev_type), epoch)
+
+    def _other_side_occupied(self, dev: OpenThingsDevice, asked: int) -> bool:
+        """The answer to a mat that asks (firmware 130+): is someone firmly in bed on the other side?
+
+        Only what the other mat itself has said in this stay counts, and only while it has not asked the same: two
+        sleepers at their edges must never call each other away. In every doubt the answer is no, and the mat decides
+        by its own signals as before.
+        """
+        other, now = self.get_partner_device(dev.mac), time.time()
+        if other is None or abs(now - asked) > SIDE_QUESTION_S:
+            return False
+        limits = other.calibration_profile
+        return (
+            firmware_at_least(other.firmware_version, ASKS_OTHER_SIDE_MIN_FIRMWARE)
+            # a mat without limits in force could not ask itself, so its silence would mean nothing
+            and all(limits.get(k) for k in ("cal_enabled", "partner_ratio", "partner_weight_mmhg"))
+            and not limits.get("pending_off")
+            and other.side_word[0] is True
+            and other.engine.mat_in_bed is True
+            and now - other.last_seen <= SIDE_WITNESS_S
+        )
 
     def get_sleep_snapshot(self, mac: str) -> dict[str, Any]:
         """Current sleep snapshot; during a calibration the presence keys keep their old values."""
@@ -3418,6 +3455,8 @@ class OpenThingsHub:
         if ev_type is not None:
             if ev_type in (EVENT_ASLEEP, EVENT_AWAKE):
                 evidence = parse_sleep_push_evidence(params.get("data"))
+            if ev_type in (EVENT_IN_BED, EVENT_OUT_OF_BED, EVENT_LIGHT):
+                self._note_side(dev, ev_type, epoch)
             self._tick_sleep(dev)
             dev.engine.ingest_event(ev_type, epoch, evidence.get("still_awake_pct"))
             self._tick_sleep(dev)
@@ -3437,6 +3476,7 @@ class OpenThingsHub:
             EVENT_OUT_OF_BED: "out_of_bed",
             EVENT_ASLEEP: "asleep",
             EVENT_AWAKE: "awake",
+            EVENT_LIGHT: "little_weight",
         }.get(ev_type, "telemetry")
         self._touch_device(dev, request, t0)
         _LOGGER.info(
@@ -3452,9 +3492,12 @@ class OpenThingsHub:
         self._notify_device_and_partner(dev.mac)
         self._schedule_save()
         nudge = self._session_nudge_status(dev)
+        headers = self._cmd_headers(dev, request) or {}
+        if ev_type == EVENT_LIGHT and getattr(request, "secure", False) and self._other_side_occupied(dev, epoch):
+            headers.setdefault("X-Yow-Cmd", "beside")  # in this reply or never
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {}},
-            extra_headers=self._cmd_headers(dev, request),
+            extra_headers=headers or None,
         )
 
     async def _run_blocking(self, fn: Callable[..., Any], *args: Any) -> Any:
