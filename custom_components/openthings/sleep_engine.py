@@ -1666,11 +1666,11 @@ class SleepEngine:
         if ts < self.push_ts or ts <= self.live_cutoff or not self.in_bed or self._ignored(ts):
             return
         asleep = bool(asleep)
-        if asleep and (
-            ts < self._lay_down_ts() + BED_ENTRY_SETTLE_S or (still_awake_pct or 0) >= STILL_AWAKE_MAX_PCT
-        ):
-            # Whenever someone lies down the mat restarts its sleep detection and says "asleep" until
-            # it has looked at them; it takes that back 1 to 3 minutes later.
+        # Whenever someone lies down the mat restarts its sleep detection and says "asleep" until
+        # it has looked at them; it takes that back 1 to 3 minutes later.
+        if asleep and (still_awake_pct or 0) >= STILL_AWAKE_MAX_PCT:
+            asleep = False  # by its own certainty the message says the opposite
+        if asleep and ts < self._lay_down_ts() + BED_ENTRY_SETTLE_S:
             return
         if asleep and self.partner_signal:
             # The mat is reading the partner, so this is the partner's sleep.
@@ -1699,7 +1699,7 @@ class SleepEngine:
         )
         if s.stage == 15 or (s.t <= self.push_ts and not corrected) or s.t < self.last_presence_ts - 60 or s.t <= self.live_cutoff:
             return False
-        if s.t < self._lay_down_ts() + BED_ENTRY_SETTLE_S:
+        if s.t < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
             # Rows of an earlier stay, or of the settling minutes of this one (the mat
             # pushes a false "asleep" for the minute of every bed entry): no evidence.
             return False
@@ -1714,6 +1714,8 @@ class SleepEngine:
             # The half-hourly live row has no still_awake; a sleep stage alone means
             # asleep (5,386 of 5,386 stored CSV minutes). An awake stage alone proves
             # nothing: it also occurs for 6-12 min runs with the flag still asleep.
+            if s.t < self._lay_down_ts() + BED_ENTRY_SETTLE_S:
+                return False
             new_state = True
         elif s.stage == 0 and self.push_asleep is True and (since := self._long_awake_since(night, s.t)):
             # Most mornings the mat never takes its asleep push back, although its own
@@ -2826,6 +2828,7 @@ class SleepEngine:
             ids = ids[-max_nights:]
         return {
             "in_bed": self.in_bed,
+            "bed_entry_ts": self.bed_entry_ts if self.in_bed else 0,
             "last_presence_ts": self.last_presence_ts,
             "user_id": self.user_id,
             "last_idle_press": self.last_idle_press,

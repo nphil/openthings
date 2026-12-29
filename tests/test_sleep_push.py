@@ -98,6 +98,32 @@ def test_lying_down_again_after_a_missed_trip_starts_a_new_settle_time() -> None
     assert eng.current_snapshot()["likely_asleep"] is True
 
 
+def test_a_message_the_mat_doubts_counts_as_awake_so_older_rows_cannot_bring_sleep_back() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0 + 60, 99.4)
+    _add_sample(eng, T0 + 60, 1, None)
+    eng.tick(T0 + 90)
+    assert eng.current_snapshot()["likely_asleep"] is False
+    # It also ends a sleep shown until then: whoever just lay down again is awake.
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0, 40.0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    eng.ingest_event(EVENT_ASLEEP, T0 + 4000, 99.8)
+    eng.tick(T0 + 4000 + AWAKE_CONFIRM_S)
+    assert eng.current_snapshot()["asleep"] is False
+
+
+def test_awake_evidence_right_after_a_missed_trip_still_ends_the_sleep() -> None:
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0)
+    eng.tick(T0 + ASLEEP_CONFIRM_S)
+    for i in range(3):
+        _add_sample(eng, T0 + 1200 + 60 * i, 15, None)
+    _add_sample(eng, T0 + 1380, 0, 1)  # the 6-hourly rows say "still awake" in so many words
+    eng.tick(T0 + 1400)
+    assert eng.current_snapshot()["likely_asleep"] is False
+
+
 def test_short_false_start_never_confirms() -> None:
     eng = _in_bed()
     eng.ingest_event(EVENT_ASLEEP, T0 + 60)

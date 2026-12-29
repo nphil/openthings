@@ -28,6 +28,7 @@ jobs:
   verify:
     name: Verify tests, audits, and Hassfest
     uses: ./.github/workflows/ci.yml
+    secrets: inherit
     with:
       run_hacs: false
 

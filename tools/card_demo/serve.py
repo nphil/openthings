@@ -1052,16 +1052,16 @@ async def _answer(
 
 
 def make_app(hub: OpenThingsHub) -> web.Application:
-    running: dict[str, OpenThingsHub] = {}
+    running: dict[str, tuple[float, OpenThingsHub]] = {}  # rebuilt every 10 minutes: such a night is about "now"
 
     async def ws(request: web.Request) -> web.Response:
         q = request.query
         night = q.get("night", "")
-        if night and night not in running:
-            running[night] = build_hub(14, slept=RUNNING_SLEPT_MIN[night])
+        if night and time.monotonic() - running.get(night, (-1e9, hub))[0] > 600:
+            running[night] = (time.monotonic(), build_hub(14, slept=RUNNING_SLEPT_MIN[night]))
         return web.json_response(
             await _answer(
-                running.get(night, hub), await request.json(), q.get("scenario", ""), q.get("report", ""),
+                running[night][1] if night else hub, await request.json(), q.get("scenario", ""), q.get("report", ""),
                 q.get("wifi", ""), q.get("mats", ""), q.get("step", ""), q.get("bed", ""), float(q.get("speed", 8)),
                 q.get("clips", "") == "1", bool(night),
             )

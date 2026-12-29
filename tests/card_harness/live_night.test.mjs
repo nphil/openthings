@@ -26,6 +26,7 @@ test("a night without any sleep yet has no score, no verdict and no empty stage 
   const html = liveCard();
   assert.match(html, /Not asleep yet/);
   assert.match(html, /In bed since [^<]+ · 45m/);
+  assert.match(liveCard({ snap: { bed_entry_ts: now() - 5 * 60 } }), /In bed since [^<]+ · 5m/); // back from a break
   assert.match(html, /Your score comes after 3 hours of sleep/);
   assert.doesNotMatch(html, /Rest Needed|ot-tier-badge|ot-stage-grid|ot-pillars-box/);
 });

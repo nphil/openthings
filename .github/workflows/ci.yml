@@ -44,9 +44,12 @@ jobs:
           node --check custom_components/openthings/www/openthings-sleep-card.js
           node --check custom_components/openthings/www/openthings-support-report.js
       - name: Repository hygiene, parity, and zip-release audit
+        env:
+          PRIVATE_WORDS: ${{ secrets.PRIVATE_WORDS }}
         run: |
           python - <<'PY'
           import json
+          import os
           import pathlib
           import re
           import tempfile
@@ -61,9 +64,14 @@ jobs:
           forbidden = [
               (re.compile(r"/data/" + r"home/|/mnt/" + r"data/"), "local machine path"),
               (re.compile(r"192\.168\.\d+\.\d+"), "personal LAN IP"),
+              (re.compile(r"(?i)\b00:24:e4:(?!00:00:|aa:)[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}\b"), "mat hardware address"),
+              (re.compile(r"\b20(?:2[6-9]|[3-9]\d)-[01]\d-[0-3]\d"), "date of a field note (real nights stay private, see AGENTS.md)"),
           ]
+          private = os.environ.get("PRIVATE_WORDS", "")  # a repository secret; empty on forks
+          if private:
+              forbidden.append((re.compile(private, re.I), "private word"))
           skip_dirs = {".git", "__pycache__", ".pytest_cache"}
-          text_suffixes = {".py", ".js", ".json", ".yaml", ".yml", ".md", ".toml"}
+          text_suffixes = {".py", ".js", ".mjs", ".c", ".h", ".html", ".json", ".yaml", ".yml", ".md", ".toml"}
           for path in root.rglob("*"):
               if any(part in skip_dirs for part in path.parts) or not path.is_file():
                   continue

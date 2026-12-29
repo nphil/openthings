@@ -2935,7 +2935,7 @@ export class OpenThingsSleepCard extends HTMLElement {
     let noSleepYet = "";
     if (triggerMeta.isLive && !(totalSleepMin >= 1)) {
       const live = liveSleepState(snap);
-      const inBedSince = Number(activeNight.start_ts);
+      const inBedSince = Number(snap.bed_entry_ts || activeNight.start_ts);
       const [title, line] =
         live?.key === "asleep"
           ? ["Asleep", `${live.label.replace("Asleep since", "Since")} · the details take up to 30 min`]
