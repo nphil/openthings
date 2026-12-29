@@ -7,7 +7,12 @@
 - **Link a watch or other sensors to a mat** (Settings > Devices & services > OpenThings > Configure > Link a watch or other sensors). Optional, for each mat. After a night, minutes in which the mat's heart rate is far from the watch's are corrected (a mat can miss heartbeats and read half the rate), and minutes in which the sleeper was certainly awake, such as a phone in use, no longer count as sleep. With LibreWatch, picking its heart rate sensor is enough. The mat's own data stays untouched: without the watch the night is what it was. Sleep stages of a watch are not used.
 
 ### Changed
+- **Before there is sleep to judge, the card says so.** A night that has just begun showed a score of 24 and "Rest Needed" with nobody asleep yet, because parts of the score, such as few interruptions, are full before the first minute of sleep. Now there is no Sleep Score or Recovery (card and sensors) until a running night holds 3 hours of sleep, and none for a finished night with less than 20 minutes. The card says "Not asleep yet" with the time in bed, then "Asleep" and the sleep so far; a verdict like "Good" comes once you are up.
+- **Both sleepers' tiles show the same lines**: pulse and breathing (or "Waiting for pulse") and the pressure. Until now the pressure showed only while a mat had no pulse. On a narrow phone "Asleep since" no longer pushes the name out of the tile.
 - **Limb movements are counted for the person who moved.** The mat's own counter also reacts to breathing and heartbeats, and a movement carries over to the partner's mat: with one sleeper in bed, the empty side counted just as many. Now a movement counts only when it stands out from how that sleeper lies still, and not when the partner's side moved more than twice as much, because then it was the partner. Expect far lower numbers, for example 9 to 17 an hour instead of 50. Stored nights are counted again.
+
+### Fixed
+- **No more "Falling asleep" right after lying down again.** The mat restarts its sleep detection whenever someone lies down and says "asleep" for the first minutes. That was ignored only after a bed entry the mat had reported; after a short trip it had missed, the message counted. Now it is also ignored within 2 minutes of an empty minute, and whenever the mat itself is 90 % or more sure of the opposite.
 
 ## 0.13.5
 

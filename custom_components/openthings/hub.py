@@ -3427,12 +3427,13 @@ class OpenThingsHub:
         epoch = clamp_event_epoch(_opt_int(params.get("epoch")) or int(time.time()))
         evidence: dict[str, Any] = {}
         if ev_type is not None:
+            if ev_type in (EVENT_ASLEEP, EVENT_AWAKE):
+                evidence = parse_sleep_push_evidence(params.get("data"))
             self._tick_sleep(dev)
-            dev.engine.ingest_event(ev_type, epoch)
+            dev.engine.ingest_event(ev_type, epoch, evidence.get("still_awake_pct"))
             self._tick_sleep(dev)
             self.bed_calibration.after_upload(dev.mac)
             if ev_type in (EVENT_ASLEEP, EVENT_AWAKE):
-                evidence = parse_sleep_push_evidence(params.get("data"))
                 if evidence:
                     dev.sleep_push_evidence.append(
                         {

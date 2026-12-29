@@ -62,6 +62,8 @@ URL parameters, all optional and combinable:
     bed=single            a bed with one mat (one sleeper)
     clips=1               six snoring clips in the first sleeper's last night, minutes apart, all with one made-up sound
                           (with chart=snoring)
+    night=new|early|late  both sleepers are in bed right now: awake for 40 minutes and nobody asleep yet
+                          (the second one without a pulse at the moment), then 80 minutes or 4 hours of sleep
     chart=<name>          the chart tab to open: hr, rr, hrv or snoring
     report=fail|slow      "Copy report for GitHub" answers with an error, or after 3 seconds
     mats=quiet            the first mat went quiet 3 hours ago, the second has never checked in
@@ -116,7 +118,13 @@ from custom_components.openthings.ble_ota import (  # noqa: E402
     BleChannelNotFoundError,
     BleStepTimeoutError,
 )
-from custom_components.openthings.const import BED_SIDE_LEFT, BED_SIDE_RIGHT, MODEL_WSM02  # noqa: E402
+from custom_components.openthings.const import (  # noqa: E402
+    BED_SIDE_LEFT,
+    BED_SIDE_RIGHT,
+    EVENT_ASLEEP,
+    EVENT_IN_BED,
+    MODEL_WSM02,
+)
 from custom_components.openthings.firmware_images import FirmwareBuildError  # noqa: E402
 from custom_components.openthings.hub import OpenThingsHub  # noqa: E402
 from custom_components.openthings.onboarding import classify_onboarding_error  # noqa: E402
@@ -153,6 +161,14 @@ SLEEPERS = (
 AREAS = [{"id": "bedroom", "name": "Bedroom"}, {"id": "guest_room", "name": "Guest Room"}]
 
 
+RUNNING_AWAKE_MIN = 40
+RUNNING_SLEPT_MIN = {"new": 0, "early": 80, "late": 240}
+
+
+def _running_start(slept: int) -> int:
+    return int(time.time()) // 60 * 60 - 60 * (RUNNING_AWAKE_MIN + slept)
+
+
 def _stage_plan(rng: random.Random) -> tuple[list[int], int]:
     """One night as a list of per-minute stages, and the minutes it took to fall asleep."""
     latency = rng.randint(7, 38)
@@ -167,15 +183,19 @@ def _stage_plan(rng: random.Random) -> tuple[list[int], int]:
     return stages, latency
 
 
-def _night_csv(rng: random.Random, evening: dt.datetime, who: dict[str, Any]) -> str:
+def _night_csv(rng: random.Random, evening: dt.datetime, who: dict[str, Any], slept: int | None = None) -> str:
+    """One night's rows; with ``slept`` a night that still runs, with this many minutes of sleep so far."""
     hour, minute = who["bedtime"]
     start = evening + dt.timedelta(hours=hour, minutes=minute + rng.randint(-25, 25))
     t0 = int(start.timestamp()) // 60 * 60
     stages, latency = _stage_plan(rng)
+    if slept is not None:
+        stages, latency = [AWAKE] * RUNNING_AWAKE_MIN + stages[latency:][:slept], RUNNING_AWAKE_MIN
+        t0 = _running_start(slept)
     total = len(stages)
 
     snoring: set[int] = set()
-    if who["snores"]:
+    if who["snores"] and slept is None:
         for _ in range(rng.randint(1, 3)):
             at = rng.randint(latency + 20, total - 40)
             snoring.update(i for i in range(at, at + rng.randint(6, 14)) if stages[i] in (LIGHT, REM))
@@ -199,6 +219,8 @@ def _night_csv(rng: random.Random, evening: dt.datetime, who: dict[str, Any]) ->
             mvt = rng.randint(28, 60) if woke else rng.randint(8, 20)
         else:
             mvt = rng.randint(2, 8)
+        if slept == 0 and who is SLEEPERS[1] and i >= total - 2:
+            hr = rr = 0
         snore = 1 if i in snoring else 0
         mic = rng.randint(1900, 2600) if snore else rng.randint(340, 520)
         rows.append([
@@ -209,7 +231,8 @@ def _night_csv(rng: random.Random, evening: dt.datetime, who: dict[str, Any]) ->
             rmssd + 12 + rng.randint(-3, 3), rmssd, rng.randint(0, 3), mvt, 80,
         ])
     end = t0 + 60 * total
-    rows += [empty_row(end + 60 * k) for k in (0, 1, 2)]
+    if slept is None:
+        rows += [empty_row(end + 60 * k) for k in (0, 1, 2)]
     return "\n".join([CSV_HEADER, *(",".join(str(c) for c in row) for row in rows)])
 
 
@@ -218,7 +241,7 @@ os.environ["TZ"] = "UTC"
 time.tzset()
 
 
-def build_hub(nights: int, seed: int = 32) -> OpenThingsHub:
+def build_hub(nights: int, seed: int = 32, slept: int | None = None) -> OpenThingsHub:
     hub = OpenThingsHub(
         None,
         lan_host="127.0.0.1",
@@ -236,7 +259,7 @@ def build_hub(nights: int, seed: int = 32) -> OpenThingsHub:
     )
     rng = random.Random(seed)
     today = dt.datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    for back in range(nights, 0, -1):
+    for back in range(nights, 0 if slept is None else 1, -1):
         for who in SLEEPERS:
             hub.devices[who["mac"]].engine.ingest_maint_csv(_night_csv(rng, today - dt.timedelta(days=back), who))
     now = time.time()
@@ -251,6 +274,13 @@ def build_hub(nights: int, seed: int = 32) -> OpenThingsHub:
         dev.last_sync_latency_ms = 0.3
         dev.session_count = 40 + n
         hub._tick_sleep(dev)
+        if slept is not None:
+            start = _running_start(slept)
+            dev.engine.ingest_event(EVENT_IN_BED, start)
+            dev.engine.ingest_maint_csv(_night_csv(rng, today, who, slept))
+            if slept:
+                dev.engine.ingest_event(EVENT_ASLEEP, start + 60 * RUNNING_AWAKE_MIN, 45.0)
+            hub._tick_sleep(dev)
     return hub
 
 
@@ -946,13 +976,14 @@ async def _answer(
     bed: str = "",
     speed: float = 8,
     clips: bool = False,
+    running: bool = False,
 ) -> Any:
     """The card's WebSocket commands, answered from the demo hub."""
     command = str(msg.get("type", "")).split("/", 1)[-1]
     calib = scenario.startswith("calib_")
     if scenario == "calib_live" and command.startswith(("calibration_session_", "demo_")):
         return await _live_answer(hub, command, msg, bed == "single", speed)
-    occupied = wifi == "occupied" or scenario == "calib_occupied"
+    occupied = running or wifi == "occupied" or scenario == "calib_occupied"
     for dev in hub.devices.values():
         dev.firmware_version = 116 if wifi in ("remote", "rollback") else 105
         if calib and scenario != "calib_firmware":
@@ -1021,13 +1052,18 @@ async def _answer(
 
 
 def make_app(hub: OpenThingsHub) -> web.Application:
+    running: dict[str, OpenThingsHub] = {}
+
     async def ws(request: web.Request) -> web.Response:
         q = request.query
+        night = q.get("night", "")
+        if night and night not in running:
+            running[night] = build_hub(14, slept=RUNNING_SLEPT_MIN[night])
         return web.json_response(
             await _answer(
-                hub, await request.json(), q.get("scenario", ""), q.get("report", ""), q.get("wifi", ""),
-                q.get("mats", ""), q.get("step", ""), q.get("bed", ""), float(q.get("speed", 8)),
-                q.get("clips", "") == "1",
+                running.get(night, hub), await request.json(), q.get("scenario", ""), q.get("report", ""),
+                q.get("wifi", ""), q.get("mats", ""), q.get("step", ""), q.get("bed", ""), float(q.get("speed", 8)),
+                q.get("clips", "") == "1", bool(night),
             )
         )
 

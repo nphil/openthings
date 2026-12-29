@@ -95,7 +95,23 @@ def test_recovery_leaves_out_missing_breathing_data() -> None:
     assert missing["score"] < measured["score"]
 
 
-def test_night_without_any_sleep_still_scores() -> None:
+def test_without_sleep_there_is_nothing_to_score() -> None:
     n = night(T, (0, 60))
-    assert se.compute_recovery_score(n)["pillars"]["architecture"] == 0.0
-    assert se.compute_withings_score(n)["metrics"]["efficiency"] == 0.0
+    score = se.compute_withings_score(n)
+    assert score["score"] is None and score["pillars"] == {}
+    assert score["metrics"]["efficiency"] == 0.0 and score["metrics"]["hr_dip_pct"] is None
+    assert se.compute_recovery_score(n) == {"score": None, "pillars": {}, "insights": []}
+    dozed_off = night(T, (0, 60), (1, 20))
+    assert se.compute_withings_score(dozed_off)["score"] is not None
+    # A score from the vendor's own history stays, whatever its minutes say.
+    assert se.compute_withings_score(night(T, (0, 60), **{se.IMPORTED_SCORE_KEY: 71}))["score"] == 71
+
+
+def test_a_running_night_is_scored_from_three_hours_of_sleep() -> None:
+    n = night(T, (0, 20), (1, 179))
+    n.completed = False
+    assert n.in_progress
+    assert se.compute_withings_score(n)["score"] is None and se.compute_recovery_score(n)["score"] is None
+    last = max(n.samples) + 60
+    n.samples[last] = MinuteSample(t=last, stage=1, hr=60.0, rr=15.0)
+    assert se.compute_withings_score(n)["score"] and se.compute_recovery_score(n)["score"]

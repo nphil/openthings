@@ -72,6 +72,32 @@ def test_asleep_push_at_bed_entry_is_ignored() -> None:
     assert eng.current_snapshot()["likely_asleep"] is False
 
 
+def test_an_asleep_push_the_mat_itself_does_not_believe_is_ignored() -> None:
+    """Back from a trip the mat had missed: it says "asleep" while 99.4 % sure of the opposite."""
+    eng = _in_bed()
+    eng.ingest_event(EVENT_ASLEEP, T0, 99.4)
+    assert eng.current_snapshot()["likely_asleep"] is False
+    assert eng.tick(T0 + ASLEEP_CONFIRM_S) is False and not eng.bed_asleep
+    eng.ingest_event(EVENT_AWAKE, T0 + 180, 99.4)
+    eng.ingest_event(EVENT_ASLEEP, T0 + 1200, 68.7)  # the highest a real onset had so far
+    assert eng.current_snapshot()["likely_asleep"] is True
+
+
+def test_lying_down_again_after_a_missed_trip_starts_a_new_settle_time() -> None:
+    eng = _in_bed()
+    for i in range(5):
+        _add_sample(eng, T0 + 60 * i, 15, None)
+    assert eng.in_bed  # the mat still feels the partner
+    eng.ingest_event(EVENT_ASLEEP, T0 + 300, 0.0)
+    assert eng.current_snapshot()["likely_asleep"] is False
+    # A sleep stage in the settling minute is no evidence either; one after it is.
+    _add_sample(eng, T0 + 360, 1, None)
+    eng.tick(T0 + 370)
+    assert eng.current_snapshot()["likely_asleep"] is False
+    eng.ingest_event(EVENT_ASLEEP, T0 + 1500, 45.0)
+    assert eng.current_snapshot()["likely_asleep"] is True
+
+
 def test_short_false_start_never_confirms() -> None:
     eng = _in_bed()
     eng.ingest_event(EVENT_ASLEEP, T0 + 60)

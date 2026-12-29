@@ -32,6 +32,7 @@ from .const import (
     ROW_EXIT_STILL_PRESS,
     ROW_EXIT_STILL_ROWS,
     SLEEP_STAGE_MAP,
+    STILL_AWAKE_MAX_PCT,
 )
 from .watch import apply_watch
 
@@ -887,7 +888,7 @@ def _derive_night_metrics(night: NightSession) -> dict[str, Any]:
 
     hr_bedtime = round(statistics.fmean(hr_vals[: min(15, len(hr_vals))]), 1) if hr_vals else None
     hr_dip_pct: float | None = None
-    if hr_bedtime and hr_min and hr_bedtime > 0:
+    if total_sleep_s and hr_bedtime and hr_min and hr_bedtime > 0:  # a dip is one during sleep
         hr_dip_pct = round(((hr_bedtime - hr_min) / hr_bedtime) * 100.0, 1)
 
     return {
@@ -984,12 +985,26 @@ def _regularity_score(night: NightSession, peer_nights: list[NightSession]) -> f
     return round(_clamp(100.0 - ((mean_shift - 20.0) / 100.0) * 70.0), 1)
 
 
+# A score judges sleep. Without any, or early in a night, the parts that count interruptions or the time to
+# fall asleep are full anyway and add up to a number that means nothing.
+SCORE_MIN_SLEEP_S = 20 * 60
+SCORE_RUNNING_MIN_SLEEP_S = 3 * 3600
+
+
+def _can_be_scored(night: NightSession, metrics: dict[str, Any]) -> bool:
+    running = night.in_progress and not night.completed
+    return metrics["total_sleep_s"] >= (SCORE_RUNNING_MIN_SLEEP_S if running else SCORE_MIN_SLEEP_S)
+
+
 def compute_withings_score(
     night: NightSession,
     peer_nights: list[NightSession] | None = None,
 ) -> dict[str, Any]:
-    """Compute Withings-style 6-pillar sleep score (0-100)."""
+    """Compute Withings-style 6-pillar sleep score (0-100), None while there is no sleep to judge."""
     m = _derive_night_metrics(night)
+    imported_score = _opt_int(night.activity_summary.get(IMPORTED_SCORE_KEY)) or 0
+    if imported_score <= 0 and not _can_be_scored(night, m):
+        return {"score": None, "pillars": {}, "metrics": m}
     total_min = m["total_sleep_s"] / 60.0
 
     if total_min >= 450.0:
@@ -1040,16 +1055,7 @@ def compute_withings_score(
     ]
     scored = [(v, w) for v, w in weights if v is not None]
     weighted = sum(v * w for v, w in scored) / sum(w for _v, w in scored)
-    imported_score = _opt_int(night.activity_summary.get(IMPORTED_SCORE_KEY))
-    score: int | None = (
-        int(_clamp(float(imported_score)))
-        if imported_score is not None and imported_score > 0
-        else (
-            int(round(_clamp(weighted)))
-            if m["in_bed_minutes"] > 0 or m["total_sleep_s"] > 0
-            else None
-        )
-    )
+    score = int(_clamp(float(imported_score))) if imported_score > 0 else int(round(_clamp(weighted)))
 
     pillars = {
         "duration": round(duration_p, 1),
@@ -1067,8 +1073,10 @@ def compute_withings_score(
 
 
 def compute_recovery_score(night: NightSession) -> dict[str, Any]:
-    """Compute local physiological recovery score (0-100) from WSM02 raw metrics."""
+    """Compute local physiological recovery score (0-100) from WSM02 raw metrics, None without sleep to judge."""
     m = _derive_night_metrics(night)
+    if not _can_be_scored(night, m):
+        return {"score": None, "pillars": {}, "insights": []}
     insights: list[str] = []
 
     arch_p: float | None
@@ -1144,11 +1152,7 @@ def compute_recovery_score(night: NightSession) -> dict[str, Any]:
         if v is not None
     ]
     weighted = sum(v * w for v, w in scored) / sum(w for _v, w in scored)
-    score: int | None = (
-        int(round(_clamp(weighted)))
-        if m["in_bed_minutes"] > 0 or m["total_sleep_s"] > 0
-        else None
-    )
+    score = int(round(_clamp(weighted)))
 
     pillars = {
         "architecture": None if arch_p is None else round(arch_p, 1),
@@ -1514,10 +1518,13 @@ class SleepEngine:
         self._bump_rev()
         return True
 
-    def ingest_event(self, event_type: int, epoch: int) -> None:
-        """Process real-time v2/event presence fire with monotonic epoch gating."""
+    def ingest_event(self, event_type: int, epoch: int, still_awake_pct: float | None = None) -> None:
+        """Process real-time v2/event presence fire with monotonic epoch gating.
+
+        ``still_awake_pct`` is the mat's own certainty that comes with an asleep or awake event.
+        """
         if event_type in (EVENT_ASLEEP, EVENT_AWAKE):
-            self.ingest_sleep_event(event_type == EVENT_ASLEEP, epoch)
+            self.ingest_sleep_event(event_type == EVENT_ASLEEP, epoch, still_awake_pct)
             return
         if event_type not in (EVENT_IN_BED, EVENT_OUT_OF_BED):
             return
@@ -1644,15 +1651,26 @@ class SleepEngine:
         self.push_since = 0
         self.asleep_latch = False
 
-    def ingest_sleep_event(self, asleep: bool, epoch: int) -> None:
+    def _lay_down_ts(self) -> int:
+        """When this sleeper last lay down: the start of the stay, or the end of its newest empty minute.
+
+        The mat can miss a trip out of bed (it still feels the partner), but its minute rows show it.
+        """
+        night = self._latest_night()
+        empty = (t for t, s in night.samples.items() if s.stage == 15) if night is not None and self.in_bed else ()
+        return max(self.bed_entry_ts, max(empty, default=0) + 60)
+
+    def ingest_sleep_event(self, asleep: bool, epoch: int, still_awake_pct: float | None = None) -> None:
         """Apply a real-time asleep (76) / awake (77) push; older events are ignored."""
         ts = int(epoch)
         if ts < self.push_ts or ts <= self.live_cutoff or not self.in_bed or self._ignored(ts):
             return
         asleep = bool(asleep)
-        if asleep and ts < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
-            # The mat pushes "asleep" for the minute someone gets into bed and takes
-            # it back 1 to 2 minutes later (seen on every bed entry).
+        if asleep and (
+            ts < self._lay_down_ts() + BED_ENTRY_SETTLE_S or (still_awake_pct or 0) >= STILL_AWAKE_MAX_PCT
+        ):
+            # Whenever someone lies down the mat restarts its sleep detection and says "asleep" until
+            # it has looked at them; it takes that back 1 to 3 minutes later.
             return
         if asleep and self.partner_signal:
             # The mat is reading the partner, so this is the partner's sleep.
@@ -1681,7 +1699,7 @@ class SleepEngine:
         )
         if s.stage == 15 or (s.t <= self.push_ts and not corrected) or s.t < self.last_presence_ts - 60 or s.t <= self.live_cutoff:
             return False
-        if s.t < self.bed_entry_ts + BED_ENTRY_SETTLE_S:
+        if s.t < self._lay_down_ts() + BED_ENTRY_SETTLE_S:
             # Rows of an earlier stay, or of the settling minutes of this one (the mat
             # pushes a false "asleep" for the minute of every bed entry): no evidence.
             return False

@@ -41,7 +41,7 @@ function fmtDurSec(sec) {
 function fmtTime(epoch) {
   if (!epoch || epoch <= 0) return "--:--";
   const d = new Date(Number(epoch) * 1000);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }).replace(" ", "\u00a0"); // "PM" stays with its time
 }
 
 // The time on a clip button: no leading zero, so that three of them fit side by side on a phone.
@@ -2459,19 +2459,24 @@ export class OpenThingsSleepCard extends HTMLElement {
       const isSelected = member.mac === dev.mac;
       const shortName = this._shortBedPersonName(member, bed, peerMember);
       const { inBed, stageMeta, hrVal, rrVal, pressMmhg, pressScale, hrDur, online, offlineText } = metrics;
-      const subRow = !online
-        ? `<div class="ot-side-sub num">${esc(offlineText)}</div>`
-        : inBed && hrVal !== null
-          ? `<div class="ot-side-sub num">${esc(
-              rrVal !== null ? `${Math.round(hrVal)} bpm · ${rrVal.toFixed(0)} br/m` : `${Math.round(hrVal)} bpm`
-            )}</div>`
-          : pressMmhg !== null
+      // The same lines for both sleepers, whatever each mat has to say at the moment.
+      const vitals =
+        hrVal === null
+          ? "Waiting for pulse"
+          : `${Math.round(hrVal)} bpm${rrVal !== null ? ` · ${rrVal.toFixed(0)} br/m` : ""}`;
+      const pressRow =
+        pressMmhg !== null
           ? `<div class="ot-side-sub ot-press-inline num" title="Air bladder pressure (${pressMmhg.toFixed(1)} mmHg)">
                <span class="ot-press-ico">${svgIco("gauge", 12)}</span>
                <span class="ot-press-bar"><i style="width:${Math.round(pressScale * 100)}%"></i></span>
                <span>${pressMmhg.toFixed(1)} mmHg</span>
              </div>`
-          : `<div class="ot-side-sub num">${esc(inBed ? "In bed" : "Standby")}</div>`;
+          : "";
+      const subRow = !online
+        ? `<div class="ot-side-sub num">${esc(offlineText)}</div>`
+        : inBed
+        ? `<div class="ot-side-sub num">${esc(vitals)}</div>${pressRow}`
+        : pressRow || `<div class="ot-side-sub num">Standby</div>`;
 
       return `
         <button type="button" class="ot-side-pill ${inBed ? "occupied" : ""}"
@@ -2893,13 +2898,21 @@ export class OpenThingsSleepCard extends HTMLElement {
             pillars: activeNight ? activeNight.withings_pillars : snap.withings_pillars,
           };
 
+    const triggerMeta = formatNightTriggerMeta(activeNight, overview, snap, matFreshness(d?.device) === "fresh", this._mainNightId());
     const scoreVal = scoreObj?.score ?? "--";
-    const numScore = Number.isFinite(Number(scoreVal)) ? Math.max(0, Math.min(100, Number(scoreVal))) : 0;
+    const hasScore = Number.isFinite(Number(scoreVal));
+    const numScore = hasScore ? Math.max(0, Math.min(100, Number(scoreVal))) : 0;
     const circ = 2 * Math.PI * 44;
     const dashOffset = circ * (1 - numScore / 100);
     const ringColor = numScore >= 80 ? "#10b981" : numScore >= 60 ? "#0ea5e9" : "#f59e0b";
-    const scoreTier = !Number.isFinite(Number(scoreVal))
-      ? "Awaiting Night"
+    const running = Boolean(activeNight?.in_progress && !activeNight.completed);
+    // Someone still in bed gets no verdict: there is more sleep to come.
+    const scoreTier = triggerMeta.isLive || (running && !hasScore)
+      ? "So far"
+      : !hasScore
+      ? activeNight
+        ? "No score"
+        : "Awaiting Night"
       : numScore >= 85
       ? "Optimal"
       : numScore >= 70
@@ -2909,6 +2922,34 @@ export class OpenThingsSleepCard extends HTMLElement {
       : "Rest Needed";
 
     const totalSleepMin = activeNight ? activeNight.total_sleep_s / 60 : snap.total_sleep_minutes;
+    const scoreHint = hasScore
+      ? ""
+      : `<div class="ot-muted-text">${
+          running
+            ? "Your score comes after 3 hours of sleep."
+            : activeNight
+            ? "Too little sleep for a score."
+            : "Your score appears after your first night."
+        }</div>`;
+    // Tonight without a minute of sleep yet. The mat can already say "asleep" by then: its minutes follow later.
+    let noSleepYet = "";
+    if (triggerMeta.isLive && !(totalSleepMin >= 1)) {
+      const live = liveSleepState(snap);
+      const inBedSince = Number(activeNight.start_ts);
+      const [title, line] =
+        live?.key === "asleep"
+          ? ["Asleep", `${live.label.replace("Asleep since", "Since")} · the details take up to 30 min`]
+          : [
+              live?.key === "falling" ? live.label : "Not asleep yet",
+              `In bed since ${fmtTime(inBedSince)} · ${fmtDurMin((Date.now() / 1000 - inBedSince) / 60)}`,
+            ];
+      noSleepYet = `
+          <div class="ot-score-meta">
+            <div class="ot-metric-big">${esc(title)}</div>
+            <div class="ot-muted-text num">${esc(line)}</div>
+            ${scoreHint}
+          </div>`;
+    }
     const estSleepS = Number((activeNight ? activeNight.estimated_sleep_s : matchingDetail?.estimated_sleep_s) || 0);
     const estNote =
       estSleepS >= 60
@@ -2948,7 +2989,6 @@ export class OpenThingsSleepCard extends HTMLElement {
     const ahiVal = activeNight ? activeNight.ahi : snap.apnea_hypopnea_index;
     const insights = scoreObj?.insights || (isLatestNight ? snap.recovery_insights : []) || [];
 
-    const triggerMeta = formatNightTriggerMeta(activeNight, overview, snap, matFreshness(d?.device) === "fresh", this._mainNightId());
     const recentTrend = overview.slice(0, 14);
     const nightLabels = buildNightLabels(recentTrend);
 
@@ -3125,16 +3165,22 @@ export class OpenThingsSleepCard extends HTMLElement {
         </div>
       </div>
 
-      <section class="ot-hero-grid">
+      <section class="ot-hero-grid${pillarBars ? "" : " solo"}">
         <div class="ot-score-box">
           <svg width="112" height="112" viewBox="0 0 112 112" aria-label="Score ring" style="flex-shrink:0">
             <circle cx="56" cy="56" r="44" fill="none" stroke="currentColor" stroke-opacity="0.1" stroke-width="10" />
             <circle cx="56" cy="56" r="44" fill="none" stroke="${ringColor}" stroke-width="10" stroke-linecap="round"
               stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${dashOffset.toFixed(1)}"
               transform="rotate(-90 56 56)" />
-            <text x="56" y="62" text-anchor="middle" fill="currentColor" class="num" font-size="28" font-weight="800">${esc(scoreVal)}</text>
+            ${
+              running && !hasScore
+                ? `<path d="M65.5 62.5A14.5 14.5 0 0 1 48.4 43.3a14.5 14.5 0 1 0 17.1 19.2z" fill="none" stroke="currentColor" stroke-opacity="0.55" stroke-width="2.6" stroke-linejoin="round" />`
+                : `<text x="56" y="62" text-anchor="middle" fill="currentColor" class="num" font-size="28" font-weight="800">${esc(scoreVal)}</text>`
+            }
           </svg>
-          <div class="ot-score-meta">
+          ${
+            noSleepYet ||
+            `<div class="ot-score-meta">
             <div class="ot-score-top-row">
               <div class="ot-metric-big num">${fmtDurMin(totalSleepMin)}</div>
               <span class="ot-tier-badge">${esc(scoreTier)}</span>
@@ -3143,6 +3189,7 @@ export class OpenThingsSleepCard extends HTMLElement {
             ${confNote}
             <div class="ot-muted-text num">${esc(primaryRangeLine)}</div>
             ${bedContextLine ? `<div class="ot-muted-text num" style="opacity:0.82">${esc(bedContextLine)}</div>` : ""}
+            ${scoreHint}
             <div class="ot-stage-stack" title="Sleep stages: Deep, REM, Light, Awake">
               ${segStyle(deepMin, "#4338ca")}
               ${segStyle(remMin, "#8b5cf6")}
@@ -3155,17 +3202,22 @@ export class OpenThingsSleepCard extends HTMLElement {
               <div class="ot-stage-item"><span class="ot-stage-lbl"><i style="background:#0ea5e9"></i>Light</span><strong>${fmtDurMin(lightMin)} <em>${pctOf(lightMin)}</em></strong></div>
               <div class="ot-stage-item"><span class="ot-stage-lbl"><i style="background:#f59e0b"></i>Awake</span><strong>${fmtDurMin(awakeMin)} <em>${pctOf(awakeMin)}</em></strong></div>
             </div>
-          </div>
+          </div>`
+          }
         </div>
 
-        <div class="ot-pillars-box">
-          ${pillarBars || `<span class="ot-muted-text">Score pillars populate once a night completes.</span>`}
+        ${
+          pillarBars
+            ? `<div class="ot-pillars-box">
+          ${pillarBars}
           ${
             insights.length
               ? `<div class="ot-insights">${insights.slice(0, 2).map((txt) => `<span>${esc(txt)}</span>`).join("")}</div>`
               : ""
           }
-        </div>
+        </div>`
+            : ""
+        }
       </section>
 
       <section class="ot-kpi-grid num">
@@ -4489,11 +4541,12 @@ export class OpenThingsSleepCard extends HTMLElement {
           border-color: var(--ot-accent);
         }
         .ot-side-pill.is-unpaired { border-style: dashed; opacity: 0.78; }
-        .ot-side-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-width: 0; }
+        /* In a narrow tile a long state ("Asleep since 2:07 AM") moves under the name instead of pushing it out. */
+        .ot-side-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 6px; width: 100%; min-width: 0; }
         .ot-side-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
         .ot-side-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--ot-muted); flex-shrink: 0; }
         .ot-side-name { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .ot-side-stage { font-size: 11px; font-weight: 600; color: var(--ot-muted); white-space: nowrap; flex-shrink: 0; }
+        .ot-side-stage { font-size: 11px; font-weight: 600; color: var(--ot-muted); min-width: 0; }
         .ot-side-pill.occupied .ot-side-stage { color: var(--ot-stage-col, var(--ot-accent)); }
         .ot-side-sub { font-size: 11.5px; color: var(--ot-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .ot-press-inline { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
@@ -4918,6 +4971,7 @@ export class OpenThingsSleepCard extends HTMLElement {
         }
         .ot-cal-pref-link:hover { color: var(--ot-accent); }
         .ot-hero-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
+        .ot-hero-grid.solo { grid-template-columns: 1fr; }
         .ot-score-box, .ot-pillars-box, .ot-chart-box, .ot-trend-section {
           background: var(--ot-surface); border-radius: 12px; padding: 14px; border: 1px solid var(--ot-border);
         }
