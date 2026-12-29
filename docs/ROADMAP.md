@@ -33,7 +33,7 @@ Before `128` can be recommended, several nights on two mats have to show:
 | B30 | The Wi-Fi join test over Bluetooth used the factory address instead of the hub's | Firmware | Fixed in `116`, not yet proven on a real mat. The encrypted move over the check-in is the normal path |
 | B34 | Air left in the mat after a night kept a stay going after its sleeper had left | Firmware, hub | Fixed in `128`; the hub also reads such an exit from the rows |
 | B35 | The first Bluetooth connection between a proxy and a mat often fails, the next one works | Bluetooth | Open, low: the built-in retries get through |
-| B36 | Getting up is missed while the partner lies close: the mat still feels their heartbeat | Firmware | The partner rule of `125` answers it once it has limits, from the nights (0.14.0) or the guided calibration. |
+| B36 | Getting up is missed while the partner lies close: the mat still feels their heartbeat | Firmware | Open. The partner rule of `125` with limits (from the nights in 0.14.0, or the guided calibration) covers part of it. It does not cover a short trip while the partner's faint heartbeat comes and goes: since `124` such a heartbeat holds a stay at any weight, and the rule lets go only when it is strong compared with the movement. See Next, 4 |
 | B37 | The mat sometimes reports half the real heart rate for a few minutes | Firmware (vendor estimator) | A linked watch corrects it. Without one: open, low |
 | B38 | Lying on the outer edge was reported as out of bed | Firmware | Fixed in `124`; more nights to confirm |
 | B39 | The partner getting in first also set off the other mat | Firmware | Same answer as B36; the night report corrects it |
@@ -49,7 +49,7 @@ One firmware change on a mat at a time, never with someone in the bed.
 1. **Release 0.14.0** and use the learned limits on both test mats. Judged on nights they were not learned from, the wrong minutes fall by about three quarters and nobody in bed is missed.
 2. **Link a watch** to one test mat and compare its nights with and without it.
 3. **`129` on one test mat**, after `128` has shown the four points above.
-4. **Someone at the edge with the partner in bed.** In the minute rows this looks exactly like having left, so only the mat, which sees every second, can decide it. The learned limits are the answer; check them on the detail records of a short trip out of bed.
+4. **Someone at the edge with the partner in bed.** In the minute rows this looks exactly like having left, and weight alone would call a sleeper on the edge away. What separates the two on every stored night is little weight **while the partner's own mat is occupied**: then the heartbeat must not count. A mat does not know about the other mat, so the hub has to decide this or tell it. The learned limits were checked on short trips and are not enough. The replay alone hides that, because it sees one heartbeat score a minute.
 5. **Raise the setup firmware** from `105`: reset a spare mat and complete the setup wizard with the recommended build.
 6. **Firmware, from the review of `119`:** when the mat cannot read its replay history it drops a Wi-Fi change without a report. Answer with a storage error instead.
 7. **Signing firmware offers and commands with the admin key** does not fit in the flash that is left (about 250 to 400 bytes needed); space has to be freed first. Reasoning in [FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md).
