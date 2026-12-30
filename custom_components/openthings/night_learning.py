@@ -59,10 +59,10 @@ STEADY_NIGHTS = 2  # nights that must do better before limits are renewed withou
 MARGIN = 1.25  # limits must also miss nobody with this much more weight and half the ratio
 # The limits start from a careful default and move only as far as the nights clearly ask: the option nearest
 # to it (listed first) wins that reaches this much of the best one's gain over it, or all but NOTICEABLE
-# minutes. Shares are of the sleeper's lightest usual lying weight; a higher share, or a lower ratio, takes
+# minutes. The weight shares are of the sleeper's lightest night; a higher share, or a lower ratio, takes
 # more for the partner.
 ENOUGH = 0.7
-ENTRY_SHARES = (0.45, 0.35, 0.5)  # never more: whoever gets in must pass it at once
+ENTRY_SHARES = (0.4, 0.35, 0.3, 0.25)  # of what the sleeper weighs on a usual night; the most careful first
 WEIGHT_SHARES = (0.2, 0.3, 0.4, 0.5)  # this and the next: the most careful first
 RATIOS = (48, 32, 16, 8)
 DEFAULT_PAIR = (1, 1)  # places in the two lists above: 0.3 of the weight, ratio 32
@@ -216,8 +216,11 @@ class _Tries:
         lying = min(night.lying for night in nights)
         weights = [max(1, min(255, round(share * lying / WEIGHT_UNIT))) for share in WEIGHT_SHARES]
         # Up to DP_ENTER_MAX the mat takes the entry limit as its plain one, which does not look for a partner.
-        entries = [min(DP_ENTER_MAX_PARTNER, int(share * lying)) for share in ENTRY_SHARES]
-        found = self._pick(nights, [(RATIOS[0], weights[0], entry) for entry in entries if entry > DP_ENTER_MAX])
+        usual = median(night.lying for night in nights)
+        entries = [min(DP_ENTER_MAX_PARTNER, int(share * usual)) for share in ENTRY_SHARES]
+        # Also on a night whose first minutes have no detail rows, so that its replay begins in bed.
+        entries = [entry for entry in entries if entry > DP_ENTER_MAX and entry * MARGIN <= lying]
+        found = self._pick(nights, [(RATIOS[0], weights[0], entry) for entry in entries])
         if found is None:
             return None
         at, to = DEFAULT_PAIR

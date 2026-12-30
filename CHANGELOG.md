@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Two mats on one bed: the partner lying there first is no longer counted as you.** An empty mat finds the partner's pulse only for a few minutes and then a wrong one, or none. The night report wanted 10 minutes of it before it believed that nobody was there, so a night could begin while its sleeper was still up. Someone lying on the edge with a pulse of their own stays in bed, and later in the night nothing changes.
+- **Learning from the nights finds a better limit for getting into bed.** It believed such a report and then found no safe limit at all. It also measured from the lightest night, so one odd night kept the limit low for all others. Now it starts from what each sleeper weighs on a usual night, and as before a limit must miss nobody on any stored night, with room to spare. Every mat gets its own; a mat on its own never gets one.
+
 ## 0.14.1
 
 ### Added

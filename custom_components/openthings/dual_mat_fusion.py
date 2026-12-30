@@ -717,9 +717,24 @@ def _moved_to_partner(
     )
 
 
-def _nobody_left_on_mat(mirrors: list[bool | None]) -> bool:
-    """Whether minutes with most of the weight gone carry the partner's heartbeat and no one else's."""
+def _nobody_left_on_mat(mirrors: list[bool | None], before_the_sleeper: bool = False) -> bool:
+    """Whether minutes with most of the weight gone carry the partner's heartbeat and no one else's.
+
+    Before the sleeper has lain down at all, an empty mat finds the partner's pulse only now and then and
+    often no breathing: there it is enough that most of what it did find is the partner's. A pulse of its
+    own for more than LIVE_MIRROR_MINUTES in a row is someone on the edge.
+    """
     judged = [m for m in mirrors if m is not None]
+    if before_the_sleeper:
+        other = longest = 0
+        for m in judged:  # a minute without a reading in between does not break it
+            other = 0 if m else other + 1
+            longest = max(longest, other)
+        return (
+            len(mirrors) >= LEFT_MIN_MINUTES
+            and longest <= LIVE_MIRROR_MINUTES
+            and sum(judged) >= max(LIVE_MIRROR_MINUTES, 0.5 * len(judged))
+        )
     return sum(judged) >= max(LEFT_MIN_MINUTES, LEFT_MIRROR_SHARE * len(judged))
 
 
@@ -818,8 +833,9 @@ def _partner_reading_ts(
             if i <= last and i in gone:
                 run.append(i)
                 continue
-            if _nobody_left_on_mat([mirror[j] for j in run]):
-                if all(j in gone for j in loads if j < run[0]):  # never lay down before: the partner got in first
+            never_lay = bool(run) and all(j in gone for j in loads if j < run[0])
+            if _nobody_left_on_mat([mirror[j] for j in run], before_the_sleeper=never_lay):
+                if never_lay:  # the partner got in first
                     partner_load = _median_at(partner_loads, run)
                     # What the partner weighs alone: later, with this sleeper lying on their own mat.
                     alone = SleepEngine.full_load(

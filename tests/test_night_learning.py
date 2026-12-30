@@ -87,7 +87,7 @@ def test_nights_teach_limits_that_hold_on_nights_they_were_not_learned_from() ->
 
 def test_without_a_reason_to_move_the_limits_stay_at_the_careful_default() -> None:
     ratio, weight, entry = learning.learn(usual(8), PLAIN).limits
-    assert (ratio, weight, entry) == (32, round(0.3 * OWN / 25), int(0.45 * OWN))
+    assert (ratio, weight, entry) == (32, round(0.3 * OWN / 25), int(0.4 * OWN))
 
 
 @pytest.mark.parametrize(
@@ -124,7 +124,7 @@ def test_the_limits_that_are_sent_are_proven_themselves() -> None:
     """Seven fits that miss nobody say nothing about the eighth, the one made from all nights."""
     first = [*usual(2), *(night(2 + i, alone_first=40) for i in range(4))]
     heavy = lightly(night(6, alone_after=120, own=5000, felt=1100), 80, load=1300)
-    strict = (16, round(0.4 * OWN / 25), int(0.45 * OWN))  # what that night alone asks for
+    strict = (16, round(0.4 * OWN / 25), int(0.4 * OWN))  # what that night alone asks for
     assert missed([heavy], strict) == 1 and learning.wrong_minutes(heavy, learning.limited(PLAIN, strict))[1] < 5
     lesson = learning.learn([*first, heavy], PLAIN)
     assert lesson.ready and missed([*first, heavy], lesson.limits) == 0
@@ -140,17 +140,17 @@ def test_limits_that_would_have_missed_the_sleeper_on_a_new_night_are_not_offere
     assert lesson.after[1] <= learning.MAX_LEFT * lesson.now[1] and not lesson.ready
 
 
-def test_a_night_only_just_inside_the_other_nights_limits_does_not_block_them() -> None:
-    """She sat up for two minutes before lying down: nobody was missed, and the limits sent leave room for it."""
+def test_sitting_up_for_a_moment_before_lying_down_changes_nothing() -> None:
+    """She sat there for two minutes, just over the limit: nobody was missed, and the limit stays."""
     nights = [*usual(6), *(night(6 + i, alone_first=40) for i in range(2))]
+    learned = learning.learn(nights, PLAIN).limits
     one = night(8)
     first = [t for t, mine in one.own.items() if mine][:2]
-    sat = [(t, stage, EMPTY + 1750 if t in first else press) for t, stage, press in one.minutes]
-    sitting = learning.build_night("sat", sat, one.rows, {**one.own, **dict.fromkeys(first, True)})
-    learned = learning.learn(nights, PLAIN).limits
-    assert learned[2] < 1750 < learning.stricter(learned)[2]
+    sat = [(t, stage, EMPTY + learned[2] + 50 if t in first else press) for t, stage, press in one.minutes]
+    sitting = learning.build_night("sat", sat, one.rows, one.own)
+    assert missed([sitting], learned) == 0
     lesson = learning.learn([*nights, sitting], PLAIN)
-    assert lesson.ready and learning.stricter(lesson.limits)[2] < 1750
+    assert lesson.ready and lesson.limits == learned
 
 
 @pytest.mark.parametrize("close", ["weight", "ratio"])
@@ -181,6 +181,53 @@ def test_a_sleeper_who_lies_too_lightly_gets_no_limits() -> None:
         unseen.append(learning.build_night(one.night_id, one.minutes, late, one.own))
     assert missed(unseen, (16, 13, 850)) == 0
     assert learning.learn(unseen, PLAIN).limits is None
+
+
+@pytest.mark.parametrize(
+    ("own", "felt"),
+    [(3300, 1200), (2500, 700), (5500, 1500), (2400, 900), (3300, 2600), (2000, 1900)],
+    ids=["reaches far", "light", "heavy", "light beside a heavy partner", "partner nearly as heavy", "no gap"],
+)
+def test_every_couple_gets_an_entry_limit_of_its_own(own: int, felt: int) -> None:
+    """Over what the partner puts on the mat when the two are clearly apart, and never one that misses the sleeper."""
+    nights = [night(i, own=own, felt=felt, alone_first=30 if i > 5 else 0) for i in range(9)]
+    lesson = learning.learn(nights, PLAIN)
+    assert lesson is not None
+    if felt < 0.4 * own:
+        assert lesson.ready and felt < lesson.limits[2] <= 0.4 * own
+    else:
+        assert not lesson.ready  # the partner cannot be kept out by weight: the mat stays as it is
+    if lesson.limits is not None:
+        assert missed(nights, lesson.limits) == 0
+
+
+def test_one_light_night_does_not_lower_the_entry_limit_of_all_others() -> None:
+    lighter = night(9, own=int(0.7 * OWN))
+    lesson = learning.learn([*usual(8), lighter], PLAIN)
+    assert lesson.limits[2] == int(0.4 * OWN) and missed([lighter], lesson.limits) == 0
+
+
+def test_someone_who_gets_in_lightly_keeps_the_limit_below_that() -> None:
+    """On one night they lay on the edge for a while before they lay down: a limit has to let that in."""
+    one, load = night(20), int(0.36 * OWN)
+    first = [t for t, mine in one.own.items() if mine][:15]
+    minutes = [(t, stage, EMPTY + load if t in first else press) for t, stage, press in one.minutes]
+    edge = learning.build_night("edge", minutes, one.rows, one.own)
+    assert missed([edge], (32, 40, int(0.4 * OWN))) > 0
+    limits = learning.learn([*usual(6), night(6, alone_first=30), edge], PLAIN).limits
+    assert limits is not None and missed([edge], learning.stricter(limits)) == 0
+
+
+def test_a_light_night_counts_even_when_its_beginning_was_not_recorded() -> None:
+    """Its replay begins in bed, so nothing in it shows that the limit would keep them out."""
+    one = night(20, own=800, felt=300)
+    entered = next(t for t, mine in one.own.items() if mine)
+    late = {t: row for t, row in one.rows.items() if t >= entered + 600}
+    unseen = learning.build_night("late", one.minutes, late, one.own)
+    nights = [*usual(8), *(night(8 + i, alone_first=30) for i in range(3))]
+    assert learning.learn(nights, PLAIN).limits is not None
+    assert missed([unseen], learning.learn(nights, PLAIN).limits) == 0
+    assert learning.learn([*nights, unseen], PLAIN).limits is None
 
 
 def test_limits_in_use_are_replaced_only_by_clearly_better_ones() -> None:
