@@ -6,7 +6,7 @@ Observations from real nights are not part of this project (see `AGENTS.md`, Pri
 
 ## State
 
-- **Integration:** 0.14.0 is released: the mats learn their limits from the stored nights, a watch or other sensors can check a night, limb movements go to the person who moved, no score before there is sleep to judge, no "asleep" right after lying down again, the mat alone decides who is in bed, `Everyone asleep` for automations that wait for the last one, and the answer to the question of firmware `130`.
+- **Integration:** 0.14.1 is released. It asks a mat on firmware `131` for the whole night a few minutes after getting up, and the live view works right after a mat restarts. 0.14.0 before it: the mats learn their limits from the stored nights, a watch or other sensors can check a night, limb movements go to the person who moved, no score before there is sleep to judge, no "asleep" right after lying down again, the mat alone decides who is in bed, `Everyone asleep` for automations that wait for the last one, and the answer to the question of firmware `130`.
 - **Recommended firmware:** `119`, offered to every mat. New mats are set up with `105`: the Wi-Fi join over Bluetooth was changed in `116` (B30) and has not run on a real mat since.
 - **Trial firmware:** `130` on the two test mats, with limits learned from the nights. `129` (16 second snoring clips) and `131` (`130` that sends its stored minutes when asked) are built and tested, on no mat yet. All builds: [Firmware Status](ONBOARDING.md#firmware-status).
 
