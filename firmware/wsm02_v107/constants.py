@@ -5,9 +5,10 @@ SOURCE_SHA1 = "53c555358613b96a4461553b0154dd678d660055"
 SOURCE_SIZE = 914360
 STOCK_VERSION = 6201
 YOW_VERSION = 109
-VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122, "123": 123, "124": 124, "125": 125, "126": 126, "127": 127, "128": 128, "129": 129, "130": 130}
+VERSIONS = {"v106": 106, "107t": 107, **{str(v): v for v in range(108, 117)}, "119": 119, "121": 121, "122": 122, "123": 123, "124": 124, "125": 125, "126": 126, "127": 127, "128": 128, "129": 129, "130": 130, "131": 131}
 V129 = ("129",)  # 128 with snoring clips four times as long, at an eighth of the microphone rate (clip.c, YOW_V129)
-V130 = ("130",)  # 128 (without 129's clips) that asks whether the other side is occupied (presence_v111.h, YOW_V130)
+V131 = ("131",)  # 130 that sends all stored minutes when the hub asks for them (clip.c, YOW_V131)
+V130 = ("130", *V131)  # 128 (without 129's clips) that asks whether the other side is occupied (presence_v111.h, YOW_V130)
 V128 = ("128", *V129, *V130)  # 127 that does not take the air left in an empty mat for a sleeper (presence_v111.h, YOW_V128)
 V127 = ("127", *V128)  # 126 whose hour without a clear heartbeat really ends a stay (presence_v111.h, YOW_V127)
 V126 = ("126", *V127)  # 125 whose own pump never counts as a person (pump_v126.h, YOW_V126)
@@ -204,6 +205,12 @@ PRESENCE_V111_SYMBOLS = ("yow_v111_idle_track", "yow_v111_alive", "yow_v111_stay
 V124_HOOK_FILE = ("yow_v111_stay_end", "yow_v111_no_pulse")  # 124 compiles these with the presence hook, not into a hole; 125 has room there again
 # 125: the calibrated partner rule (presence_v111.h) and the calibration record (calib_nv.h), both linked into holes
 V130_SYMBOLS = ("yow_v130_presence",)  # 130: yow_presence_get with the question to the hub
+# 131: stock's "at most every 6 hours" (movw rN, #0x545F) in front of the full minute CSV and of the debug streams, and
+# the function that now answers with the limit in that register
+V131_LIMITS = (
+    (0x478EC, "45f25f43", "yow_v131_limit_csv"),
+    (0x4707A, "45f25f42", "yow_v131_limit_debug"),
+)
 V125_SYMBOLS = ("yow_v125_partner", "v104_nv_load_if_needed", "v104_apply_pending_key", "v104_nv_flush_if_dirty")
 CLIP_SHIFTS = {"109": 8, "110": 5, **dict.fromkeys(PRESENCE_V111, 5)}  # right shift before ADPCM
 

@@ -52,6 +52,7 @@ PINNED_IMAGES = {
     "128": "31593224258c5cfe519dde706f4c2c02bb2d0fca1f6ce2463a76f7096f81583d",
     "129": "610f675c303960472bb55ebfb856723ba08389a0d88cc12446f74831c5a6a45a",
     "130": "c88e7a723c3be6464f1413562218bf32696317e564cdfe0a3fc5324c1da673cf",
+    "131": "d4e0f28e88f5465dd2166beec3c36a04a3bae3f3809e37bc83c11cee82d5a707",
     "108": "b8ba97796959659fc9111d5540bdfbd4e4080accb7111f76c99183c6c99a71d3",
 }
 STATE = 0x1FFF5C68
@@ -3199,6 +3200,10 @@ class PresenceImage130(PresenceImage128):
             self.assertEqual(seen[-1], 0 if calibrated and answer == b"beside" else 1)
 
 
+class PresenceImage131(PresenceImage130):
+    VARIANT = "131"
+
+
 class Refill126(unittest.TestCase):
     """The daily refill as the mat runs it: stock's own pressure control (0x96F4) decides when to pump, and its state byte
     is what the presence hook of the real image reads. 125 next to 126."""
@@ -3210,7 +3215,7 @@ class Refill126(unittest.TestCase):
         if not B.STOCK_PATH.is_file():
             raise unittest.SkipTest("set WSM02_STOCK_PATH")
         cls.stock = B.read_pinned(B.STOCK_PATH)
-        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126", "127", "128", "129", "130")}
+        cls.images = {v: B.build(cls.stock, v)[0] for v in ("125", "126", "127", "128", "129", "130", "131")}
 
     def test_the_acquisition_task_keeps_the_state_in_that_byte(self):
         # 0x7FAE ldr r5,=state; 0x7FB2 ldrb.w fp,[r5]; ... 0x7FCE bl 0x96F4; 0x7FD2 strb r0,[r5]
@@ -3265,7 +3270,7 @@ class Refill126(unittest.TestCase):
         return mat, clock, tick
 
     def test_noon_with_an_empty_bed(self):
-        for variant, expected in (("125", 1), ("126", 0), ("127", 0), ("128", 0), ("129", 0), ("130", 0)):
+        for variant, expected in (("125", 1), ("126", 0), ("127", 0), ("128", 0), ("129", 0), ("130", 0), ("131", 0)):
             mat, clock, tick = self.mat(variant, 28.6, hour=11)
             for _ in range(40):
                 self.assertEqual(tick(), (0, 0), "before noon nothing pumps")
@@ -4755,6 +4760,10 @@ class RecorderImage130(RecorderImage):
     VARIANT = "130"
 
 
+class RecorderImage131(RecorderImage):
+    VARIANT = "131"
+
+
 class Recorder119(Recorder116):
     VARIANT = "119"
 
@@ -6101,6 +6110,10 @@ class Recorder130(Recorder124):
     VARIANT = "130"
 
 
+class Recorder131(Recorder124):
+    VARIANT = "131"
+
+
 class Recorder129(Recorder128):
     """129 averages eight microphone samples instead of two: every 128 test at that rate, and what the lower rate brings."""
 
@@ -6221,6 +6234,57 @@ class AdminV129Image(AdminV124Image):
 
 class AdminV130Image(AdminV124Image):
     VARIANT = "130"
+
+
+class AdminV131Image(AdminV130Image):
+    """131 is 130 that sends all stored minutes in the sync in which the hub says "detail"."""
+
+    VARIANT = "131"
+    SIX_HOURS = 0x545F
+
+    def sends(self, am, age):
+        """Whether stock's own code sends the full CSV and the debug streams when the last ones are `age` seconds old."""
+        u, sent = am.uc, []
+        am.stub_return(0x553E0, lambda _uc: EPOCH_NOW)
+        am.stub_return(0x47708, lambda uc: sent.append(("csv", uc.reg_read(UC_ARM_REG_R0))) or 0)
+        am.stub_return(0x487AC, lambda uc: sent.append(("debug", uc.reg_read(UC_ARM_REG_R0) - B.STACK)) or 8)
+        last = struct.pack("<I", EPOCH_NOW - age)
+        u.mem_write(0x1FFF4EC0, last)
+        u.reg_write(UC_ARM_REG_SP, B.STACK)
+        u.reg_write(UC_ARM_REG_R4, 0)
+        u.reg_write(UC_ARM_REG_R5, 0x1FFF4EC0)
+        am.stop_addrs = {0x47904}
+        u.emu_start(0x478E4 | 1, 0x47904, count=1000)
+        u.mem_write(B.STACK + 0x10, last)
+        u.reg_write(UC_ARM_REG_R5, EPOCH_NOW)
+        am.stop_addrs = {0x4709A}
+        u.emu_start(0x47078 | 1, 0x4709A, count=1000)
+        self.assertEqual(u.reg_read(UC_ARM_REG_R5), EPOCH_NOW)
+        return sent
+
+    def test_the_minutes_go_out_when_the_hub_asks_and_only_in_that_sync(self):
+        both = [("csv", 0x1FFF4EC0), ("debug", 0x10)]
+        am = self.machine()
+        for age, expected in ((60, []), (self.SIX_HOURS, []), (self.SIX_HOURS + 1, both)):
+            self.assertEqual(self.sends(am, age), expected, f"nobody asked, {age} s old: stock's rule")
+        for word in (b"details", b"detai", b"clips_on"):
+            self.response(am, b"X-Yow-Cmd: " + word)
+            self.assertEqual(self.sends(am, 60), [], word)
+        self.response(am, b"X-Yow-Cmd: detail")
+        self.assertEqual(am.uc.mem_read(STATE + OFF_PENDING, 1), b"\x00", "no reboot, Bluetooth or live command")
+        self.assertEqual(self.sends(am, 60), both)
+        self.assertEqual(self.sends(am, 0), [], "nothing new since the last upload")
+        self.cleanup(am)
+        self.assertEqual(self.sends(am, 60), [], "the request is over with its sync")
+
+    def test_the_answer_to_the_side_question_and_the_request_do_not_touch_each_other(self):
+        am = self.machine()
+        side = STATE + 0x15C
+        am.uc.mem_write(side, bytes([50, 7]))
+        self.response(am, b"X-Yow-Cmd: detail")
+        self.assertEqual(am.uc.mem_read(side, 4), bytes([50, 7, 1, 0]))
+        self.cleanup(am)
+        self.assertEqual(am.uc.mem_read(side, 4), bytes([50, 7, 0, 0]))
 
 
 class AdminV125Image(AdminV124Image):
@@ -6686,6 +6750,13 @@ class BootSelftest130(BootSelftest128):
         *BootSelftest128.MOVED, *(va for _, va, _ in C.hole_commands_for("130")),
         C.YOW_EBSS_PTR_VA, C.YOW_HEAP_DESC_VA, C.YOW_HEAP_DESC_VA + 4, C.YOW_DUMP_LOW1_VA, C.YOW_DUMP_LOW2_VA,
     )
+
+
+class BootSelftest131(BootSelftest130):
+    """The same boot path on 131, next to 130: two more places in stock's upload code."""
+
+    VARIANT, PRIOR = "131", "130"
+    MOVED = (*BootSelftest130.MOVED, *(va for va, _, _ in C.V131_LIMITS))
 
 
 if __name__ == "__main__":

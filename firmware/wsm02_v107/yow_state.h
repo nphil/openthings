@@ -217,7 +217,10 @@ typedef struct {
     /* 130: the question whether the other side of the bed is occupied (v130_side, presence_v111.h). */
     uint8_t side_light;
     uint8_t side_back;
-    uint8_t side_pad[2];
+    union {
+        uint8_t side_pad[2];
+        uint8_t want_detail; /* 131: the hub asked for all stored minutes; cleared at the end of the sync */
+    };
 #endif
 #if defined(HOST_TEST) && defined(YOW_V125) && !defined(YOW_V115)
     uint8_t cal_weight, cal_ratio; /* the host simulation of 125 leaves out the admin code whose spare bytes hold them */

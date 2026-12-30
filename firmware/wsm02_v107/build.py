@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build WSM02 firmware variants 106 through 130 from stock v6201."""
+"""Build WSM02 firmware variants 106 through 131 from stock v6201."""
 
 import argparse
 import hashlib
@@ -216,7 +216,9 @@ def build(source, variant="109"):
     "129": 128 whose snoring clips are recorded at an eighth of the microphone rate instead of half (clip.c,
     YOW_V129): the same memory holds about 16 s, several breaths, and the hiss above the snoring is averaged away;
     "130": 128 (its clips, not 129's) that asks the hub whether the other side of the bed is occupied when little weight
-    is left on the mat (presence_v111.h, YOW_V130), so that a partner's faint heartbeat no longer hides getting up.
+    is left on the mat (presence_v111.h, YOW_V130), so that a partner's faint heartbeat no longer hides getting up;
+    "131": 130 that sends all its stored minutes in the same sync when the hub asks for them (clip.c, YOW_V131), instead
+    of at most every 6 hours.
     """
     require(variant in C.VERSIONS, f"unknown variant {variant}")
     version = C.VERSIONS[variant]
@@ -264,6 +266,8 @@ def build(source, variant="109"):
                 v112.append("-DYOW_V129")
             if variant in C.V130:
                 v112.append("-DYOW_V130")
+            if variant in C.V131:
+                v112.append("-DYOW_V131")
         hole_blobs, clip_syms, hole_used = link_into_holes(
             HERE / "clip.c",
             [
@@ -580,6 +584,10 @@ def build(source, variant="109"):
         sync_site = C.app_offset(C.CM_SYNC_HOOK_VA)
         require(out[sync_site : sync_site + 4].hex() == C.CM_SYNC_HOOK_STOCK, "sync hook stock bytes")
         patch(C.CM_SYNC_HOOK_VA, thumb_bl(C.CM_SYNC_HOOK_VA, clip_syms["yow_clip_sync_hook"]))
+    if variant in C.V131:
+        for va, stock, name in C.V131_LIMITS:
+            checked_bytes(source, va, stock)
+            patch(va, thumb_bl(va, clip_syms[name]))
 
     updates = {
         0: len(out),

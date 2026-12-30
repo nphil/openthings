@@ -100,7 +100,7 @@ When flashing a paired mat without a 5-second pinhole reset (`auth_mode == "kl_s
 
 ### The End of Last Night Has No Microphone, Temperature or AFib Values
 
-While you sleep, the mat sends a short live update every 30 to 33 minutes and its full minute data only about every 6 hours (and after a reboot). Microphone level, mat temperature and AFib probability exist only in the full data, so the last hours of a night fill in later in the day. Sleep stages, heart rate and breathing are there from the live updates. Versions before `0.9.1` showed a false AFib reading of 75 to 99 in those minutes; update OpenThings.
+While you sleep, the mat sends a short live update every 30 to 33 minutes and its full minute data only about every 6 hours (and after a reboot). Microphone level, mat temperature and AFib probability exist only in the full data, so the last hours of a night fill in later in the day. With firmware `131` or newer OpenThings asks for them a few minutes after getting up. Sleep stages, heart rate and breathing are there from the live updates. Versions before `0.9.1` showed a false AFib reading of 75 to 99 in those minutes; update OpenThings.
 
 ### `Asleep` Turns On About 10 Minutes After `Likely asleep`
 

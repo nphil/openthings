@@ -644,6 +644,9 @@ V101_FN int yow_wifim_cleanup(int sync_rc) {
     yow_v112_apply();
 #endif
     volatile yow_state_t *const st = YOW_STATE;
+#ifdef YOW_V131
+    st->want_detail = 0u; /* good for one sync; the hub asks again if the minutes did not come */
+#endif
 #ifdef YOW_V121
     if (st->used_standby == 0u) {
         st->radio_naps = 0u; /* this sync made a new join: every release powers the chip off, power save with it */

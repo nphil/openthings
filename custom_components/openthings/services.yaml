@@ -50,6 +50,7 @@ send_command:
             - reboot
             - ble
             - live
+            - detail
 
 rekey_bluetooth:
   name: Change Bluetooth Key

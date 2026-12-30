@@ -559,8 +559,26 @@ CLIP_FN void yow_clip_cmd(const uint8_t *s, uint32_t len) {
     } else if (clip_match(s, len, "beside")) {
         yow_v130_answer();
 #endif
+#ifdef YOW_V131
+    } else if (clip_match(s, len, "detail")) {
+        st->want_detail = 1u;
+#endif
     }
 }
+
+#if defined(YOW_V131) && !defined(HOST_TEST)
+/* 131: stock sends the full minute data (CSV) and the debug streams at most every 6 hours, by a constant in each of two
+ * places. Both now ask here for that constant: nothing to wait for in a sync in which the hub sent "detail", stock's
+ * 0x545F s in every other. The sites want it in different registers and still need the other ones, so no C call. */
+#define V131_LIMIT(name, reg)                                                                                  \
+    __attribute__((naked)) CLIP_FN void name(void) {                                                           \
+        __asm__ volatile("movw " reg ", #:lower16:%c0\n movt " reg ", #:upper16:%c0\n ldrb " reg ", [" reg "]\n" \
+                         "cmp " reg ", #0\n ite eq\n movweq " reg ", #0x545f\n movne " reg ", #0\n bx lr"        \
+                         : : "i"(0x1fff5c68u + offsetof(yow_state_t, want_detail)));                           \
+    }
+V131_LIMIT(yow_v131_limit_csv, "r3")
+V131_LIMIT(yow_v131_limit_debug, "r2")
+#endif
 
 /* Writes a received clips_on / clips_off to NVRAM (sync task). */
 CLIP_FN void yow_clip_flush(void) {

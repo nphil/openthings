@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+### Added
+- **The whole night is there a few minutes after getting up** (firmware `131`). A mat stores every minute, but sent the full data only about every 6 hours, a limit of the vendor's software. Now OpenThings asks for it once a stay is over. At any other time, the action `openthings.send_command` with `detail` asks for it; the mat answers at its next check-in.
+
 ### Fixed
 - The live view works right after a mat has restarted. For its first 5 minutes every live reading was thrown away, because the mat's clock starts 5 minutes before zero.
 - Shared bed: heart rate and breathing in minutes filled in from the partner's mat are smoothed like all others. Before, linking a watch changed them slightly on nights the watch had no readings for.
+
+### Firmware
+- `131`: `130` that sends all its stored minutes when OpenThings asks. Who is in bed is decided exactly as on `130`. Not on a mat yet.
 
 ## 0.14.0
 

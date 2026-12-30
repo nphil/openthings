@@ -55,6 +55,9 @@ from .const import (
     DEFAULT_TLS_PORT,
     DEFAULT_UDP_PORT,
     DEFAULT_UI_SETTINGS,
+    DETAIL_AFTER_EXIT_S,
+    DETAIL_ON_REQUEST_MIN_FIRMWARE,
+    DETAIL_TRIES,
     DOMAIN,
     EVENT_ASLEEP,
     ASKS_OTHER_SIDE_MIN_FIRMWARE,
@@ -599,6 +602,8 @@ class OpenThingsHub:
         # One-shot `clips_on` / `clips_off` per mat; kept apart from `_pending_cmds` so it
         # never replaces (or is replaced by) reboot/ble/live. Delivered on the next response.
         self._pending_clips: dict[str, str] = {}
+        # Mats asked for all their stored minutes: (from when, tries left, asked because a stay ended).
+        self._detail_wanted: dict[str, tuple[float, int, bool]] = {}
         # Mats this run has already given the live key to; a Bluetooth key change is offered
         # only after that, because the mat checks its proof under the live key.
         self._live_key_sent: set[str] = set()
@@ -1547,6 +1552,43 @@ class OpenThingsHub:
         norm = normalize_mac(mac)
         self._pending_cmds[norm] = cmd
         _LOGGER.info("Queued remote command mac=%s cmd=%s", norm, cmd)
+
+    def request_detail(self, mac: str, delay_s: float = 0, *, after_stay: bool = False) -> bool:
+        """Ask a mat for every minute it has stored; False when its firmware only sends them about every 6 hours."""
+        norm = normalize_mac(mac)
+        if not firmware_at_least(self.devices[norm].firmware_version, DETAIL_ON_REQUEST_MIN_FIRMWARE):
+            return False
+        if after_stay and not self._detail_wanted.get(norm, (0, 0, True))[2]:
+            return True  # someone already asked for them
+        self._detail_wanted[norm] = (time.time() + delay_s, DETAIL_TRIES, after_stay)
+        return True
+
+    def _detail_arrived(self, dev: OpenThingsDevice, rows: int) -> None:
+        """An upload with minutes in it ends a request the mat has been given; a routine one before that does not."""
+        if rows and self._detail_wanted.get(dev.mac, (0, DETAIL_TRIES, False))[1] < DETAIL_TRIES:
+            del self._detail_wanted[dev.mac]
+
+    def _ask_for_detail(self, dev: OpenThingsDevice, headers: dict[str, str]) -> None:
+        """Put a due request in this (TLS) reply, unless another command has the header.
+
+        Only the reply to the minute rows will do: the mat decides right after it what else to send, and forgets the
+        request at the end of the sync.
+        """
+        wanted = self._detail_wanted.get(dev.mac)
+        if wanted is None or time.time() < wanted[0] or "X-Yow-Cmd" in headers:
+            return
+        due, tries, after_stay = wanted
+        if not tries:
+            _LOGGER.info("Asked mac=%s for its stored minutes %d times without getting them", dev.mac, DETAIL_TRIES)
+        if (
+            not tries
+            or not firmware_at_least(dev.firmware_version, DETAIL_ON_REQUEST_MIN_FIRMWARE)
+            or (after_stay and dev.engine.mat_in_bed)  # Wi-Fi would disturb the microphone, and the next exit asks again
+        ):
+            del self._detail_wanted[dev.mac]
+            return
+        headers["X-Yow-Cmd"] = "detail"
+        self._detail_wanted[dev.mac] = (due, tries - 1, after_stay)
 
     def get_pending_command(self, mac: str) -> str | None:
         """Return any pending one-shot X-Yow-Cmd for mac."""
@@ -3457,6 +3499,8 @@ class OpenThingsHub:
                 evidence = parse_sleep_push_evidence(params.get("data"))
             if ev_type in (EVENT_IN_BED, EVENT_OUT_OF_BED, EVENT_LIGHT):
                 self._note_side(dev, ev_type, epoch)
+            if ev_type == EVENT_OUT_OF_BED:
+                self.request_detail(dev.mac, DETAIL_AFTER_EXIT_S, after_stay=True)
             self._tick_sleep(dev)
             dev.engine.ingest_event(ev_type, epoch, evidence.get("still_awake_pct"))
             self._tick_sleep(dev)
@@ -3580,6 +3624,7 @@ class OpenThingsHub:
                     exc_info=True,
                 )
             else:
+                self._detail_arrived(dev, summary["rows"])
                 if "night_rows" in summary:
                     self._apply_debug_rows(dev.mac, summary["night_rows"])
                 issues = summary["issues"] or ([] if summary["rows"] else ["no rows found"])
@@ -3633,6 +3678,8 @@ class OpenThingsHub:
         rows = 0
         if mtype == 4 and data_str:
             rows = dev.engine.ingest_maint_csv(data_str)
+            if not dev.hardware_settings.get("debug_streams", False):
+                self._detail_arrived(dev, rows)  # with detailed night data on, those come right after and end it
         elif mtype == 1 and data_str:
             dev.engine.ingest_maint_summary(data_str)
         self._tick_sleep(dev)
@@ -3720,9 +3767,12 @@ class OpenThingsHub:
         self._notify_device_and_partner(dev.mac)
         self._schedule_save()
         nudge = self._session_nudge_status(dev)
+        headers = self._cmd_headers(dev, request) or {}
+        if action == "storewamhf" and not nudge and getattr(request, "secure", False):
+            self._ask_for_detail(dev, headers)
         return _json_keepalive_response(
             {"status": nudge} if nudge else {"status": 0, "body": {}},
-            extra_headers=self._cmd_headers(dev, request),
+            extra_headers=headers or None,
         )
 
     def _ingest_device_measures(

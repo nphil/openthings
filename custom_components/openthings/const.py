@@ -97,6 +97,11 @@ EVENT_LIGHT = 78
 SIDE_QUESTION_S = 45
 SIDE_WITNESS_S = 2700  # a mat uploads every 30 minutes while its sleeper sleeps; one silent for longer is no witness
 ASKS_OTHER_SIDE_MIN_FIRMWARE = 130
+# Firmware >= 131 sends every stored minute (full CSV and detailed night data) in the sync in which the hub says "detail".
+# Older ones do it about every 6 hours, a limit of the vendor's code.
+DETAIL_ON_REQUEST_MIN_FIRMWARE = 131
+DETAIL_AFTER_EXIT_S = 150  # by then the minute of getting up is stored, and the empty mat syncs every 2 minutes
+DETAIL_TRIES = 5  # syncs in which one request is repeated while the minutes have not come
 # Firmware >= 112: the mat starts its Bluetooth window on one signed UDP packet (OTL1 op 6).
 BLE_UDP_WAKE_MIN_FIRMWARE = 112
 REKEY_MIN_FIRMWARE = 113  # 112 only writes the Bluetooth discovery key, not the account key

@@ -41,6 +41,7 @@ from .const import (
     DEFAULT_HTTP_PORT,
     DEFAULT_TLS_PORT,
     DEFAULT_UDP_PORT,
+    DETAIL_ON_REQUEST_MIN_FIRMWARE,
     DOMAIN,
     FIRMWARE_DIR_NAME,
     VERSION,
@@ -191,6 +192,12 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 raise HomeAssistantError(
                     "Someone is in this bed. A restart would cut the sleep tracking; try again when the bed is empty."
                 )
+        if cmd == "detail":
+            if not hub.request_detail(mac):
+                raise HomeAssistantError(
+                    f"This mat sends its stored minutes only about every 6 hours. Update it to firmware {DETAIL_ON_REQUEST_MIN_FIRMWARE} or newer."
+                )
+            return
         hub.queue_device_command(mac, cmd)
 
     async def handle_stage_wifi_ota(call: ServiceCall) -> None:
@@ -350,7 +357,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema(
             {
                 vol.Required("mac"): str,
-                vol.Required("command"): vol.In(["reboot", "ble", "live"]),
+                vol.Required("command"): vol.In(["reboot", "ble", "live", "detail"]),
             }
         ),
     )

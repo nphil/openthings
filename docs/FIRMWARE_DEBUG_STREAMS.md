@@ -9,7 +9,7 @@ The v103-v105 patches ([FIRMWARE_RESEARCH.md](FIRMWARE_RESEARCH.md)) hook other 
 - The mat already **records 7 debug records every minute, always**, whatever the mask is (verified, section 3). They sit in a 70-sector ring (about 20 h) in external flash. The mask only controls whether they are **uploaded**.
 - **Recommended mask: `0x10` (decimal 16).** The session response key `ind.stp` carries it. Bit 4 is the only bit that turns the debug upload on. Bit 22 must stay clear.
 - The upload is a **chunked HTTPS POST to `/maint?action=store&source=1&type=4&format=bin`** with `Content-Type: application/x-binary`, `Binary-Param: data` and the session id **only in a `Session-Id:` header** (no `sessionid=` in the URL or body). The body is plain ASCII CSV: 7 sections, each with its own header line.
-- At most one upload per 6 h per mat, each carrying up to 5 h 59 min of minutes (about 150 KB). The first one after enabling carries the whole ring (up to about 20 h, up to about 4 POSTs).
+- On stock timing (firmware `131` and newer also send when the hub asks, see FIRMWARE_RESEARCH, v131): at most one upload per 6 h per mat, each carrying up to 5 h 59 min of minutes (about 150 KB). The first one after enabling carries the whole ring (up to about 20 h, up to about 4 POSTs).
 - **The current hub would reject this upload** with status `2555` when two mats are registered (section 6). Fix the hub before turning the mask on, otherwise the mat retries the same ~150 KB at every sync.
 
 ## 1. The mask: storage, setter, getter

@@ -89,7 +89,7 @@ Hardware packet and runtime testing uncovered three strict firmware expectations
 
 - **On-Device Classifiers**: Almost all sleep classification runs on the Cortex-M4 MCU itself (`v2/event` for `in_bed`/`out_of_bed`, 19-column CSV on `/maint?action=store&type=4`, `storewamhf` binary vasistas arrays on `/v2/measure`, and night summaries on `/v2/activity`).
 - **`storewamhf` Type IDs**: read from the stock builder (type list at `0x47252`, row at `0x473C6`, format `[{"model":%d,"format":"byvasistas","types":[...]`) and matched minute by minute against the `/maint` CSV of the same 32-byte record (102 minutes): `44=stage`, `11=hr` (whole bpm), `57=rr` (whole), `66=press_mean`, `121=snoring` (sent as `0` or `100`, `0` while awake or out of bed), `129=breathing_prob`, `132=ahi`, `153=hrv_sdnn`, `154=hrv_rmssd`, `206=mvt_score`, `233=hrv_quality`. The live row has **no `still_awake` and no `afib_proba`**; those exist only in the CSV. Hub versions before `0.9.1` used a wrong table (`121=breathing_prob` ... `233=afib_proba`), so between CSV uploads the AFib sensor showed HRV quality (75-99) and movement showed RMSSD.
-- **Upload cadence**: the `storewamhf` rows come with every sync (asleep: every 30-33 min, newest minute about 10 min old). The `/maint` type 4 CSV comes about every 6 h, plus at boot. The CSV row replaces the live values of the same minute, so the last hours of a night are live-only until the next CSV upload.
+- **Upload cadence**: the `storewamhf` rows come with every sync (asleep: every 30-33 min, newest minute about 10 min old). The `/maint` type 4 CSV comes about every 6 h, plus at boot, and since `131` when the hub asks. The CSV row replaces the live values of the same minute, so the last hours of a night are live-only until the next CSV upload.
 - **Empty-Bed Idle Telemetry (`stage=15`)**: When unoccupied, periodic daytime maintenance syncs send `stage=15` rows containing bladder pressure, mat temperature, mic RMS, and movement score without heart/respiratory rate. `SleepEngine` updates live sensor values from these check-ins without creating a `0`-minute phantom sleep session over the previous night's real sleep history.
 - **`hrrr_gain` is the amplifier step, not a quality score**. The gain control `0xAA3C` keeps the peak distance from mid-scale (`0x8000`) over 15 windows: under `0x400` it raises the step by one (at most 2), over `0x4000` it lowers it (at least 0), and `0x96B8` sets the two amplifier pins from the table at `0x6C07C`. `0xA010` hands the step to the minute record, or `0xFF` when it changed within the minute (flag `0x1FFF0D5C`). So 0 = strong signal, 2 = weak, 255 = changed. The heart and breathing rates are written next to it with no gain check (`0x3083C`, `0x3082E`). Up to 0.11.2 the hub read 0 as "no signal" and dropped the rates of those minutes: 12 to 22 % of the asleep minutes on two mats, of which 98 % carried beat-to-beat HRV, and in all 15 cases that could be checked the live upload had shown a normal heart rate.
 - **Filtering & Scoring**: [sleep_engine.py](../custom_components/openthings/sleep_engine.py) applies range checks on HR/RR, `hrv_quality` gating on HRV, 3-point median spike filtering on HR/RR, and calculates both a Withings-style 6-pillar Sleep Score (`duration`, `depth`, `regularity`, `interruptions`, `time_to_sleep`, `time_to_wakeup`) and a 5-pillar physiological Recovery Score (`architecture`, `hrv_recovery`, `cardiac_dip`, `breathing_acoustics`, `restfulness`).
@@ -660,6 +660,22 @@ State: `partial_hi` and `partial_cnt` hold both counts, the hour in the low 12 b
 
 **Evidence.** 2,363 tests. `PresenceExit130` runs every 128 test on the new code, compares 128 and 130 tick by tick over random input (without limits and with answers forced on it, and with limits but no answer: always equal), and plays trips, answers that come late, twice or never, and the known limit. `PresenceImage130` does the question and its answer on the real image. Replayed on stored nights the wrong "in bed" minutes after getting up fall from 10 to 0 with learned limits, and nobody in bed is called away who was not before. The replay has one value a minute; a real mat has to confirm it.
 
+### v131: all stored minutes when the hub asks
+
+**Answer first.** `--variant 131` is 130 with one change: `X-Yow-Cmd: detail` makes the mat send the full minute CSV and the debug streams in the same sync. No presence code is touched. On no mat yet (Firmware Status).
+
+**The limit.** Stock compares the age of the last upload with 21,599 s in two places: `movw r3,#0x545F` at `0x478EC` (CSV) and `movw r2,#0x545F` at `0x4707A` (debug streams). Nothing in the mat needs the wait: every minute is in flash within a minute. The same number at `0x8DD8..0x8E1C` belongs to the vendor's settings backup and log and stays.
+
+**The change.** Each `movw` is now a `bl` to a function (`yow_v131_limit_csv`, `yow_v131_limit_debug`, `clip.c`) that returns 0 or stock's number in the same register and keeps the others. The request (`want_detail`, a spare byte of the 130 state slot) is set by the header scanner and cleared in `yow_wifim_cleanup`, the end of every sync. Not in `yow_clip_flush`: that also runs at the start. Without a request 131 uploads like 130.
+
+**The hub decides when** (ARCHITECTURE, Asking for the stored minutes). An empty mat syncs every 2 minutes, someone awake in bed every 3, a sleeper every 30; Wi-Fi is off in between because it disturbs the microphone.
+
+**Space.** 184 B free in `console_g`, 50 B in the extension.
+
+`wsm02_yow_131.bin` SHA-256 `d4e0f28e88f5465dd2166beec3c36a04a3bae3f3809e37bc83c11cee82d5a707`; shipped compact recipe `wsm02_yow_131.recipe.json` SHA-256 `11b9601dbf7c4e25d9eaa4723f8ea52ec02b2ca11eda8db0d43dcf37ff1cd790`. 130 and older stay byte-identical.
+
+**Evidence.** `AdminV131Image` runs stock's own upload decision in the real image with and without the request, before and after the end of a sync; the tests of 130 that run a real image (presence, recorder, Wi-Fi, boot) also run on 131. The presence source is the same file without a line for 131, so its host simulation is not run twice. 2,509 tests in all.
+
 ### Signals the firmware has that the hub does not use yet
 
 - **`afib_proba`** (per-minute CSV column only; not in the live `storewamhf` row): collected and stored since the start; shown from integration `0.5.0`. In every CSV minute of 15 stored nights (two mats, all stages) it is `0`. The 75-99 values seen before `0.9.1` were HRV quality from the live row under the wrong type table. Only asleep minutes are counted.
@@ -741,6 +757,8 @@ python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 128 
 # (128 is 127 that does not take leftover air for a sleeper, with a real hour, see "v128" above)
 python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 130 --output wsm02_yow_130.bin
 # (130 is 128 that asks whether the other side of the bed is occupied, see "v130" above)
+python3 firmware/wsm02_v107/build.py --source "$WSM02_STOCK_PATH" --variant 131 --output wsm02_yow_131.bin
+# (131 is 130 that sends all stored minutes when the hub asks, see "v131" above)
 # (--variant v106 rebuilds the exact v106 image)
 python3 firmware/wsm02_v107/test_v107.py
 
