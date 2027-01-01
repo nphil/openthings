@@ -1991,7 +1991,9 @@ class CalibrationManager:
             return
         done = self.wall() - NIGHT_DONE_AFTER_S
         through = max((n.end_ts for d in devs for n in d.engine.nights.values() if n.end_ts < done), default=0)
-        if through <= max(self._learned_through.get(key, 0), self._lessons.get(key, {}).get("through", 0)):
+        lesson = self._lessons.get(key, {})
+        taught = lesson.get("through", 0) if lesson.get("rules") == night_learning.RULES else 0
+        if through <= max(self._learned_through.get(key, 0), taught):
             return
         if any(through - self.hub.detail_through(d.mac) > DETAIL_SLACK_S for d in devs):
             return  # a 6-hourly detail upload is still to come, or switched off
@@ -2020,7 +2022,12 @@ class CalibrationManager:
             self._learning = None
         if self._stopping:
             return
-        self._lessons[key] = record = {"learned_at": self.wall(), "through": through, "mats": mats}
+        self._lessons[key] = record = {
+            "rules": night_learning.RULES,
+            "learned_at": self.wall(),
+            "through": through,
+            "mats": mats,
+        }
         for dev in devs:
             self.on_checkin(dev.mac)  # first of all, limits a newer night speaks against
         if self._on_offer(key, devs, auto=True):

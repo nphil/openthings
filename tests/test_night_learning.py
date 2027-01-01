@@ -930,6 +930,29 @@ def test_learning_waits_for_the_details_and_an_empty_bed_and_runs_once_per_night
     scenario(run)
 
 
+def test_after_an_update_with_new_rules_the_same_nights_teach_again(tmp_path) -> None:
+    async def run(make: Any) -> None:
+        rig = make(firmware=128)
+        rig.manager.data_dir = tmp_path
+        _give_nights(rig)
+        first = await _taught(rig)
+
+        other = make(firmware=128)
+        other.manager.data_dir = tmp_path
+        await other.manager.async_load()
+        del other.manager._lessons["bed"]["rules"]  # as written by 0.14.1, which knew no such number
+        assert other.state()["nights"] == first  # it counts until the new one is there
+        _give_nights(other)
+        other.t += 60
+        again = await _taught(other)
+        assert again["learned_at"] > first["learned_at"]
+        assert other.manager._lessons["bed"]["rules"] == learning.RULES
+        other.t += 60
+        assert await _taught(other) == again  # once is enough
+
+    scenario(run)
+
+
 def test_a_fault_while_learning_changes_nothing_and_is_not_repeated_every_minute() -> None:
     async def run(make: Any) -> None:
         rig = make(firmware=128)

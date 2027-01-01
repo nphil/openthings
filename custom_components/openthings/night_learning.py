@@ -47,6 +47,8 @@ class Wrong(NamedTuple):
         return self.away + self.unsure
 
 
+RULES = 2  # raise it when the report or the search changes, so that every bed learns again after the update
+
 MAX_NIGHTS = 21  # naps included; the detail rows only reach back 14 days (`debug_streams.KEEP_SECONDS`)
 MIN_NIGHTS = 7
 MIN_ASLEEP = 60  # asleep minutes with a detail row a night needs, and so many the report can judge to count as one
